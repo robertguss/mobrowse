@@ -10,7 +10,22 @@ add_element,
 add_element_lower,
 add_text,
 add_comment,
+add_detached_element,
+add_detached_text,
 set_title,
+set_attr,
+remove_attr,
+set_text,
+remove_child,
+remove_node,
+append_existing_child,
+insert_before_child,
+add_class,
+remove_class,
+toggle_class,
+get_inline_style,
+set_inline_style,
+graft_children,
 node,
 tag_of,
 attrs_of,
@@ -23,6 +38,7 @@ raw_text,
 inner_text,
 find_by_tag,
 style_texts,
+script_texts,
 stylesheet_hrefs,
 supported_image_url?,
 image_srcs,
@@ -34,6 +50,8 @@ links,
 forms,
 find_label_for,
 extract_inertia_data_page,
+to_html,
+inner_html,
 to_outline
 
 ## Kind of one node in the DOM arena.
@@ -156,6 +174,269 @@ fn set_title(doc: Document, title: Text) : Document
   d
 end
 
+## Appends a detached element node (`parent: None`) and returns `(updated_doc, new_node_id)`.
+fn add_detached_element(doc: Document, tag: Text, attrs: List((Text, Text))) : (Document, Int)
+  lower_attrs = attrs.map(fn(kv) (kv.0.ascii_lowercase, kv.1) end)
+  var d = doc
+  new_id = d.nodes.size
+  d.nodes = d.nodes.append(
+    Node(
+      id: new_id,
+      kind: NodeElement(tag: tag.ascii_lowercase, attrs: lower_attrs),
+      parent: None,
+      children: []
+    )
+  )
+  (d, new_id)
+end
+
+## Appends a detached text node (`parent: None`) and returns `(updated_doc, new_node_id)`.
+fn add_detached_text(doc: Document, text: Text) : (Document, Int)
+  var d = doc
+  new_id = d.nodes.size
+  d.nodes = d.nodes.append(Node(id: new_id, kind: NodeText(text: text), parent: None, children: []))
+  (d, new_id)
+end
+
+## Sets or replaces attribute `name` (case-insensitive) on element node `id`.
+fn set_attr(doc: Document, id: Int, name: Text, value: Text) : Document
+  low = name.ascii_lowercase
+  case doc.nodes.get(id)
+    None: doc
+    Some(n):
+      case n.kind
+        NodeElement(tag: t, attrs: attrs):
+          var found? = false
+          var next_attrs = []
+          for (k, v) in attrs
+            if k == low
+              if not found?
+                next_attrs = next_attrs.append((low, value))
+                found? = true
+              end
+            else
+              next_attrs = next_attrs.append((k, v))
+            end
+          end
+          if not found?
+            next_attrs = next_attrs.append((low, value))
+          end
+          var upd = n
+          upd.kind = NodeElement(tag: t, attrs: next_attrs)
+          var d = doc
+          d.nodes = d.nodes.set(id, upd) or stop "dom set_attr"
+          d
+        NodeDocument | NodeText(text: _) | NodeComment(text: _): doc
+      end
+  end
+end
+
+## Removes attribute `name` (case-insensitive) from element node `id`.
+fn remove_attr(doc: Document, id: Int, name: Text) : Document
+  low = name.ascii_lowercase
+  case doc.nodes.get(id)
+    None: doc
+    Some(n):
+      case n.kind
+        NodeElement(tag: t, attrs: attrs):
+          next_attrs = attrs.filter(fn(kv) kv.0 != low end)
+          var upd = n
+          upd.kind = NodeElement(tag: t, attrs: next_attrs)
+          var d = doc
+          d.nodes = d.nodes.set(id, upd) or stop "dom remove_attr"
+          d
+        NodeDocument | NodeText(text: _) | NodeComment(text: _): doc
+      end
+  end
+end
+
+## Replaces text content of a text or element node (updating `doc.title` for `<title>`).
+fn set_text(doc: Document, id: Int, text: Text) : Document
+  case doc.nodes.get(id)
+    None: doc
+    Some(n):
+      case n.kind
+        NodeText(text: _):
+          var upd = n
+          upd.kind = NodeText(text: text)
+          var d = doc
+          d.nodes = d.nodes.set(id, upd) or stop "dom set_text"
+          d
+        NodeElement(tag: tag, attrs: _):
+          var d = doc
+          for cid in n.children
+            if d.nodes.get(cid) is Some(cn)
+              var cupd = cn
+              cupd.parent = None
+              d.nodes = d.nodes.set(cid, cupd) or stop "dom clear child"
+            end
+          end
+          if d.nodes.get(id) is Some(en)
+            var eupd = en
+            eupd.children = []
+            d.nodes = d.nodes.set(id, eupd) or stop "dom clear kids"
+          end
+          if not text.empty?
+            (d1, _) = add_text(d, id, text)
+            d = d1
+          end
+          if tag == "title"
+            d = set_title(d, text)
+          end
+          d
+        NodeDocument | NodeComment(text: _): doc
+      end
+  end
+end
+
+## Detaches `child_id` from `parent_id`.
+fn remove_child(doc: Document, parent_id: Int, child_id: Int) : Document
+  var d = doc
+  if d.nodes.get(parent_id) is Some(pn)
+    var pupd = pn
+    pupd.children = pn.children.filter(fn(c) c != child_id end)
+    d.nodes = d.nodes.set(parent_id, pupd) or stop "dom remove_child"
+  end
+  if d.nodes.get(child_id) is Some(cn)
+    if cn.parent == Some(parent_id)
+      var cupd = cn
+      cupd.parent = None
+      d.nodes = d.nodes.set(child_id, cupd) or stop "dom detach"
+    end
+  end
+  d
+end
+
+## Detaches node `id` from its current parent, if any.
+fn remove_node(doc: Document, id: Int) : Document
+  case doc.nodes.get(id)
+    Some(n):
+      case n.parent
+        Some(pid): remove_child(doc, pid, id)
+        None: doc
+      end
+    None: doc
+  end
+end
+
+fn is_ancestor_of?(doc: Document, cand_anc: Int, node_id: Int) : Bool
+  var cur = Some(node_id)
+  var steps = 0
+  while cur is Some(nid) and steps <= doc.nodes.size
+    return true if nid == cand_anc
+    cur = case doc.nodes.get(nid)
+      Some(n): n.parent
+      None: None
+    end
+    steps += 1
+  end
+  false
+end
+
+## Moves existing node `child_id` to the end of `parent_id.children`, guarding against cycles.
+fn append_existing_child(doc: Document, parent_id: Int, child_id: Int) : Document
+  return doc if parent_id < 0 or parent_id >= doc.nodes.size
+  return doc if child_id <= 0 or child_id >= doc.nodes.size or child_id == doc.root
+  return doc if child_id == parent_id or is_ancestor_of?(doc, child_id, parent_id)
+  pn = case doc.nodes.get(parent_id)
+    Some(p): p
+    None: return doc
+  end
+  case pn.kind
+    NodeText(text: _) | NodeComment(text: _): return doc
+    NodeDocument | NodeElement(tag: _, attrs: _): Unit
+  end
+  var d = remove_node(doc, child_id)
+  if d.nodes.get(parent_id) is Some(p2)
+    var pupd = p2
+    pupd.children = p2.children.append(child_id)
+    d.nodes = d.nodes.set(parent_id, pupd) or stop "dom append_existing"
+  end
+  if d.nodes.get(child_id) is Some(c2)
+    var cupd = c2
+    cupd.parent = Some(parent_id)
+    d.nodes = d.nodes.set(child_id, cupd) or stop "dom append parent"
+  end
+  d
+end
+
+## Inserts `child_id` before `ref_id` under `parent_id` (or appends if `ref_id` is absent).
+fn insert_before_child(doc: Document, parent_id: Int, child_id: Int, ref_id: Int) : Document
+  return append_existing_child(doc, parent_id, child_id) if ref_id < 0
+  return doc if parent_id < 0 or parent_id >= doc.nodes.size
+  return doc if child_id <= 0 or child_id >= doc.nodes.size or child_id == doc.root
+  return doc if child_id == parent_id or is_ancestor_of?(doc, child_id, parent_id)
+  pn = case doc.nodes.get(parent_id)
+    Some(p): p
+    None: return doc
+  end
+  case pn.kind
+    NodeText(text: _) | NodeComment(text: _): return doc
+    NodeDocument | NodeElement(tag: _, attrs: _): Unit
+  end
+  var d = remove_node(doc, child_id)
+  if d.nodes.get(parent_id) is Some(p2)
+    var next_kids = []
+    var inserted? = false
+    for k in p2.children
+      if not inserted? and k == ref_id
+        next_kids = next_kids.append(child_id)
+        inserted? = true
+      end
+      next_kids = next_kids.append(k)
+    end
+    if not inserted?
+      next_kids = next_kids.append(child_id)
+    end
+    var pupd = p2
+    pupd.children = next_kids
+    d.nodes = d.nodes.set(parent_id, pupd) or stop "dom insert_before"
+  end
+  if d.nodes.get(child_id) is Some(c2)
+    var cupd = c2
+    cupd.parent = Some(parent_id)
+    d.nodes = d.nodes.set(child_id, cupd) or stop "dom insert parent"
+  end
+  d
+end
+
+fn graft_subtree(target_doc: Document, target_parent: Int, src_doc: Document, src_id: Int) : Document
+  case src_doc.nodes.get(src_id)
+    None: target_doc
+    Some(sn):
+      case sn.kind
+        NodeText(text: t): add_text(target_doc, target_parent, t).0
+        NodeComment(text: t): add_comment(target_doc, target_parent, t).0
+        NodeElement(tag: tag, attrs: attrs):
+          (d1, new_eid) = add_element_lower(target_doc, target_parent, tag, attrs)
+          var d = d1
+          for cid in sn.children
+            d = graft_subtree(d, new_eid, src_doc, cid)
+          end
+          d
+        NodeDocument:
+          var d = target_doc
+          for cid in sn.children
+            d = graft_subtree(d, target_parent, src_doc, cid)
+          end
+          d
+      end
+  end
+end
+
+## Recursively copies `src_parent`'s descendant nodes from `src_doc` into `target_doc` under `target_parent`.
+fn graft_children(target_doc: Document, target_parent: Int, src_doc: Document, src_parent: Int) : Document
+  case src_doc.nodes.get(src_parent)
+    None: target_doc
+    Some(pn):
+      var d = target_doc
+      for cid in pn.children
+        d = graft_subtree(d, target_parent, src_doc, cid)
+      end
+      d
+  end
+end
+
 ## Looks up a node by `id`.
 fn node(doc: Document, id: Int) : Option(Node)
   doc.nodes.get(id)
@@ -225,6 +506,143 @@ end
 ## Returns `true` when node `id` carries CSS class `cls`.
 fn has_class?(doc: Document, id: Int, cls: Text) : Bool
   classes(doc, id).contains?(cls)
+end
+
+## Adds CSS class `cls` to element node `id` if absent.
+fn add_class(doc: Document, id: Int, cls: Text) : Document
+  c = cls.trim
+  return doc if c.empty?
+  cur = classes(doc, id)
+  return doc if cur.contains?(c)
+  set_attr(doc, id, "class", cur.append(c).join(" "))
+end
+
+## Removes CSS class `cls` from element node `id`.
+fn remove_class(doc: Document, id: Int, cls: Text) : Document
+  c = cls.trim
+  return doc if c.empty?
+  cur = classes(doc, id)
+  return doc if not cur.contains?(c)
+  next = cur.filter(fn(x) x != c end)
+  if next.empty?
+    remove_attr(doc, id, "class")
+  else
+    set_attr(doc, id, "class", next.join(" "))
+  end
+end
+
+## Toggles CSS class `cls` on element node `id`, returning `(updated_doc, now_present?)`.
+fn toggle_class(doc: Document, id: Int, cls: Text) : (Document, Bool)
+  c = cls.trim
+  return (doc, false) if c.empty?
+  if has_class?(doc, id, c)
+    (remove_class(doc, id, c), false)
+  else
+    (add_class(doc, id, c), true)
+  end
+end
+
+fn split_style_decls(raw: Text) : List(Text)
+  return raw.split(";") if not raw.contains?("(") and
+    not raw.contains?("\"") and
+    not raw.contains?("'")
+  bs = raw.bytes
+  n = bs.size
+  var out = []
+  var start = 0
+  var i = 0
+  var pdepth = 0
+  var quote = 0
+  while i < n
+    b = (bs.get(i) or 0).to_int
+    if quote != 0
+      if b == 92 and i + 1 < n
+        i += 2
+        continue
+      end
+      if b == quote
+        quote = 0
+      end
+      i += 1
+    else if b == 34 or b == 39
+      quote = b
+      i += 1
+    else if b == 40
+      pdepth += 1
+      i += 1
+    else if b == 41 and pdepth > 0
+      pdepth -= 1
+      i += 1
+    else if b == 59 and pdepth == 0
+      out = out.append(bs.slice(start, i).decode_utf8 or "")
+      start = i + 1
+      i += 1
+    else
+      i += 1
+    end
+  end
+  if start <= n
+    out = out.append(bs.slice(start, n).decode_utf8 or "")
+  end
+  out
+end
+
+fn parse_inline_style_pairs(raw: Text) : List((Text, Text))
+  var out = []
+  for seg in split_style_decls(raw)
+    t = seg.trim
+    continue if t.empty? or not t.contains?(":")
+    parts = t.split(":")
+    prop = (parts.first or "").trim.ascii_lowercase
+    val = parts.drop(1).join(":").trim
+    if not prop.empty?
+      out = out.append((prop, val))
+    end
+  end
+  out
+end
+
+## Reads inline CSS property `prop` (case-insensitive) from node `id`'s `style` attribute.
+fn get_inline_style(doc: Document, id: Int, prop: Text) : Text
+  low = prop.trim.ascii_lowercase
+  raw = attr(doc, id, "style") or ""
+  return "" if raw.empty? or low.empty?
+  var found = ""
+  for (k, v) in parse_inline_style_pairs(raw)
+    if k == low
+      found = v
+    end
+  end
+  found
+end
+
+## Updates or removes inline CSS property `prop` on node `id`'s `style` attribute.
+fn set_inline_style(doc: Document, id: Int, prop: Text, value: Text) : Document
+  low = prop.trim.ascii_lowercase
+  return doc if low.empty?
+  v = value.trim
+  pairs = parse_inline_style_pairs(attr(doc, id, "style") or "")
+  var next = []
+  var replaced? = false
+  for (k, old_v) in pairs
+    if k == low
+      if not v.empty? and not replaced?
+        next = next.append((low, v))
+        replaced? = true
+      end
+    else
+      next = next.append((k, old_v))
+    end
+  end
+  if not v.empty? and not replaced?
+    next = next.append((low, v))
+  end
+  if next.empty?
+    remove_attr(doc, id, "style")
+  else
+    serialized = next.map(fn(kv) "#{kv.0}: #{kv.1}" end).join("; ")
+    set_attr(doc, id, "style", serialized)
+  end
 end
 
 fn collect_raw_text(doc: Document, id: Int, acc: List(Text)) : List(Text)
@@ -311,6 +729,27 @@ fn style_texts(doc: Document) : List(Text)
     txt = raw_text(doc, sid)
     if not txt.trim.empty?
       out = out.append(txt)
+    end
+  end
+  out
+end
+
+## Extracts `(node_id, code)` pairs for inline JavaScript `<script>` elements (skipping external `src` and non-JS types).
+fn script_texts(doc: Document) : List((Int, Text))
+  var out = []
+  for sid in find_by_tag(doc, "script")
+    continue if has_attr?(doc, sid, "src")
+    raw_t = (attr(doc, sid, "type") or "").trim.ascii_lowercase
+    base_t = (raw_t.split(";").first or raw_t).trim
+    ok_type? = base_t.empty? or
+      base_t == "text/javascript" or
+      base_t == "application/javascript" or
+      base_t == "text/ecmascript" or
+      base_t == "application/ecmascript"
+    continue if not ok_type?
+    txt = raw_text(doc, sid)
+    if not txt.trim.empty?
+      out = out.append((sid, txt))
     end
   end
   out
@@ -778,6 +1217,94 @@ fn render_outline_node(doc: Document, id: Int, depth: Int, remaining: Int, lines
   end
 end
 
+fn void_tag_html?(tag: Text) : Bool
+  tag == "area" or
+    tag == "base" or
+    tag == "br" or
+    tag == "col" or
+    tag == "embed" or
+    tag == "hr" or
+    tag == "img" or
+    tag == "input" or
+    tag == "link" or
+    tag == "meta" or
+    tag == "param" or
+    tag == "source" or
+    tag == "track" or
+    tag == "wbr"
+end
+
+fn escape_html_text(s: Text) : Text
+  if not s.contains?("&") and not s.contains?("<") and not s.contains?(">")
+    return s
+  end
+  s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+end
+
+fn escape_html_attr(s: Text) : Text
+  if not s.contains?("&") and not s.contains?("\"")
+    return s
+  end
+  s.replace("&", "&amp;").replace("\"", "&quot;")
+end
+
+fn serialize_node_html(doc: Document, id: Int, raw_parent?: Bool, parts: List(Text)) : List(Text)
+  case doc.nodes.get(id)
+    None: parts
+    Some(n):
+      case n.kind
+        NodeDocument:
+          var out = parts
+          for cid in n.children
+            out = serialize_node_html(doc, cid, false, out)
+          end
+          out
+        NodeText(text: t): if raw_parent?: parts.append(t) else: parts.append(escape_html_text(t))
+        NodeComment(text: t): parts.append("<!--#{t}-->")
+        NodeElement(tag: tag, attrs: attrs):
+          attr_str = attrs.map(fn(kv)
+            if kv.1.empty? and (
+              kv.0 == "checked" or kv.0 == "disabled" or kv.0 == "selected" or kv.0 == "open"
+            )
+              kv.0
+            else
+              "#{kv.0}=\"#{escape_html_attr(kv.1)}\""
+            end
+          end).join(" ")
+          open_tag = if attr_str.empty?: "<#{tag}>" else: "<#{tag} #{attr_str}>"
+          var out = parts.append(open_tag)
+          return out if void_tag_html?(tag)
+          raw_kid? = tag == "script" or tag == "style"
+          for cid in n.children
+            out = serialize_node_html(doc, cid, raw_kid?, out)
+          end
+          out.append("</#{tag}>")
+      end
+  end
+end
+
+## Serializes the child nodes of `id` into an HTML string.
+fn inner_html(doc: Document, id: Int) : Text
+  case doc.nodes.get(id)
+    None: ""
+    Some(n):
+      raw_kid? = case n.kind
+        NodeElement(tag: t, attrs: _): t == "script" or t == "style"
+        NodeDocument | NodeText(text: _) | NodeComment(text: _): false
+      end
+      var parts = []
+      for cid in n.children
+        parts = serialize_node_html(doc, cid, raw_kid?, parts)
+      end
+      parts.join("")
+  end
+end
+
+## Serializes the full `Document` into valid HTML (`<!doctype html>...`).
+fn to_html(doc: Document) : Text
+  "<!doctype html>#{inner_html(doc, doc.root)}"
+end
+
 ## Formats an indented DOM tree outline up to `max_nodes` lines.
 fn to_outline(doc: Document, max_nodes: Int) : Text
   (_, lines) = render_outline_node(doc, doc.root, 0, max_nodes, [])
@@ -864,4 +1391,64 @@ test "DOM resolves <picture>/<source>, srcset, <select> options, and <details>/<
   assert details_summary_id(d18, det_closed) == Some(sum_closed)
   assert details_summary_id(d18, det_open) == Some(sum_open)
   assert initial_open_details(d18) == [det_open]
+end
+
+test "DOM supports attribute, text, child, classList, style, script_texts, graft_children, and to_html mutations"
+  d0 = empty()
+  (d1, html_id) = add_element(d0, d0.root, "html", [])
+  (d2, head_id) = add_element(d1, html_id, "head", [])
+  (d3, title_id) = add_element(d2, head_id, "title", [])
+  (d4, body_id) = add_element(d3, html_id, "body", [])
+  (d5, box_id) = add_element(d4, body_id, "div", [("id", "box"), ("class", "alpha")])
+  (d6, s1_id) = add_element(d5, body_id, "script", [])
+  (d7, _) = add_text(d6, s1_id, "console.log('hi')")
+  (d8, s2_id) = add_element(d7, body_id, "script", [("src", "/app.js")])
+  (d9, _) = add_text(d8, s2_id, "ignored_src()")
+  (d10, s3_id) = add_element(d9, body_id, "script", [("type", "application/ld+json")])
+  (d11, _) = add_text(d10, s3_id, "{}")
+
+  d12 = set_text(d11, title_id, "Mutated Title")
+  assert d12.title == "Mutated Title"
+  d13 = set_attr(d12, box_id, "data-state", "ready")
+  assert attr(d13, box_id, "data-state") == Some("ready")
+  d14 = add_class(d13, box_id, "beta")
+  assert has_class?(d14, box_id, "alpha") and has_class?(d14, box_id, "beta")
+  (d15, tog1) = toggle_class(d14, box_id, "alpha")
+  assert not tog1 and not has_class?(d15, box_id, "alpha")
+  d16 = remove_class(d15, box_id, "beta")
+  assert attr(d16, box_id, "class") is None
+
+  d17 = set_inline_style(d16, box_id, "color", "#0284c7")
+  d18 = set_inline_style(d17, box_id, "display", "none")
+  assert get_inline_style(d18, box_id, "color") == "#0284c7"
+  assert get_inline_style(d18, box_id, "display") == "none"
+  d19 = set_inline_style(d18, box_id, "color", "")
+  assert get_inline_style(d19, box_id, "color") == ""
+  assert get_inline_style(d19, box_id, "display") == "none"
+
+  (d20, det_p) = add_detached_element(d19, "p", [])
+  (d21, det_t) = add_detached_text(d20, "Hello <b>World</b>")
+  d22 = append_existing_child(d21, det_p, det_t)
+  d23 = append_existing_child(d22, box_id, det_p)
+  assert inner_text(d23, box_id) == "Hello <b>World</b>"
+  (d24, det_s) = add_detached_element(d23, "span", [])
+  d25 = set_text(d24, det_s, "First")
+  d26 = insert_before_child(d25, box_id, det_s, det_p)
+  assert (node(d26, box_id) or stop "box").children == [det_s, det_p]
+
+  src_doc = empty()
+  (sd1, sroot) = add_element(src_doc, src_doc.root, "div", [])
+  (sd2, sem) = add_element(sd1, sroot, "em", [])
+  (sd3, _) = add_text(sd2, sem, "Grafted")
+  d27 = graft_children(d26, box_id, sd3, sroot)
+  assert inner_text(d27, box_id).contains?("Grafted")
+  d28 = remove_node(d27, det_s)
+  assert not inner_text(d28, box_id).contains?("First")
+
+  assert script_texts(d28) == [(s1_id, "console.log('hi')")]
+  html_out = to_html(d28)
+  assert html_out.starts_with?("<!doctype html><html>")
+  assert html_out.contains?("&lt;b&gt;")
+  assert html_out.contains?("<em>Grafted</em>")
+  assert html_out.contains?("<script>console.log('hi')</script>")
 end

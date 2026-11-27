@@ -6,7 +6,9 @@ use Mobrowse.Cookie
 use Mobrowse.Css
 use Mobrowse.Dom
 use Mobrowse.Gzip
+use Mobrowse.Js
 use Mobrowse.Layout
+use Mobrowse.Mcp
 use Mobrowse.Net
 use Mobrowse.Paint
 use Mobrowse.Png
@@ -311,7 +313,7 @@ test "v0.2 Pillar 1: transparent HTTP gzip HTML, deflate external CSS, Accept-En
 end
 
 test "v0.2 Pillar 2 & 3: @layer, @supports, var(), calc(), CSS Grid, position, z-index, and version"
-  assert Mobrowse.version == "0.5.0"
+  assert Mobrowse.version == "0.6.0"
 
   html = """
     <html>
@@ -777,4 +779,116 @@ test "v0.5: progressive SOF2 JPEG, picture/srcset, linear-gradient, background-i
     1280.0
   )
   assert comp == ".b{color:#0284c7}"
+end
+
+test "v0.6: persistent JS + DOM events, preventDefault, localStorage, multi-layer backgrounds, and stdio MCP"
+  dot_png = Png.encode_rgba_png(
+    2,
+    2,
+    Bytes.from_hex("0ea5e9ff0ea5e9ff0284c7ff0284c7ff") or Bytes.empty
+  )
+  html = """
+    <html>
+      <head>
+        <title>v0.6 Demo</title>
+        <style>
+          .hero { background-image: url(/layer.png), linear-gradient(#0ea5e9, #0369a1); padding: 12px; color: #ffffff; }
+          .hidden { display: none; }
+        </style>
+      </head>
+      <body>
+        <div class="hero">Banner</div>
+        <p id="cnt">0</p>
+        <button id="inc" type="button">+1</button>
+        <a id="stay" href="/away">Stay Here</a>
+        <p id="saved"></p>
+        <script>
+          var c = 0;
+          localStorage.setItem("theme", "ocean");
+          document.getElementById("saved").textContent = localStorage.getItem("theme");
+          document.getElementById("inc").addEventListener("click", function() {
+            c = c + 1;
+            document.getElementById("cnt").textContent = "" + c;
+            console.log("clicked=" + c);
+          });
+          document.getElementById("stay").addEventListener("click", function(ev) {
+            ev.preventDefault();
+            document.getElementById("saved").textContent = "prevented";
+          });
+        </script>
+      </body>
+    </html>
+    """
+  net = Network.fake_scripted([
+    ("GET", "/app", [Network.Respond(response: Http.reply(200, html))]),
+    (
+      "GET",
+      "/layer.png",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "image/png")],
+            body: dot_png
+          )
+        )
+      ]
+    ),
+    ("GET", "/away", [Network.Respond(response: Http.reply(200, "<html><body>Away</body></html>"))])
+  ])
+
+  v0 = Session.default_tab(900.0, 600.0)
+  assert Session.navigate(net, v0.state, "http://example.org/app") is Ok(v1)
+  assert v1.state.broken_assets.empty?
+  assert Paint.to_plain_text(v1.doc, v1.styles).contains?("ocean")
+  assert v1.display_list.commands.any?(fn(c)
+    c is Paint.DrawImage(x: _, y: _, w: _, h: _, img_w: 2, img_h: 2, rgba_b64: _, alt: "")
+  end)
+
+  snap1 = Session.agent_snapshot(v1)
+  inc_r = snap1.refs.find(fn(r) r.role == "button" and r.label == "+1" end) or stop "inc_r"
+  stay_r = snap1.refs.find(fn(r) r.role == "link" and r.label == "Stay Here" end) or stop "stay_r"
+  assert Session.click_at(net, v1, inc_r.x + 2.0, inc_r.y + 2.0) is Ok((v2, "clicked"))
+  assert Paint.to_plain_text(v2.doc, v2.styles).contains?("1")
+  assert v2.state.js_state.console_logs == ["clicked=1"]
+
+  assert Session.click_at(net, v2, stay_r.x + 2.0, stay_r.y + 2.0) is Ok((v3, _))
+  assert v3.state.url == "http://example.org/app"
+  assert Paint.to_plain_text(v3.doc, v3.styles).contains?("prevented")
+
+  (v4, jres) = Session.eval_js(v3, "document.getElementById('cnt').textContent;")
+  assert jres.error is None and jres.value == Js.JsStr(val: "1")
+  assert v4.state.url == "http://example.org/app"
+
+  # Headless stdio MCP driving navigate -> click -> eval_js -> snapshot
+  mcp_net = Network.fake_scripted([
+    ("GET", "/app", [Network.Respond(response: Http.reply(200, html))]),
+    (
+      "GET",
+      "/layer.png",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "image/png")],
+            body: dot_png
+          )
+        )
+      ]
+    )
+  ])
+  mcp_con = Console.fake_input([
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}",
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_navigate\",\"arguments\":{\"url\":\"http://example.org/app\"}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_click\",\"arguments\":{\"ref\":1}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_eval_js\",\"arguments\":{\"code\":\"document.getElementById('cnt').textContent\"}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_snapshot\",\"arguments\":{}}}"
+  ])
+  assert Mcp.run_stdio(mcp_con, mcp_net, 900.0, 600.0) == Ok(Unit)
+  assert mcp_con.printed.size == 5
+  assert (mcp_con.printed.get(1) or "").contains?("v0.6 Demo")
+  assert (mcp_con.printed.get(2) or "").contains?("clicked=1")
+  assert (mcp_con.printed.get(3) or "").contains?("JS result: 1")
+  assert (mcp_con.printed.get(4) or "").contains?("Stay Here")
 end

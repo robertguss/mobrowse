@@ -5,12 +5,13 @@ expose version, render_html, to_svg, render_text, query_text
 use Mobrowse.Cookie
 use Mobrowse.Dom
 use Mobrowse.Html
+use Mobrowse.Js
 use Mobrowse.Paint
 use Mobrowse.Selector
 use Mobrowse.Session
 
 ## MoBrowse engine version string.
-version = "0.5.0"
+version = "0.6.0"
 
 ## Renders raw HTML and CSS into a full `Session.PageView` without network access.
 fn render_html(html: Text, css: Text, viewport_w: Float, viewport_h: Float) : Session.PageView
@@ -31,6 +32,8 @@ fn render_html(html: Text, css: Text, viewport_w: Float, viewport_h: Float) : Se
     form_values: {},
     checked_boxes: [],
     open_details: Dom.initial_open_details(doc),
+    mutated_doc: None,
+    js_state: Js.empty_state(),
     viewport_w: viewport_w,
     viewport_h: viewport_h,
     scroll_y: 0.0

@@ -54,6 +54,7 @@ api
   get "/inertia/tasks" inertia_tasks
   get "/broken-mobile" broken_mobile
   get "/controls" show_controls
+  get "/js-demo" show_js_demo
 
   status Unauthenticated = 401
   status BadInput(_) = 422
@@ -473,6 +474,41 @@ fn show_controls() : Api.Response
   )
 end
 
+fn show_js_demo() : Api.Response
+  Api.html_response(
+    200,
+    """
+      <!doctype html>
+      <html>
+        <head>
+          <title>JS Demo — Arvo Demo</title>
+          <link rel="stylesheet" href="/assets/app.css">
+        </head>
+        <body>
+          <main class="shell">
+            <h1>Interactive Counter</h1>
+            <p id="arvo-count">Count: 0</p>
+            <button id="arvo-inc" type="button">+1</button>
+            <p id="arvo-msg" style="display: none;">Counter toggled!</p>
+          </main>
+          <script>
+            var count = 0;
+            var countEl = document.getElementById("arvo-count");
+            var msgEl = document.getElementById("arvo-msg");
+            var btn = document.getElementById("arvo-inc");
+            btn.addEventListener("click", function() {
+              count = count + 1;
+              countEl.textContent = "Count: " + count;
+              msgEl.style.display = "block";
+              console.log("count=" + count);
+            });
+          </script>
+        </body>
+      </html>
+      """
+  )
+end
+
 fn app_css_text() : Text
   """
     body { margin: 0; padding: 16px; background: #f8fafc; color: #0f172a; }
@@ -727,4 +763,24 @@ test "Arvo v0.5 helpers: select_option, toggle_details, inertia_partial, snapsho
   assert Arvo.inertia_partial(in_xhr, app, "/inertia/tasks", "Tasks/Index", ["stats"]) is Ok(in1)
   assert Arvo.inertia_page(in1) is Ok(part_p)
   assert part_p.props.has?("stats") and not part_p.props.has?("tasks")
+end
+
+test "Arvo v0.6 JS runtime: inline scripts, persistent button click listeners, style.display & eval_js"
+  files = Files.in_memory({"public/assets/app.css": app_css_text()}).read_only
+  sql = Sqlite.in_memory()
+  rng = SecureRandom.seeded(2039)
+  t0 = Time.parse("2026-11-27T02:00:00Z") or stop "t0"
+  clock = Clock.fixed(t0)
+  env = Env.of(test_env())
+  app = ApiTest.start(ArvoE2eDemo, sql, rng, clock, env, files)
+  assert Arvo.visit(Arvo.new(), app, "/js-demo") is Ok(j0)
+  assert Arvo.visible?(j0, "Count: 0")
+  assert not Arvo.visible?(j0, "Counter toggled!")
+  assert Arvo.click_button(j0, app, "+1") is Ok(j1)
+  assert Arvo.visible?(j1, "Count: 1")
+  assert Arvo.visible?(j1, "Counter toggled!")
+  assert Arvo.console_logs(j1) == ["count=1"]
+  assert Arvo.eval_js(j1, "document.getElementById('arvo-msg').textContent = 'Evaluated!';") is
+    Ok((j2, _))
+  assert Arvo.visible?(j2, "Evaluated!")
 end

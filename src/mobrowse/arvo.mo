@@ -52,12 +52,16 @@ toggle_details,
 assert_matches_snapshot,
 assert_matches_display_list,
 assert_responsive_layout,
+eval_js,
+console_logs,
+script_errors,
 to_svg
 use Api
 use Json
 use Mobrowse.Cookie
 use Mobrowse.Dom
 use Mobrowse.Html
+use Mobrowse.Js
 use Mobrowse.Layout
 use Mobrowse.Paint
 use Mobrowse.Selector
@@ -262,17 +266,36 @@ fn send_request(
     else
       "<html><head><title>#{Url.path_and_query(cur_url)}</title></head><body><pre>#{raw_text}</pre></body></html>"
     end
-    doc = Html.parse(page_html)
+    doc0 = Html.parse(page_html)
     (sheets, broken, next_jar) = if is_html
-      fetch_app_stylesheets(b, app, cur_jar, cur_url, Dom.stylesheet_hrefs(doc))
+      fetch_app_stylesheets(b, app, cur_jar, cur_url, Dom.stylesheet_hrefs(doc0))
     else
       ([], [], cur_jar)
     end
+    cur_url_txt = Url.to_text(cur_url)
+    init_chk0 = initial_checked_boxes(doc0)
+    (doc, final_html, mut_doc, js_st, fv, chk) = if is_html and Js.has_page_scripts?(page_html)
+      jres = Js.run_page_scripts(doc0, cur_url_txt, {}, init_chk0, Js.default_config())
+      if jres.doc_mutated?
+        (
+          jres.doc,
+          Dom.to_html(jres.doc),
+          Some(jres.doc),
+          jres.state,
+          jres.form_values,
+          jres.checked_boxes
+        )
+      else
+        (doc0, page_html, None, jres.state, jres.form_values, jres.checked_boxes)
+      end
+    else
+      (doc0, page_html, None, Js.empty_state(), {}, init_chk0)
+    end
     tab = Session.TabState(
-      url: Url.to_text(cur_url),
+      url: cur_url_txt,
       status: res.status,
       content_type: ct,
-      html: page_html,
+      html: final_html,
       stylesheets: sheets,
       images: [],
       broken_assets: broken,
@@ -287,9 +310,11 @@ fn send_request(
       cookies: next_jar,
       back_stack: b.view.state.back_stack,
       forward_stack: [],
-      form_values: {},
-      checked_boxes: initial_checked_boxes(doc),
+      form_values: fv,
+      checked_boxes: chk,
       open_details: Dom.initial_open_details(doc),
+      mutated_doc: mut_doc,
+      js_state: js_st,
       viewport_w: b.view.state.viewport_w,
       viewport_h: b.view.state.viewport_h,
       scroll_y: 0.0
@@ -553,7 +578,74 @@ fn enclosing_form(doc: Dom.Document, node_id: Int) : Option(Int)
   None
 end
 
-## Clicks a submit `<button>` or `<input type="submit">` matched by label text or CSS selector.
+fn apply_arvo_js(b: ArvoBrowser, res: Js.JsResult) : ArvoBrowser
+  var st = b.view.state
+  st.js_state = res.state
+  st.form_values = res.form_values
+  st.checked_boxes = res.checked_boxes
+  next_doc = if res.doc_mutated?
+    st.mutated_doc = Some(res.doc)
+    st.html = Dom.to_html(res.doc)
+    res.doc
+  else
+    b.view.doc
+  end
+  var out = b
+  out.view = Session.render_with_doc(st, next_doc)
+  out
+end
+
+## Evaluates JavaScript `code` in `b`'s current DOM & JS state, returning updated browser and result text.
+fn eval_js(b: ArvoBrowser, code: Text) : Result((ArvoBrowser, Text), Text)
+  res = Js.eval(
+    b.view.doc,
+    b.view.state.url,
+    b.view.state.js_state,
+    b.view.state.form_values,
+    b.view.state.checked_boxes,
+    code,
+    Js.default_config()
+  )
+  updated = apply_arvo_js(b, res)
+  case res.error
+    Some(msg): Error(msg)
+    None: Ok((updated, Js.val_to_text(res.value)))
+  end
+end
+
+## Returns accumulated `console.log` / `warn` / `error` output lines on the current page.
+fn console_logs(b: ArvoBrowser) : List(Text)
+  b.view.state.js_state.console_logs
+end
+
+## Returns uncaught script errors collected on the current page.
+fn script_errors(b: ArvoBrowser) : List(Text)
+  b.view.state.js_state.errors
+end
+
+fn dispatch_arvo_click(b: ArvoBrowser, app: ApiTest.App, node_id: Int) : Result(
+  (ArvoBrowser, Bool),
+  Text
+)
+  jres = Js.dispatch_event(
+    b.view.doc,
+    b.view.state.url,
+    b.view.state.js_state,
+    b.view.state.form_values,
+    b.view.state.checked_boxes,
+    node_id,
+    "click",
+    Js.default_config()
+  )
+  updated = apply_arvo_js(b, jres)
+  if jres.navigate_to is Some(nav_u)
+    nv = try visit(updated, app, nav_u)
+    return Ok((nv, true))
+  end
+  Ok((updated, jres.default_prevented?))
+end
+
+## Clicks a `<button>` or `<input type="submit|button">` matched by label text or CSS selector.
 fn click_button(b: ArvoBrowser, app: ApiTest.App, label_or_selector: Text) : Result(
   ArvoBrowser,
   Text
@@ -564,43 +656,97 @@ fn click_button(b: ArvoBrowser, app: ApiTest.App, label_or_selector: Text) : Res
       if c.tag == "button" or c.input_type == "submit" or c.input_type == "button"
         lbl = if c.tag == "button": c.placeholder else: c.value
         if lbl.trim.ascii_lowercase == q_low or lbl.ascii_lowercase.contains?(q_low)
+          var cur = b
+          if Js.has_click_handler?(cur.view.doc, cur.view.state.js_state, c.node_id)
+            (after_js, stopped?) = try dispatch_arvo_click(cur, app, c.node_id)
+            cur = after_js
+            return Ok(cur) if stopped? or c.input_type != "submit"
+          else if c.input_type != "submit"
+            return Ok(cur)
+          end
           sn = if c.name.empty?: None else: Some(c.name)
           sv = if c.name.empty?: None else: Some(c.value)
-          return submit_form_node(b, app, f.form_id, sn, sv)
+          return submit_form_node(cur, app, f.form_id, sn, sv)
         end
       end
     end
   end
-  if Selector.query_selector(b.view.doc, label_or_selector) is Some(nid)
-    if enclosing_form(b.view.doc, nid) is Some(fid)
-      cname = Dom.attr(b.view.doc, nid, "name") or ""
-      cval = Dom.attr(b.view.doc, nid, "value") or ""
-      sn = if cname.empty?: None else: Some(cname)
-      sv = if cname.empty?: None else: Some(cval)
-      return submit_form_node(b, app, fid, sn, sv)
+  for bid in Dom.find_by_tag(b.view.doc, "button")
+    lbl = Dom.inner_text(b.view.doc, bid).trim
+    if lbl.ascii_lowercase == q_low or lbl.ascii_lowercase.contains?(q_low)
+      btype = (Dom.attr(b.view.doc, bid, "type") or "submit").trim.ascii_lowercase
+      if Js.has_click_handler?(b.view.doc, b.view.state.js_state, bid)
+        (after_js, stopped?) = try dispatch_arvo_click(b, app, bid)
+        if stopped? or btype != "submit"
+          return Ok(after_js)
+        end
+      else if btype != "submit"
+        return Ok(b)
+      end
     end
+  end
+  if Selector.query_selector(b.view.doc, label_or_selector) is Some(nid)
+    var cur = b
+    if Js.has_click_handler?(cur.view.doc, cur.view.state.js_state, nid)
+      (after_js, stopped?) = try dispatch_arvo_click(cur, app, nid)
+      cur = after_js
+      if stopped?
+        return Ok(cur)
+      end
+    end
+    btype = if Dom.tag_of(cur.view.doc, nid) == Some("button")
+      (Dom.attr(cur.view.doc, nid, "type") or "submit").trim.ascii_lowercase
+    else
+      (Dom.attr(cur.view.doc, nid, "type") or "").trim.ascii_lowercase
+    end
+    if btype == "submit" or (Dom.tag_of(cur.view.doc, nid) == Some("button") and btype.empty?)
+      if enclosing_form(cur.view.doc, nid) is Some(fid)
+        cname = Dom.attr(cur.view.doc, nid, "name") or ""
+        cval = Dom.attr(cur.view.doc, nid, "value") or ""
+        sn = if cname.empty?: None else: Some(cname)
+        sv = if cname.empty?: None else: Some(cval)
+        return submit_form_node(cur, app, fid, sn, sv)
+      end
+    end
+    return Ok(cur)
   end
   Error("no button matching '#{label_or_selector}'")
 end
 
-## Hit-tests `(x, y)` on the laid-out page and triggers any link, checkbox, details summary, or submit button there.
+## Hit-tests `(x, y)` on the laid-out page and triggers any JS handler, link, checkbox, details, or submit button there.
 fn click_at(b: ArvoBrowser, app: ApiTest.App, x: Float, y: Float) : Result(ArvoBrowser, Text)
   hr = try Paint.hit_test(b.view.display_list, x, y).or_fail("nothing clickable at (#{x}, #{y})")
+  var cur = b
+  var stopped? = false
+  has_js? = hr.kind is Paint.HitButton(name: _, value: _) or
+    Js.has_click_handler?(cur.view.doc, cur.view.state.js_state, hr.node_id)
+  if has_js?
+    (after_js, prev?) = try dispatch_arvo_click(cur, app, hr.node_id)
+    cur = after_js
+    stopped? = prev?
+    if after_js.view.state.url != b.view.state.url
+      return Ok(after_js)
+    end
+  end
+  if hr.kind is Paint.HitButton(name: _, value: _) or stopped?
+    return Ok(cur)
+  end
   case hr.kind
-    Paint.HitLink(href: href): visit(b, app, href)
+    Paint.HitLink(href: href): visit(cur, app, href)
     Paint.HitCheckbox(name: _, value: _, checked?: _):
-      var out = b
-      out.view = Session.toggle_checkbox(b.view, hr.node_id)
+      var out = cur
+      out.view = Session.toggle_checkbox(cur.view, hr.node_id)
       Ok(out)
     Paint.HitToggleDetails(details_node_id: det_id, open?: _):
-      var out = b
-      out.view = Session.toggle_details(b.view, det_id)
+      var out = cur
+      out.view = Session.toggle_details(cur.view, det_id)
       Ok(out)
-    Paint.HitInput(name: _, input_type: _, value: _, placeholder: _): Ok(b)
+    Paint.HitInput(name: _, input_type: _, value: _, placeholder: _): Ok(cur)
+    Paint.HitButton(name: _, value: _): Ok(cur)
     Paint.HitSubmit(form_node_id: fid, name: sname, value: sval):
       sn = if sname.empty?: None else: Some(sname)
       sv = if sname.empty?: None else: Some(sval)
-      submit_form_node(b, app, fid, sn, sv)
+      submit_form_node(cur, app, fid, sn, sv)
   end
 end
 
@@ -932,6 +1078,8 @@ fn inertia_partial(
     form_values: {},
     checked_boxes: initial_checked_boxes(doc),
     open_details: Dom.initial_open_details(doc),
+    mutated_doc: None,
+    js_state: b.view.state.js_state,
     viewport_w: b.view.state.viewport_w,
     viewport_h: b.view.state.viewport_h,
     scroll_y: 0.0
@@ -1122,4 +1270,9 @@ test "arvo overlap assertions, agent snapshot, and display list diff"
   assert select_option(b2_open, "Language", "Spanish") is Ok(b2_sel)
   sel_id = query(b2_sel, "#lang-sel") or stop "sel_id"
   assert b2_sel.view.state.form_values.get("#{sel_id}") == Some("es")
+
+  # JS eval + console logs on synthetic document
+  assert eval_js(b2_sel, "console.log('arvo-eval'); 6 * 7") is Ok((b3, "42"))
+  assert console_logs(b3) == ["arvo-eval"]
+  assert script_errors(b3).empty?
 end

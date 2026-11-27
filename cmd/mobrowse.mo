@@ -3,7 +3,10 @@ module Mobrowse
 use Http
 use Json
 use Mobrowse.Dom
+use Mobrowse.Js
 use Mobrowse.Layout
+use Mobrowse.Mcp
+use Mobrowse.Net
 use Mobrowse.Paint
 use Mobrowse.Selector
 use Mobrowse.Session
@@ -121,7 +124,7 @@ end
 
 fn usage_text() : Text
   """
-    MoBrowse v0.5 — Pure-Mo Web Browser Engine
+    MoBrowse v0.6 — Pure-Mo Web Browser Engine
 
     Usage:
       mo run cmd/mobrowse.mo [--allow-hosts h1,h2] [--width N] [--height N] <command> ...
@@ -132,10 +135,12 @@ fn usage_text() : Text
       snapshot <url> [--json]  Emit numbered interactive [ref] snapshot for agents/CLI
       links <url>              List all resolved links on the page
       query <url> <selector>   Query elements using CSS selectors
+      eval <url> <code>        Fetch URL, run page scripts + eval JS <code>, print result
       layout <url>             Print laid-out box tree & horizontal overflow report
       svg <url> <out-file>     Export computed display list as standalone SVG
       inspect <url> [--json]   Emit full structured DOM/links/forms/display-list snapshot
       repl [url]               Start interactive terminal browser
+      mcp                      Start MCP JSON-RPC 2.0 server over stdin/stdout
     """
 end
 
@@ -147,6 +152,20 @@ fn print_links(console: Console, view: Session.PageView)
   end
   for l in ls
     console.print("[#{l.index}] #{l.label} -> #{l.href}")
+  end
+end
+
+fn repl_eval(console: Console, net: Network, view: Session.PageView, code: Text) : Session.PageView
+  case Session.eval_js_with_nav(net, view, code, Net.default_config())
+    Error(e):
+      console.print("js navigation error: #{e}")
+      view
+    Ok((nv, jres)):
+      case jres.error
+        Some(err): console.print("error: #{err}")
+        None: console.print(Js.val_to_text(jres.value))
+      end
+      nv
   end
 end
 
@@ -164,7 +183,7 @@ fn run_repl(
   end
   console.print("MoBrowse REPL — #{view.state.url} (#{view.doc.title})")
   console.print(
-    "Commands: open <url>, snapshot, text, links, click <ref|text>, type <ref> <val>, fill <field> <val>, submit, back, forward, query <sel>, svg <file>, quit"
+    "Commands: open <url>, snapshot, text, links, click <ref|text>, type <ref> <val>, fill <field> <val>, submit, eval <js>, console, back, forward, query <sel>, svg <file>, quit"
   )
   while true
     line_opt = console.read_line
@@ -177,7 +196,7 @@ fn run_repl(
       break
     else if cmd == "help"
       console.print(
-        "open <url> | snapshot | text | links | click <ref|text> | type <ref> <val> | fill <field> <val> | submit | back | forward | query <sel> | svg <file> | quit"
+        "open <url> | snapshot | text | links | click <ref|text> | type <ref> <val> | fill <field> <val> | submit | eval <js> | console | back | forward | query <sel> | svg <file> | quit"
       )
     else if cmd == "snapshot" or cmd == "snap"
       console.print(Session.format_agent_snapshot(Session.agent_snapshot(view)))
@@ -279,6 +298,20 @@ fn run_repl(
           end
         None: console.print("no <form> on page")
       end
+    else if cmd == "eval"
+      code = parts.drop(1).join(" ")
+      view = repl_eval(console, net, view, code)
+    else if cmd == "console"
+      if view.state.js_state.console_logs.empty? and view.state.js_state.errors.empty?
+        console.print("(no console output)")
+      else
+        for log_line in view.state.js_state.console_logs
+          console.print("[log] #{log_line}")
+        end
+        for err_line in view.state.js_state.errors
+          console.print("[error] #{err_line}")
+        end
+      end
     else if cmd == "svg"
       out_path = parts.get(1) or "page.svg"
       case files.write_text(out_path, Paint.to_svg(view.display_list))
@@ -302,6 +335,10 @@ fn main(args: Args, console: Console, network: Network, files: Files) : Result(U
   if sub.empty? or sub == "help" or sub == "--help" or sub == "-h"
     console.print(usage_text())
     return Ok(Unit)
+  end
+
+  if sub == "mcp"
+    return Mcp.run_stdio(console, net, opts.width, opts.height)
   end
 
   if sub == "repl"
@@ -342,6 +379,16 @@ fn main(args: Args, console: Console, network: Network, files: Files) : Result(U
     hits = Selector.query_selector_all(view.doc, sel)
     for nid in hits
       console.print(Dom.inner_text(view.doc, nid))
+    end
+  else if sub == "eval"
+    code = try opts.pos.get(2).or_fail("expected <code> after 'eval <url>'")
+    (v2, jres) = try Session.eval_js_with_nav(net, view, code, Net.default_config())
+    for log_line in v2.state.js_state.console_logs
+      console.print("[console] #{log_line}")
+    end
+    case jres.error
+      Some(err): return Error(err)
+      None: console.print(Js.val_to_text(jres.value))
     end
   else if sub == "layout"
     console.print(Layout.to_outline(view.layout, 120))
@@ -426,4 +473,31 @@ test "CLI renders text, queries selectors, writes SVG, emits JSON inspect, and r
   snap_json = c6.printed.first or stop "snap json"
   assert Json.decode[Session.AgentSnapshot](snap_json) is Ok(snap)
   assert snap.title == "CLI Test" and snap.refs.size == 1
+
+  c7 = Console.fake()
+  assert main(
+    Args.of([
+      "eval",
+      "about:showcase",
+      "document.getElementById('js-count').textContent = '42'; console.log('count=42'); document.getElementById('js-count').textContent;"
+    ]),
+    c7,
+    net,
+    f1
+  ) ==
+    Ok(Unit)
+  assert c7.printed.contains?("[console] count=42")
+  assert c7.printed.last == Some("42")
+
+  c8 = Console.fake_input([
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}",
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}",
+    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_navigate\",\"arguments\":{\"url\":\"http://example.org/start\"}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_snapshot\",\"arguments\":{}}}"
+  ])
+  assert main(Args.of(["mcp"]), c8, net, f1) == Ok(Unit)
+  assert c8.printed.size == 4
+  assert (c8.printed.get(1) or "").contains?("mobrowse_eval_js")
+  assert (c8.printed.get(2) or "").contains?("CLI Test")
+  assert (c8.printed.get(3) or "").contains?("Next Page")
 end

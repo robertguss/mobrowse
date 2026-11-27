@@ -46,6 +46,10 @@ fn viewer_html() : Text
           .insp-tab { flex: 1; padding: 8px 6px; font-size: 12px; font-weight: 600; background: none; border: none; color: #94a3b8; cursor: pointer; white-space: nowrap; }
           .insp-tab.active { color: #38bdf8; border-bottom: 2px solid #38bdf8; }
           .insp-body { flex: 1; overflow: auto; padding: 12px; font-family: ui-monospace, monospace; font-size: 12px; white-space: pre-wrap; word-break: break-word; color: #cbd5e1; }
+          .console-bar { display: none; gap: 6px; padding: 8px 10px; border-bottom: 1px solid #1e293b; background: #020617; }
+          .console-bar.open { display: flex; }
+          .console-input { flex: 1; background: #0f172a; color: #f8fafc; border: 1px solid #334155; border-radius: 5px; padding: 5px 8px; font-family: ui-monospace, monospace; font-size: 12px; outline: none; }
+          .console-input:focus { border-color: #38bdf8; }
           .status-bar { display: flex; justify-content: space-between; gap: 12px; padding: 5px 14px; background: #020617; border-top: 1px solid #1e293b; font-size: 12px; color: #94a3b8; font-family: ui-monospace, monospace; }
           .find-bar { display: none; align-items: center; gap: 8px; padding: 6px 14px; background: #0f172a; border-bottom: 1px solid #1e293b; font-size: 12px; }
           .find-bar.open { display: flex; }
@@ -104,8 +108,13 @@ fn viewer_html() : Text
               <button class="insp-tab" data-tab="layout">Layout</button>
               <button class="insp-tab" data-tab="network">Network</button>
               <button class="insp-tab" data-tab="links">Links</button>
+              <button class="insp-tab" data-tab="console">Console</button>
               <button class="insp-tab" data-tab="cmds">DisplayList</button>
             </div>
+            <form class="console-bar" id="console-form">
+              <input class="console-input" id="console-input" type="text" placeholder="JS: document.title" autocomplete="off" spellcheck="false" />
+              <button class="btn primary" type="submit">Run</button>
+            </form>
             <div class="insp-body" id="insp-body">Open Inspector or click Pick to inspect MoBrowse internals.</div>
           </aside>
         </div>
@@ -126,6 +135,9 @@ fn viewer_html() : Text
           const statusRight = document.getElementById('status-right');
           const inspector = document.getElementById('inspector');
           const inspBody = document.getElementById('insp-body');
+          const consoleForm = document.getElementById('console-form');
+          const consoleInput = document.getElementById('console-input');
+          const consoleHistory = [];
           const floatingInput = document.getElementById('floating-input');
           const viewportWrap = document.getElementById('viewport-wrap');
           const btnFind = document.getElementById('btn-find');
@@ -578,6 +590,17 @@ fn viewer_html() : Text
           }
 
           function renderInspectorTab() {
+            consoleForm.classList.toggle('open', activeTab === 'console');
+            if (activeTab === 'console') {
+              const logs = (currentFrame && currentFrame.console_logs) ? currentFrame.console_logs : [];
+              const errs = (currentFrame && currentFrame.script_errors) ? currentFrame.script_errors : [];
+              const sections = [];
+              if (logs.length) sections.push('=== CONSOLE LOGS ===\n' + logs.join('\n'));
+              if (errs.length) sections.push('=== SCRIPT ERRORS ===\n' + errs.join('\n'));
+              if (consoleHistory.length) sections.push('=== EVAL HISTORY ===\n' + consoleHistory.join('\n'));
+              inspBody.textContent = sections.length ? sections.join('\n\n') : 'No console output yet. Enter JavaScript above and click Run.';
+              return;
+            }
             if (activeTab === 'element') {
               if (!pickedNode || !pickedNode['found?']) {
                 inspBody.textContent = 'Enable Pick mode and click any element on the canvas to inspect its box model and computed styles.';
@@ -674,6 +697,9 @@ fn viewer_html() : Text
             } else if (hit.kind.hit_submit) {
               canvas.style.cursor = 'pointer';
               statusLeft.textContent = 'Submit: ' + hit.label;
+            } else if (hit.kind.hit_button) {
+              canvas.style.cursor = 'pointer';
+              statusLeft.textContent = 'Button: ' + (hit.label || hit.kind.hit_button.name || 'button');
             } else if (hit.kind.hit_checkbox) {
               canvas.style.cursor = 'pointer';
               statusLeft.textContent = 'Toggle: ' + hit.label;
@@ -791,6 +817,38 @@ fn viewer_html() : Text
 
           document.querySelectorAll('.insp-tab').forEach((t) => {
             t.addEventListener('click', () => selectInspectorTab(t.dataset.tab));
+          });
+
+          consoleForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const code = (consoleInput.value || '').trim();
+            if (!code) return;
+            try {
+              const res = await fetch('/api/eval', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ code })
+              });
+              const data = await res.json();
+              if (!res.ok) {
+                consoleHistory.push('> ' + code + '\n! ' + (data.reason || JSON.stringify(data)));
+                renderInspectorTab();
+                return;
+              }
+              if (data.error) {
+                consoleHistory.push('> ' + code + '\n! ' + data.error);
+              } else {
+                consoleHistory.push('> ' + code + '\n< ' + (data.result ?? 'undefined'));
+              }
+              if (data.frame) {
+                paintDisplayList(data.frame);
+              }
+              consoleInput.value = '';
+              renderInspectorTab();
+            } catch (err) {
+              consoleHistory.push('> ' + code + '\n! ' + err.message);
+              renderInspectorTab();
+            }
           });
 
           btnFind.addEventListener('click', () => {

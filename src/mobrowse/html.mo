@@ -532,6 +532,25 @@ fn ignore_ws_parent?(tag: Text) : Bool
   ignore_ws_parent_set.has?(tag)
 end
 
+fn inline_js_script_attrs?(attrs: List((Text, Text))) : Bool
+  var has_src? = false
+  var ok_type? = true
+  for (k, v) in attrs
+    if k == "src"
+      has_src? = true
+      break
+    else if k == "type"
+      low = (v.trim.ascii_lowercase.split(";").first or "").trim
+      ok_type? = low.empty? or
+        low == "text/javascript" or
+        low == "application/javascript" or
+        low == "text/ecmascript" or
+        low == "application/ecmascript"
+    end
+  end
+  not has_src? and ok_type?
+end
+
 ## Parses `html` into a `Dom.Document`, bounding scanned input bytes and emitted nodes.
 fn parse_with_limits(html: Text, max_bytes: Int, max_nodes: Int) : Dom.Document
   raw_bs = html.bytes
@@ -821,8 +840,10 @@ fn parse_with_limits(html: Text, max_bytes: Int, max_nodes: Int) : Dom.Document
         if tag == "script" or tag == "style"
           if not self_closing
             is_style? = tag == "style"
+            keep_raw? = is_style? or inline_js_script_attrs?(attrs)
             cl_bs = tag.bytes
-            var style_parts = if is_style? and not after.empty?: [after] else: []
+            var style_parts = if keep_raw? and not after.empty?: [after] else: []
+            var raw_len = if keep_raw?: after.byte_count else: 0
             var end_after = ""
             var found_close? = false
             while ci < chunks_n
@@ -833,11 +854,14 @@ fn parse_with_limits(html: Text, max_bytes: Int, max_nodes: Int) : Dom.Document
                 found_close? = true
                 break
               end
-              if is_style?
+              if keep_raw? and (is_style? or raw_len <= 32768)
                 style_parts = style_parts.append("<#{c_nxt}")
+                raw_len = raw_len + 1 + c_nxt.byte_count
               end
             end
-            if is_style? and not style_parts.empty? and nodes.size < max_nodes
+            if keep_raw? and (is_style? or raw_len <= 32768) and
+              not style_parts.empty? and
+              nodes.size < max_nodes
               tid = nodes.size
               nodes = nodes.append(
                 Dom.Node(
@@ -987,6 +1011,7 @@ test "HTML parser handles real-world malformed tags, entities, tables, forms, an
   doc = parse(sample)
   assert doc.title == "News & Updates — Demo"
   assert Dom.style_texts(doc) == [".box { color: red; } /* <p> ignored inside style */"]
+  assert Dom.script_texts(doc).map(fn(p) p.1 end) == ["if (1 < 2) { alert('</p>'); }"]
   assert Dom.find_by_tag(doc, "p").size == 2
   assert Dom.find_by_tag(doc, "li").size == 2
   assert Dom.find_by_tag(doc, "tr").size == 2

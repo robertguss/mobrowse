@@ -9,6 +9,7 @@ DisplayListDiff(..),
 paint,
 paint_with_images,
 paint_with_state,
+paint_with_interactive,
 hit_test,
 diff_display_lists,
 to_svg,
@@ -94,6 +95,7 @@ enum HitKind
   HitLink(href: Text)
   HitInput(name: Text, input_type: Text, value: Text, placeholder: Text)
   HitCheckbox(name: Text, value: Text, checked?: Bool)
+  HitButton(name: Text, value: Text)
   HitSubmit(form_node_id: Int, name: Text, value: Text)
   HitToggleDetails(details_node_id: Int, open?: Bool)
 end
@@ -393,12 +395,30 @@ fn unpack_paint_style(st: Style.ComputedStyle) : (
   end
 end
 
+fn clickable_ancestor_of(doc: Dom.Document, node_id: Int, clickable_nodes: Set(Int)) : Option(Int)
+  return None if clickable_nodes.empty?
+  var cur = Some(node_id)
+  var guard = 0
+  while cur is Some(cid) and guard <= 16
+    if clickable_nodes.has?(cid)
+      return Some(cid)
+    end
+    cur = case doc.nodes.get(cid)
+      Some(n): n.parent
+      None: None
+    end
+    guard += 1
+  end
+  None
+end
+
 fn emit_box_self(
   doc: Dom.Document,
   _styles: Style.StyleTree,
   node_links: List(Option((Int, Text))),
   images: Map(Text, LoadedImage),
   open_details: Set(Int),
+  clickable_nodes: Set(Int),
   lb: Layout.LayoutBox,
   st_vis_hid?: Bool,
   st_op: Float,
@@ -465,6 +485,7 @@ fn emit_box_self(
             None: Unit
           end
         end
+        var summary_hit? = false
         if Dom.tag_of(doc, lb.node_id) == Some("summary")
           if doc.nodes.get(lb.node_id) is Some(sn)
             if sn.parent is Some(det_id) and Dom.tag_of(doc, det_id) == Some("details")
@@ -479,8 +500,25 @@ fn emit_box_self(
                   label: Dom.inner_text(doc, lb.node_id).trim
                 )
               )
+              summary_hit? = true
             end
           end
+        end
+        if not summary_hit? and
+          (node_links.get(lb.node_id) or None) is None and (
+            clickable_nodes.has?(lb.node_id) or Dom.has_attr?(doc, lb.node_id, "onclick")
+          )
+          out_hits = out_hits.append(
+            HitRegion(
+              node_id: lb.node_id,
+              x: bb.x,
+              y: bb.y,
+              w: bb.w,
+              h: bb.h,
+              kind: HitButton(name: Dom.id_attr(doc, lb.node_id) or "", value: ""),
+              label: Dom.inner_text(doc, lb.node_id).trim
+            )
+          )
         end
         out_cmds = paint_borders(bb, brd_w, brd_c, brd_r, out_cmds)
       end
@@ -512,6 +550,22 @@ fn emit_box_self(
               w: max_f(hw, 8.0),
               h: max_f(hh, 14.0),
               kind: HitLink(href: href),
+              label: txt.trim
+            )
+          )
+        else if clickable_ancestor_of(doc, lb.node_id, clickable_nodes) is Some(click_nid)
+          hx = if has_inline_chrome?: bb.x else: lb.content.x
+          hy = if has_inline_chrome?: bb.y else: lb.content.y
+          hw = if has_inline_chrome?: bb.w else: lb.content.w
+          hh = if has_inline_chrome?: bb.h else: lb.content.h
+          out_hits = out_hits.append(
+            HitRegion(
+              node_id: click_nid,
+              x: hx,
+              y: hy,
+              w: max_f(hw, 8.0),
+              h: max_f(hh, 14.0),
+              kind: HitButton(name: Dom.id_attr(doc, click_nid) or "", value: ""),
               label: txt.trim
             )
           )
@@ -695,6 +749,18 @@ fn emit_box_self(
                 label: label
               )
             )
+          else
+            out_hits = out_hits.append(
+              HitRegion(
+                node_id: lb.node_id,
+                x: bb.x,
+                y: bb.y,
+                w: bb.w,
+                h: bb.h,
+                kind: HitButton(name: name, value: value),
+                label: label
+              )
+            )
           end
       end
     Layout.BoxImage(alt: alt, src: src):
@@ -838,6 +904,7 @@ fn emit_box_self(
             None: Unit
           end
         end
+        var summary_hit? = false
         if Dom.tag_of(doc, lb.node_id) == Some("summary")
           if doc.nodes.get(lb.node_id) is Some(sn)
             if sn.parent is Some(det_id) and Dom.tag_of(doc, det_id) == Some("details")
@@ -852,8 +919,25 @@ fn emit_box_self(
                   label: Dom.inner_text(doc, lb.node_id).trim
                 )
               )
+              summary_hit? = true
             end
           end
+        end
+        if not summary_hit? and
+          (node_links.get(lb.node_id) or None) is None and (
+            clickable_nodes.has?(lb.node_id) or Dom.has_attr?(doc, lb.node_id, "onclick")
+          )
+          out_hits = out_hits.append(
+            HitRegion(
+              node_id: lb.node_id,
+              x: bb.x,
+              y: bb.y,
+              w: bb.w,
+              h: bb.h,
+              kind: HitButton(name: Dom.id_attr(doc, lb.node_id) or "", value: ""),
+              label: Dom.inner_text(doc, lb.node_id).trim
+            )
+          )
         end
         out_cmds = paint_borders(bb, brd_w, brd_c, brd_r, out_cmds)
       end
@@ -940,6 +1024,7 @@ fn paint_stacking_context(
   node_links: List(Option((Int, Text))),
   images: Map(Text, LoadedImage),
   open_details: Set(Int),
+  clickable_nodes: Set(Int),
   tree: Layout.LayoutTree,
   sc_box_id: Int
 ) : (List(PaintCmd), List(HitRegion))
@@ -959,6 +1044,7 @@ fn paint_stacking_context(
     node_links,
     images,
     open_details,
+    clickable_nodes,
     lb,
     st_vh?,
     st_op,
@@ -1010,6 +1096,7 @@ fn paint_stacking_context(
         node_links,
         images,
         open_details,
+        clickable_nodes,
         tree,
         cid
       )
@@ -1030,7 +1117,18 @@ fn paint_stacking_context(
         end
       end
     else
-      (c2, h2) = emit_box_self(doc, styles, node_links, images, open_details, cb, c_vh?, c_op, cst)
+      (c2, h2) = emit_box_self(
+        doc,
+        styles,
+        node_links,
+        images,
+        open_details,
+        clickable_nodes,
+        cb,
+        c_vh?,
+        c_op,
+        cst
+      )
       pos_auto? = in_pos_auto? or c_pos != Css.PosStatic
       if pos_auto?
         if not c2.empty?
@@ -1071,7 +1169,16 @@ fn paint_stacking_context(
 
   neg_sorted = neg_scs.sort_by(fn(p) p.0 end)
   for (_, child_sc) in neg_sorted
-    (nc, nh) = paint_stacking_context(doc, styles, node_links, images, open_details, tree, child_sc)
+    (nc, nh) = paint_stacking_context(
+      doc,
+      styles,
+      node_links,
+      images,
+      open_details,
+      clickable_nodes,
+      tree,
+      child_sc
+    )
     if not nc.empty?
       out_cmds = out_cmds.concat(nc)
     end
@@ -1095,7 +1202,16 @@ fn paint_stacking_context(
 
   pos_sorted = pos_scs.sort_by(fn(p) p.0 end)
   for (_, child_sc) in pos_sorted
-    (nc, nh) = paint_stacking_context(doc, styles, node_links, images, open_details, tree, child_sc)
+    (nc, nh) = paint_stacking_context(
+      doc,
+      styles,
+      node_links,
+      images,
+      open_details,
+      clickable_nodes,
+      tree,
+      child_sc
+    )
     if not nc.empty?
       out_cmds = out_cmds.concat(nc)
     end
@@ -1114,13 +1230,14 @@ fn paint_stacking_context(
   (out_cmds, out_hits)
 end
 
-## Generates a `DisplayList` and hit regions with decoded images and interactive `<details>` open state.
-fn paint_with_state(
+## Generates a `DisplayList` and hit regions with decoded images, `<details>`, and interactive JS clickable nodes.
+fn paint_with_interactive(
   doc: Dom.Document,
   styles: Style.StyleTree,
   layout: Layout.LayoutTree,
   images: Map(Text, LoadedImage),
-  open_details: Set(Int)
+  open_details: Set(Int),
+  clickable_nodes: Set(Int)
 ) : DisplayList
   bg = root_canvas_bg(doc, styles)
   node_links = compute_node_links(doc)
@@ -1130,6 +1247,7 @@ fn paint_with_state(
     node_links,
     images,
     open_details,
+    clickable_nodes,
     layout,
     layout.root
   )
@@ -1140,6 +1258,17 @@ fn paint_with_state(
     commands: cmds,
     hit_regions: hits
   )
+end
+
+## Generates a `DisplayList` and hit regions with decoded images and interactive `<details>` open state.
+fn paint_with_state(
+  doc: Dom.Document,
+  styles: Style.StyleTree,
+  layout: Layout.LayoutTree,
+  images: Map(Text, LoadedImage),
+  open_details: Set(Int)
+) : DisplayList
+  paint_with_interactive(doc, styles, layout, images, open_details, Set.empty)
 end
 
 ## Generates a `DisplayList` and hit regions using decoded cached `images` for `<img>` and background images.

@@ -8,7 +8,9 @@ use Mobrowse.Cookie
 use Mobrowse.Css
 use Mobrowse.Dom
 use Mobrowse.Html
+use Mobrowse.Js
 use Mobrowse.Layout
+use Mobrowse.Mcp
 use Mobrowse.Net
 use Mobrowse.Paint
 use Mobrowse.Png
@@ -48,12 +50,17 @@ struct TabIdInput
   id: Text
 end
 
+struct EvalInput
+  code: Text
+end
+
 struct ActInput
   action: Text
   ref_id: Option(Int)
   text: Option(Text)
   value: Option(Text)
   url: Option(Text)
+  code: Option(Text)
   scroll_y: Option(Float)
   delta_y: Option(Float)
 end
@@ -85,6 +92,8 @@ struct ViewerFrame
   network_stats: Session.NetworkStats
   pending_stylesheets: Int
   pending_images: Int
+  console_logs: List(Text)
+  script_errors: List(Text)
   display_list: Paint.DisplayList
 end
 
@@ -152,9 +161,11 @@ api
   post "/api/resize" post_resize
   get "/api/snapshot" get_snapshot
   post "/api/act" post_act
+  post "/api/eval" post_eval
   get "/api/inspect" get_inspect
   post "/api/inspect_at" post_inspect_at
   get "/api/svg" get_svg
+  post "/mcp" post_mcp
 
   status BadAction(_) = 400
   status ServerError(_) = 500
@@ -174,7 +185,7 @@ fn viewer_fetch_config() : Net.FetchConfig
     max_total_image_bytes: 131072,
     max_image_pixels: 32768,
     max_image_out_dim: 128,
-    user_agent: "MoBrowse/0.5 (Pure-Mo Browser Engine)"
+    user_agent: "MoBrowse/0.6 (Pure-Mo Browser Engine)"
   )
 end
 
@@ -200,7 +211,7 @@ fn viewer_image_config() : Net.FetchConfig
     max_total_image_bytes: 262144,
     max_image_pixels: 65536,
     max_image_out_dim: 96,
-    user_agent: "MoBrowse/0.5 (Pure-Mo Browser Engine)"
+    user_agent: "MoBrowse/0.6 (Pure-Mo Browser Engine)"
   )
 end
 
@@ -487,6 +498,8 @@ fn to_frame(
     network_stats: view.state.network_stats,
     pending_stylesheets: pending_stylesheets,
     pending_images: pending_images,
+    console_logs: view.state.js_state.console_logs,
+    script_errors: view.state.js_state.errors,
     display_list: view.display_list
   )
 end
@@ -591,10 +604,16 @@ fn encode_hit_region_json(hr: Paint.HitRegion) : Text
     Paint.HitSubmit(form_node_id: fid, name: n, value: v): "{\"hit_submit\":{\"form_node_id\":#{fid},\"name\":#{jq(
       n
     )},\"value\":#{jq(v)}}}"
+    Paint.HitButton(name: n, value: v): "{\"hit_button\":{\"name\":#{jq(n)},\"value\":#{jq(v)}}}"
   end
   "{\"node_id\":#{hr.node_id},\"x\":#{hr.x},\"y\":#{hr.y},\"w\":#{hr.w},\"h\":#{hr.h},\"kind\":#{kind_j},\"label\":#{jq(
     hr.label
   )}}"
+end
+
+fn encode_str_list(items: List(Text)) : Text
+  parts = items.map(fn(s) jq(s) end)
+  "[#{parts.join(",")}]"
 end
 
 fn encode_frame_json(f: ViewerFrame) : Text
@@ -608,6 +627,8 @@ fn encode_frame_json(f: ViewerFrame) : Text
   for b in f.broken_assets
     bs = bs.append(jq(b))
   end
+  cl_j = encode_str_list(f.console_logs)
+  se_j = encode_str_list(f.script_errors)
   ns = f.network_stats
   ns_j = "{\"wire_bytes\":#{ns.wire_bytes},\"decoded_bytes\":#{ns.decoded_bytes},\"content_encoding\":#{jq(
     ns.content_encoding
@@ -630,7 +651,7 @@ fn encode_frame_json(f: ViewerFrame) : Text
     .viewport_w},\"viewport_h\":#{f.viewport_h},\"content_height\":#{f.content_height},\"scroll_y\":#{f
     .scroll_y},\"broken_assets\":[#{bs.join(",")}],\"node_count\":#{f.node_count},\"rule_count\":#{f
     .rule_count},\"box_count\":#{f.box_count},\"overflow_count\":#{f.overflow_count},\"network_stats\":#{ns_j},\"pending_stylesheets\":#{f
-    .pending_stylesheets},\"pending_images\":#{f.pending_images},\"display_list\":#{dl_j}}"
+    .pending_stylesheets},\"pending_images\":#{f.pending_images},\"console_logs\":#{cl_j},\"script_errors\":#{se_j},\"display_list\":#{dl_j}}"
 end
 
 fn json_ok(raw: Text) : Result(Api.Response, ViewerError)
@@ -677,12 +698,12 @@ fn ensure_active_tab(db: Sqlite.Database) : Result(Text, ViewerError)
   Ok(tab_id)
 end
 
-fn save_tab_view_for(
+fn save_tab_frame_json(
   db: Sqlite.Database,
   tab_id: Text,
   view: Session.PageView,
   allow_hydrate?: Bool
-) : Result(Api.Response, ViewerError)
+) : Result(Text, ViewerError)
   try ensure_schema(db)
   ttl = if view.doc.title.empty?: view.state.url else: view.doc.title
   state_json = Json.encode(view.state)
@@ -732,6 +753,16 @@ fn save_tab_view_for(
     "INSERT INTO browser_tab_cache (id, tabs_sig, frame_json, inspect_json) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET tabs_sig = excluded.tabs_sig, frame_json = excluded.frame_json, inspect_json = excluded.inspect_json",
     [Sqlite.String(tab_id), Sqlite.String(sig), Sqlite.String(frame_json), Sqlite.String("")]
   ).map_error(fn(e) ServerError(reason: "#{e}") end)
+  Ok(frame_json)
+end
+
+fn save_tab_view_for(
+  db: Sqlite.Database,
+  tab_id: Text,
+  view: Session.PageView,
+  allow_hydrate?: Bool
+) : Result(Api.Response, ViewerError)
+  frame_json = try save_tab_frame_json(db, tab_id, view, allow_hydrate?)
   json_ok(frame_json)
 end
 
@@ -837,6 +868,8 @@ fn empty_tab_state(viewport_w: Float, viewport_h: Float) : Session.TabState
     status: 200,
     content_type: "text/html",
     html: "",
+    mutated_doc: None,
+    js_state: Js.empty_state(),
     stylesheets: [],
     images: [],
     broken_assets: [],
@@ -888,6 +921,40 @@ fn same_viewer_doc_fragment?(cur_raw: Text, target: Url.Url) : Bool
       cur.port == target.port and
       cur.path == target.path and
       cur.query == target.query
+  end
+end
+
+struct JsInitState
+  doc: Dom.Document
+  mutated_doc: Option(Dom.Document)
+  js_state: Js.JsState
+  form_values: Map(Text, Text)
+  checked_boxes: List(Int)
+  html: Text
+end
+
+fn init_page_scripts(is_html: Bool, page_html: Text, doc: Dom.Document, final_url_s: Text) : JsInitState
+  if is_html and page_html.byte_count <= 65536 and Js.has_page_scripts?(page_html)
+    jres = Js.run_page_scripts(doc, final_url_s, {}, [], Js.default_config())
+    mut_opt = if jres.doc_mutated?: Some(jres.doc) else: None
+    h_out = if jres.doc_mutated?: Dom.to_html(jres.doc) else: page_html
+    JsInitState(
+      doc: jres.doc,
+      mutated_doc: mut_opt,
+      js_state: jres.state,
+      form_values: jres.form_values,
+      checked_boxes: jres.checked_boxes,
+      html: h_out
+    )
+  else
+    JsInitState(
+      doc: doc,
+      mutated_doc: None,
+      js_state: Js.empty_state(),
+      form_values: {},
+      checked_boxes: [],
+      html: page_html
+    )
   end
 end
 
@@ -1047,11 +1114,14 @@ fn viewer_navigate(
     image_count: cached_imgs.size,
     cache_hits: cache_hits
   )
+  jinit = init_page_scripts(is_html, page_html, doc, Url.to_text(final_u))
   next_st = Session.TabState(
     url: Url.to_text(final_u),
     status: resp.status,
     content_type: ct,
-    html: page_html,
+    html: jinit.html,
+    mutated_doc: jinit.mutated_doc,
+    js_state: jinit.js_state,
     stylesheets: sheets,
     images: cached_imgs,
     broken_assets: broken_css,
@@ -1059,14 +1129,14 @@ fn viewer_navigate(
     cookies: cur_jar,
     back_stack: next_back,
     forward_stack: next_fwd,
-    form_values: {},
-    checked_boxes: [],
-    open_details: Dom.initial_open_details(doc),
+    form_values: jinit.form_values,
+    checked_boxes: jinit.checked_boxes,
+    open_details: Dom.initial_open_details(jinit.doc),
     viewport_w: base_state.viewport_w,
     viewport_h: base_state.viewport_h,
     scroll_y: 0.0
   )
-  view0 = Session.render_with_doc(next_st, doc)
+  view0 = Session.render_with_doc(next_st, jinit.doc)
   if not final_u.fragment.empty?
     if Session.find_anchor_y(view0, final_u.fragment) is Some(ay)
       var upd = view0
@@ -1158,13 +1228,17 @@ fn post_click(db: Sqlite.Database, network: Network, input: ClickInput) : Result
         Some(hr):
           case hr.kind
             Paint.HitLink(href: href):
-              next_view = try viewer_navigate(db, network, st, href, true, false)
-              return save_tab_view_for(db, active_id, next_view, true)
+              if st.js_state.listeners.empty?
+                next_view = try viewer_navigate(db, network, st, href, true, false)
+                return save_tab_view_for(db, active_id, next_view, true)
+              end
             Paint.HitInput(name: _, input_type: _, value: _, placeholder: _): return get_state(db)
-            Paint.HitCheckbox(name: _, value: _, checked?: _) | Paint.HitToggleDetails(
-              details_node_id: _,
-              open?: _
-            ) | Paint.HitSubmit(form_node_id: _, name: _, value: _): Unit
+            Paint.HitButton(name: _, value: _) | Paint.HitCheckbox(name: _, value: _, checked?: _) | Paint
+              .HitToggleDetails(details_node_id: _, open?: _) | Paint.HitSubmit(
+                form_node_id: _,
+                name: _,
+                value: _
+              ): Unit
           end
       end
     end
@@ -1247,7 +1321,7 @@ fn post_load_stylesheets(db: Sqlite.Database, network: Network) : Result(Api.Res
     return get_state(db)
   end
   base_url = try Url.parse(st.url).map_error(fn(e) BadAction(reason: e) end)
-  doc = Html.parse(st.html)
+  doc = Session.doc_of_state(st)
   css_cfg = viewer_stylesheet_config()
   pending_urls = collect_pending_stylesheet_urls(doc, st, css_cfg)
   if pending_urls.empty?
@@ -1388,7 +1462,7 @@ fn post_load_images(db: Sqlite.Database, network: Network) : Result(Api.Response
     return get_state(db)
   end
   base_url = try Url.parse(st.url).map_error(fn(e) BadAction(reason: e) end)
-  doc = Html.parse(st.html)
+  doc = Session.doc_of_state(st)
   bg_urls = collect_bg_urls_if_needed(doc, st)
   pending_srcs = try collect_pending_image_srcs(db, doc, bg_urls, st)
   if pending_srcs.empty?
@@ -1564,6 +1638,18 @@ fn post_act(db: Sqlite.Database, network: Network, input: ActInput) : Result(
   else if act == "navigate"
     raw_u = try input.url.or_fail(BadAction(reason: "missing url"))
     return post_navigate(db, network, NavInput(url: raw_u))
+  else if act == "eval_js"
+    raw_c = try (
+      case input.code
+        Some(c): Some(c)
+        None: input.text
+      end
+    ).or_fail(BadAction(reason: "missing code for eval_js"))
+    (_, jres, frame_json) = try eval_on_active_tab(db, network, raw_c)
+    if jres.error is Some(err)
+      return Error(BadAction(reason: err))
+    end
+    return json_ok(frame_json)
   end
 
   active_id = try ensure_active_tab(db)
@@ -1589,7 +1675,7 @@ fn post_act(db: Sqlite.Database, network: Network, input: ActInput) : Result(
   )
 
   if act == "click_ref"
-    if r.role == "link"
+    if r.role == "link" and not Js.has_click_handler?(view.doc, view.state.js_state, r.node_id)
       if r.href is Some(href)
         next_view = try viewer_navigate(db, network, st, href, true, false)
         return save_tab_view_for(db, active_id, next_view, true)
@@ -1830,6 +1916,257 @@ fn get_svg(db: Sqlite.Database) : Result(Api.Response, ViewerError)
   end
   svg = Paint.to_svg(dl)
   Ok(Api.response(200, [("Content-Type", "image/svg+xml; charset=utf-8")], svg.bytes))
+end
+
+fn verr_text(e: ViewerError) : Text
+  case e
+    BadAction(reason: r) | ServerError(reason: r): r
+  end
+end
+
+fn eval_on_active_tab(db: Sqlite.Database, network: Network, code: Text) : Result(
+  (Session.PageView, Js.JsResult, Text),
+  ViewerError
+)
+  active_id = try ensure_active_tab(db)
+  st = try load_tab_state_for(db, active_id)
+  view = Session.render_state(st)
+  (nv, jres) = try Session.eval_js_with_nav(network, view, code, viewer_fetch_config()).map_error(
+    fn(e) BadAction(reason: e) end
+  )
+  frame_json = try save_tab_frame_json(db, active_id, nv, true)
+  Ok((nv, jres, frame_json))
+end
+
+## Evaluates JavaScript in the active tab and returns result, console logs, errors, and updated frame.
+fn post_eval(db: Sqlite.Database, network: Network, input: EvalInput) : Result(
+  Api.Response,
+  ViewerError
+)
+  (nv, jres, frame_json) = try eval_on_active_tab(db, network, input.code)
+  cl_j = encode_str_list(nv.state.js_state.console_logs)
+  se_j = encode_str_list(nv.state.js_state.errors)
+  res_j = jq(Js.val_to_text(jres.value))
+  err_j = jopt_str(jres.error)
+  json_ok(
+    "{\"result\":#{res_j},\"error\":#{err_j},\"console_logs\":#{cl_j},\"script_errors\":#{se_j},\"frame\":#{frame_json}}"
+  )
+end
+
+fn mcp_load_active(db: Sqlite.Database) : Result((Text, Session.TabState, Session.PageView), Text)
+  active_id = try ensure_active_tab(db).map_error(verr_text)
+  st = try load_tab_state_for(db, active_id).map_error(verr_text)
+  Ok((active_id, st, Session.render_state(st)))
+end
+
+fn mcp_find_ref(view: Session.PageView, ref_id: Int) : Result(
+  (Session.AgentRef, Float, Float),
+  Text
+)
+  snap = Session.agent_snapshot(view)
+  for r in snap.refs
+    if r.ref_id == ref_id
+      dx = if r.w >= 4.0: r.w / 2.0 else: 1.0
+      dy = if r.h >= 4.0: r.h / 2.0 else: 1.0
+      return Ok((r, r.x + dx, r.y + dy))
+    end
+  end
+  Error("ref [#{ref_id}] not found on current page")
+end
+
+fn mcp_v_navigate(db: Sqlite.Database, network: Network, args: Map(Text, Json)) : Result(Text, Text)
+  url = try Mcp.arg_text(args, "url")
+  (active_id, st, _) = try mcp_load_active(db)
+  nv = try viewer_navigate(db, network, st, url, true, false).map_error(verr_text)
+  _ = try save_tab_frame_json(db, active_id, nv, true).map_error(verr_text)
+  Ok(Mcp.format_page_summary(nv, None))
+end
+
+fn mcp_v_snapshot(db: Sqlite.Database) : Result(Text, Text)
+  (_, _, view) = try mcp_load_active(db)
+  Ok(Mcp.format_page_summary(view, None))
+end
+
+fn mcp_v_click(db: Sqlite.Database, network: Network, args: Map(Text, Json)) : Result(Text, Text)
+  (active_id, st, view) = try mcp_load_active(db)
+  if try Mcp.opt_int(args, "ref") is Some(rid)
+    (r, cx, cy) = try mcp_find_ref(view, rid)
+    if r.role == "link" and not Js.has_click_handler?(view.doc, view.state.js_state, r.node_id)
+      if r.href is Some(href)
+        nv = try viewer_navigate(db, network, st, href, true, false).map_error(verr_text)
+        _ = try save_tab_frame_json(db, active_id, nv, true).map_error(verr_text)
+        return Ok(Mcp.format_page_summary(nv, Some("Click outcome: navigated")))
+      end
+    end
+    (nv, act) = try Session.click_at_with_config(network, view, cx, cy, viewer_fetch_config())
+    _ = try save_tab_frame_json(db, active_id, nv, true).map_error(verr_text)
+    return Ok(Mcp.format_page_summary(nv, Some("Click outcome: #{act}")))
+  end
+  x_opt = try Mcp.opt_float(args, "x")
+  y_opt = try Mcp.opt_float(args, "y")
+  case (x_opt, y_opt)
+    (Some(xv), Some(yv)):
+      (nv, act) = try Session.click_at_with_config(network, view, xv, yv, viewer_fetch_config())
+      _ = try save_tab_frame_json(db, active_id, nv, true).map_error(verr_text)
+      Ok(Mcp.format_page_summary(nv, Some("Click outcome: #{act}")))
+    (None, _) | (_, None): Error("provide 'ref' or both numeric 'x' and 'y'")
+  end
+end
+
+fn mcp_v_type(db: Sqlite.Database, args: Map(Text, Json)) : Result(Text, Text)
+  rid = try Mcp.arg_int(args, "ref")
+  val = try Mcp.arg_text(args, "value")
+  (active_id, _, view) = try mcp_load_active(db)
+  (r, _, _) = try mcp_find_ref(view, rid)
+  nv = Session.set_input_value(view, r.node_id, val)
+  _ = try save_tab_frame_json(db, active_id, nv, false).map_error(verr_text)
+  Ok(Mcp.format_page_summary(nv, Some("Typed '#{val}' into [#{rid}] #{r.role}")))
+end
+
+fn mcp_v_submit(db: Sqlite.Database, network: Network, args: Map(Text, Json)) : Result(Text, Text)
+  (active_id, _, view) = try mcp_load_active(db)
+  if try Mcp.opt_int(args, "button_ref") is Some(brid)
+    (_, cx, cy) = try mcp_find_ref(view, brid)
+    (nv, act) = try Session.click_at_with_config(network, view, cx, cy, viewer_fetch_config())
+    _ = try save_tab_frame_json(db, active_id, nv, true).map_error(verr_text)
+    return Ok(Mcp.format_page_summary(nv, Some("Submitted via [#{brid}]: #{act}")))
+  end
+  fid = case try Mcp.opt_int(args, "form_node_id")
+    Some(id): id
+    None:
+      case Dom.forms(view.doc).first
+        Some(f): f.form_id
+        None: return Error("no <form> found on current page")
+      end
+  end
+  nv = try Session.submit_form_with_config(network, view, fid, None, None, viewer_fetch_config())
+  _ = try save_tab_frame_json(db, active_id, nv, true).map_error(verr_text)
+  Ok(Mcp.format_page_summary(nv, Some("Submitted form ##{fid}")))
+end
+
+fn mcp_v_eval(db: Sqlite.Database, network: Network, args: Map(Text, Json)) : Result(Text, Text)
+  code = try Mcp.arg_text(args, "code")
+  (nv, jres, _) = try eval_on_active_tab(db, network, code).map_error(verr_text)
+  if jres.error is Some(err)
+    return Error("JS error: #{err}")
+  end
+  Ok(Mcp.format_page_summary(nv, Some("JS result: #{Js.val_to_text(jres.value)}")))
+end
+
+fn mcp_v_back(db: Sqlite.Database, network: Network) : Result(Text, Text)
+  (active_id, st, _) = try mcp_load_active(db)
+  nv = try Session.back_with_config(network, st, viewer_fetch_config())
+  _ = try save_tab_frame_json(db, active_id, nv, true).map_error(verr_text)
+  Ok(Mcp.format_page_summary(nv, None))
+end
+
+fn mcp_v_forward(db: Sqlite.Database, network: Network) : Result(Text, Text)
+  (active_id, st, _) = try mcp_load_active(db)
+  nv = try Session.forward_with_config(network, st, viewer_fetch_config())
+  _ = try save_tab_frame_json(db, active_id, nv, true).map_error(verr_text)
+  Ok(Mcp.format_page_summary(nv, None))
+end
+
+fn mcp_v_tabs_list(db: Sqlite.Database) : Result(Text, Text)
+  active_id = try ensure_active_tab(db).map_error(verr_text)
+  tabs = try list_tab_summaries(db, active_id).map_error(verr_text)
+  rows = tabs.map(fn(t) (t.id, t.title, t.url, t.active?) end)
+  Ok(Mcp.format_tabs_text(rows))
+end
+
+fn mcp_v_tab_new(db: Sqlite.Database, network: Network, args: Map(Text, Json)) : Result(Text, Text)
+  _ = try post_tab_new(db, network, NewTabInput(url: Mcp.opt_text(args, "url"))).map_error(
+    verr_text
+  )
+  (aid, _, view) = try mcp_load_active(db)
+  Ok(Mcp.format_page_summary(view, Some("Opened active tab '#{aid}'")))
+end
+
+fn mcp_v_tab_switch(db: Sqlite.Database, args: Map(Text, Json)) : Result(Text, Text)
+  tid = try Mcp.arg_text(args, "tab_id")
+  _ = try post_tab_switch(db, TabIdInput(id: tid)).map_error(verr_text)
+  (aid, _, view) = try mcp_load_active(db)
+  Ok(Mcp.format_page_summary(view, Some("Switched to tab '#{aid}'")))
+end
+
+fn mcp_v_tab_close(db: Sqlite.Database, args: Map(Text, Json)) : Result(Text, Text)
+  tid = try Mcp.arg_text(args, "tab_id")
+  active_id = try ensure_active_tab(db).map_error(verr_text)
+  tabs = try list_tab_summaries(db, active_id).map_error(verr_text)
+  return Error("tab '#{tid}' not found") if not tabs.any?(fn(t) t.id == tid end)
+  return Error("cannot close the last remaining tab") if tabs.size <= 1
+  _ = try post_tab_close(db, TabIdInput(id: tid)).map_error(verr_text)
+  (aid, _, view) = try mcp_load_active(db)
+  Ok(Mcp.format_page_summary(view, Some("Closed '#{tid}'; active tab is '#{aid}'")))
+end
+
+fn dispatch_viewer_mcp_tool(
+  db: Sqlite.Database,
+  network: Network,
+  name: Text,
+  args: Map(Text, Json)
+) : Text
+  res = if name == "mobrowse_navigate"
+    mcp_v_navigate(db, network, args)
+  else if name == "mobrowse_snapshot"
+    mcp_v_snapshot(db)
+  else if name == "mobrowse_click"
+    mcp_v_click(db, network, args)
+  else if name == "mobrowse_type"
+    mcp_v_type(db, args)
+  else if name == "mobrowse_submit"
+    mcp_v_submit(db, network, args)
+  else if name == "mobrowse_eval_js"
+    mcp_v_eval(db, network, args)
+  else if name == "mobrowse_back"
+    mcp_v_back(db, network)
+  else if name == "mobrowse_forward"
+    mcp_v_forward(db, network)
+  else if name == "mobrowse_tabs_list"
+    mcp_v_tabs_list(db)
+  else if name == "mobrowse_tab_new"
+    mcp_v_tab_new(db, network, args)
+  else if name == "mobrowse_tab_switch"
+    mcp_v_tab_switch(db, args)
+  else if name == "mobrowse_tab_close"
+    mcp_v_tab_close(db, args)
+  else
+    Error("unknown tool '#{name}'")
+  end
+  case res
+    Ok(body): Mcp.tool_result_text(body, false)
+    Error(msg): Mcp.tool_result_text(msg, true)
+  end
+end
+
+## Streamable HTTP MCP endpoint (`POST /mcp`, JSON-RPC 2.0 `2025-03-26`) backed by the live multi-tab SQLite session.
+fn post_mcp(req: Api.Request, db: Sqlite.Database, network: Network) : Result(
+  Api.Response,
+  ViewerError
+)
+  raw = Url.lossy_utf8(req.body)
+  case Mcp.handle_protocol(raw)
+    Mcp.Notification: Ok(Api.response(202, [], "".bytes))
+    Mcp.Handled(json: j): json_ok(j)
+    Mcp.ToolCall(id_json: id_j, name: name, args: args):
+      if name == "mobrowse_navigate" or
+        name == "mobrowse_snapshot" or
+        name == "mobrowse_click" or
+        name == "mobrowse_type" or
+        name == "mobrowse_submit" or
+        name == "mobrowse_eval_js" or
+        name == "mobrowse_back" or
+        name == "mobrowse_forward" or
+        name == "mobrowse_tabs_list" or
+        name == "mobrowse_tab_new" or
+        name == "mobrowse_tab_switch" or
+        name == "mobrowse_tab_close"
+        result_json = dispatch_viewer_mcp_tool(db, network, name, args)
+        json_ok(Mcp.encode_result(id_j, result_json))
+      else
+        json_ok(Mcp.encode_error(Some(id_j), -32601, "Unknown tool: #{name}"))
+      end
+  end
 end
 
 test "canvas viewer API supports multi-tab navigation, inspect_at, clicks, resize, and SVG export"
@@ -2090,6 +2427,7 @@ test "canvas viewer API supports multi-tab navigation, inspect_at, clicks, resiz
         text: None,
         value: None,
         url: Some("about:showcase"),
+        code: None,
         scroll_y: None,
         delta_y: None
       )
@@ -2124,6 +2462,7 @@ test "canvas viewer API supports multi-tab navigation, inspect_at, clicks, resiz
         text: Some("agent query"),
         value: None,
         url: None,
+        code: None,
         scroll_y: None,
         delta_y: None
       )
@@ -2138,6 +2477,7 @@ test "canvas viewer API supports multi-tab navigation, inspect_at, clicks, resiz
         text: None,
         value: Some("svg"),
         url: None,
+        code: None,
         scroll_y: None,
         delta_y: None
       )
@@ -2152,6 +2492,7 @@ test "canvas viewer API supports multi-tab navigation, inspect_at, clicks, resiz
         text: None,
         value: None,
         url: None,
+        code: None,
         scroll_y: None,
         delta_y: None
       )
@@ -2166,6 +2507,7 @@ test "canvas viewer API supports multi-tab navigation, inspect_at, clicks, resiz
         text: None,
         value: None,
         url: None,
+        code: None,
         scroll_y: Some(125.0),
         delta_y: None
       )
@@ -2227,4 +2569,167 @@ test "canvas viewer API supports multi-tab navigation, inspect_at, clicks, resiz
   assert b_css2.status == 200
   assert Json.decode[ViewerFrame](b_css2.text) is Ok(fb2)
   assert fb2.pending_stylesheets == 0 and fb2.rule_count > 65
+end
+
+test "canvas viewer v0.6: /api/eval, about:showcase JS click, and Streamable HTTP /mcp"
+  js_page = "<html><head><title>Viewer JS Page</title></head><body><h1>Counter Page</h1><p id=\"v-cnt\">0</p><button id=\"v-inc\" type=\"button\">+1</button><script>var n=0;document.getElementById('v-inc').addEventListener('click',function(){n=n+1;document.getElementById('v-cnt').textContent=''+n;console.log('v='+n);});</script></body></html>"
+  tab2_page = "<html><head><title>Second Viewer Tab</title></head><body><p>Hello Tab 2</p></body></html>"
+  net = Network.fake_scripted([
+    (
+      "GET",
+      "/page",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "text/html")],
+            body: js_page.bytes
+          )
+        )
+      ]
+    ),
+    (
+      "GET",
+      "/tab2",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "text/html")],
+            body: tab2_page.bytes
+          )
+        )
+      ]
+    )
+  ])
+  app = ApiTest.start(Main, Sqlite.in_memory(), net)
+
+  # Navigate to about:showcase and click +1 button via /api/act, then verify /api/eval
+  assert app.send(Api.post("/api/navigate").with_json(NavInput(url: "about:showcase"))).status ==
+    200
+  sc_snap_res = app.send(Api.get("/api/snapshot"))
+  assert Json.decode[Session.AgentSnapshot](sc_snap_res.text) is Ok(sc_snap)
+  inc_ref = sc_snap.refs.find(fn(r) r.role == "button" and r.label == "+1" end) or stop "inc_ref"
+  clk_res = app.send(
+    Api.post("/api/act").with_json(
+      ActInput(
+        action: "click_ref",
+        ref_id: Some(inc_ref.ref_id),
+        text: None,
+        value: None,
+        url: None,
+        code: None,
+        scroll_y: None,
+        delta_y: None
+      )
+    )
+  )
+  assert clk_res.status == 200
+  assert Json.decode[ViewerFrame](clk_res.text) is Ok(f_after_clk)
+  assert f_after_clk.console_logs == ["count=1"]
+
+  ev_res = app.send(
+    Api.post("/api/eval").with_json(
+      EvalInput(code: "document.getElementById('js-count').textContent;")
+    )
+  )
+  assert ev_res.status == 200
+  assert ev_res.text.contains?("\"result\":\"1\"")
+
+  # Streamable HTTP MCP endpoint: POST /mcp
+  init_r = app.send(
+    Api.post("/mcp").with_bytes(
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}".bytes,
+      "application/json"
+    )
+  )
+  assert init_r.status == 200 and init_r.text.contains?("2025-03-26")
+
+  notif_r = app.send(
+    Api.post("/mcp").with_bytes(
+      "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}".bytes,
+      "application/json"
+    )
+  )
+  assert notif_r.status == 202
+
+  list_r = app.send(
+    Api.post("/mcp").with_bytes(
+      "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}".bytes,
+      "application/json"
+    )
+  )
+  assert list_r.status == 200 and list_r.text.contains?("mobrowse_eval_js")
+
+  nav_r = app.send(
+    Api.post("/mcp").with_bytes(
+      "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_navigate\",\"arguments\":{\"url\":\"http://viewer.local/page\"}}}"
+        .bytes,
+      "application/json"
+    )
+  )
+  assert nav_r.status == 200 and nav_r.text.contains?("Viewer JS Page")
+
+  mclk_r = app.send(
+    Api.post("/mcp").with_bytes(
+      "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_click\",\"arguments\":{\"ref\":1}}}"
+        .bytes,
+      "application/json"
+    )
+  )
+  assert mclk_r.status == 200 and mclk_r.text.contains?("v=1")
+
+  mev_r = app.send(
+    Api.post("/mcp").with_bytes(
+      "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_eval_js\",\"arguments\":{\"code\":\"document.getElementById('v-cnt').textContent\"}}}"
+        .bytes,
+      "application/json"
+    )
+  )
+  assert mev_r.status == 200 and mev_r.text.contains?("JS result: 1")
+
+  tnew_r = app.send(
+    Api.post("/mcp").with_bytes(
+      "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_tab_new\",\"arguments\":{\"url\":\"http://viewer.local/tab2\"}}}"
+        .bytes,
+      "application/json"
+    )
+  )
+  assert tnew_r.status == 200 and tnew_r.text.contains?("Hello Tab 2")
+
+  tl_r = app.send(
+    Api.post("/mcp").with_bytes(
+      "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_tabs_list\",\"arguments\":{}}}"
+        .bytes,
+      "application/json"
+    )
+  )
+  assert tl_r.status == 200 and tl_r.text.contains?("tab-2")
+
+  tsw_r = app.send(
+    Api.post("/mcp").with_bytes(
+      "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_tab_switch\",\"arguments\":{\"tab_id\":\"tab-1\"}}}"
+        .bytes,
+      "application/json"
+    )
+  )
+  assert tsw_r.status == 200 and tsw_r.text.contains?("Viewer JS Page")
+
+  tcl_r = app.send(
+    Api.post("/mcp").with_bytes(
+      "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_tab_close\",\"arguments\":{\"tab_id\":\"tab-2\"}}}"
+        .bytes,
+      "application/json"
+    )
+  )
+  assert tcl_r.status == 200 and tcl_r.text.contains?("Closed 'tab-2'")
+
+  tlast_r = app.send(
+    Api.post("/mcp").with_bytes(
+      "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_tab_close\",\"arguments\":{\"tab_id\":\"tab-1\"}}}"
+        .bytes,
+      "application/json"
+    )
+  )
+  assert tlast_r.status == 200 and tlast_r.text.contains?("\"isError\":true")
 end

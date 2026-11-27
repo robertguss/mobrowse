@@ -2383,12 +2383,28 @@ fn apply_resolved_decl(st: ComputedStyle, parent: ComputedStyle, prop: Text, val
         out.bg_gradient = None
         out.bg_image_url = None
       else if val.contains?("(")
-        if low.contains?("gradient(") and Css.parse_linear_gradient(val) is Some(g)
+        var picked_url = None
+        var picked_grad = None
+        for layer in Css.split_comma_top_level(val)
+          lt = layer.trim
+          l_low = lt.ascii_lowercase
+          if picked_url is None and l_low.contains?("url(") and Css.parse_css_url(lt) is Some(u)
+            picked_url = Some(u)
+          else if picked_grad is None and
+            l_low.contains?("gradient(") and
+            Css.parse_linear_gradient(lt) is Some(g)
+            picked_grad = Some(g)
+          end
+        end
+        if picked_url is Some(u)
+          out.bg_image_url = Some(u)
+          out.bg_gradient = case picked_grad
+            Some(g) if g.stops.any?(fn(s) s.color.a > 0 end): Some(g)
+            Some(_) | None: None
+          end
+        else if picked_grad is Some(g)
           out.bg_gradient = Some(g)
           out.bg_image_url = None
-        else if low.contains?("url(") and Css.parse_css_url(val) is Some(u)
-          out.bg_image_url = Some(u)
-          out.bg_gradient = None
         end
       end
     "background":
@@ -2398,14 +2414,18 @@ fn apply_resolved_decl(st: ComputedStyle, parent: ComputedStyle, prop: Text, val
         out.bg_gradient = None
         out.bg_image_url = None
       else if val.contains?("(") and
+        not val.contains?(",") and
         low.contains?("gradient(") and
         Css.parse_linear_gradient(val) is Some(g)
         out.bg_gradient = Some(g)
         out.bg_image_url = None
-      else if val.contains?("(") and low.contains?("url(") and Css.parse_css_url(val) is Some(u)
+      else if val.contains?("(") and
+        not val.contains?(",") and
+        low.contains?("url(") and
+        Css.parse_css_url(val) is Some(u)
         out.bg_image_url = Some(u)
         out.bg_gradient = None
-      else if Css.parse_color(val) is Some(c)
+      else if not val.contains?(",") and Css.parse_color(val) is Some(c)
         out.bg_color = if c.a == 0: None else: Some(c)
         out.bg_gradient = None
         out.bg_image_url = None
@@ -2413,20 +2433,30 @@ fn apply_resolved_decl(st: ComputedStyle, parent: ComputedStyle, prop: Text, val
         out.bg_gradient = None
         out.bg_image_url = None
         var set_col? = false
-        var set_img? = false
+        var picked_url = None
+        var picked_grad = None
         has_grad? = val.contains?("(") and low.contains?("gradient(")
         has_url? = val.contains?("(") and low.contains?("url(")
-        for tok in Css.split_ws_top_level(val)
-          if not set_img? and has_grad? and Css.parse_linear_gradient(tok) is Some(g)
-            out.bg_gradient = Some(g)
-            set_img? = true
-          else if not set_img? and has_url? and Css.parse_css_url(tok) is Some(u)
-            out.bg_image_url = Some(u)
-            set_img? = true
-          else if not set_col? and Css.parse_color(tok) is Some(c)
-            out.bg_color = if c.a == 0: None else: Some(c)
-            set_col? = true
+        for layer in Css.split_comma_top_level(val)
+          for tok in Css.split_ws_top_level(layer.trim)
+            if picked_grad is None and has_grad? and Css.parse_linear_gradient(tok) is Some(g)
+              picked_grad = Some(g)
+            else if picked_url is None and has_url? and Css.parse_css_url(tok) is Some(u)
+              picked_url = Some(u)
+            else if not set_col? and Css.parse_color(tok) is Some(c)
+              out.bg_color = if c.a == 0: None else: Some(c)
+              set_col? = true
+            end
           end
+        end
+        if picked_url is Some(u)
+          out.bg_image_url = Some(u)
+          out.bg_gradient = case picked_grad
+            Some(g) if g.stops.any?(fn(s) s.color.a > 0 end): Some(g)
+            Some(_) | None: None
+          end
+        else if picked_grad is Some(g)
+          out.bg_gradient = Some(g)
         end
       end
     "box-sizing": out.box_sizing = if val.ascii_lowercase == "border-box": BorderBox else: ContentBox
@@ -4570,20 +4600,25 @@ test "cascade resolves background linear-gradient, background-image url(), colle
   (d4, card_id) = Dom.add_element(d3, body_id, "div", [("id", "card")])
   (d5, det_id) = Dom.add_element(d4, body_id, "details", [])
   (d6, sum_id) = Dom.add_element(d5, det_id, "summary", [])
+  (d7, hn_id) = Dom.add_element(d6, body_id, "div", [("id", "hn")])
   _ = html_id
   sheet = Css.parse_stylesheet(
     """
     :root { --c1: #0f172a; --c2: #0369a1; }
     #hero { background: linear-gradient(135deg, var(--c1), var(--c2)); }
     #card { background-image: url('/img/bg.png'); }
+    #hn { background-image: url("triangle.svg"), linear-gradient(transparent, transparent); }
     """
   )
-  st_tree = compute_styles(d6, [sheet])
+  st_tree = compute_styles(d7, [sheet])
   hero_st = style_of(st_tree, hero_id)
   assert hero_st.bg_gradient is Some(Css.LinearGradient(angle_deg: 135.0, stops: _))
   card_st = style_of(st_tree, card_id)
   assert card_st.bg_image_url == Some("/img/bg.png")
-  assert collect_bg_image_urls(st_tree) == ["/img/bg.png"]
+  hn_st = style_of(st_tree, hn_id)
+  assert hn_st.bg_image_url == Some("triangle.svg")
+  assert hn_st.bg_gradient is None
+  assert collect_bg_image_urls(st_tree) == ["/img/bg.png", "triangle.svg"]
   assert style_of(st_tree, det_id).display == DisplayBlock
   sum_st = style_of(st_tree, sum_id)
   assert sum_st.display == DisplayBlock and sum_st.bold?

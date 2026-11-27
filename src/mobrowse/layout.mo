@@ -711,11 +711,8 @@ fn measure_button_or_input(
       )
       w = min_f(max_f(raw_w, 48.0), max_f(avail_w, 48.0))
       h = max_f(resolve_length(h_len, avail_w, fs) or (fs * 1.4 + 12.0), 26.0)
-      return (
-        BoxButton(label: label, form_id: enclosing_form_id(doc, node_id), name: cname, value: cval),
-        w,
-        h
-      )
+      fid_opt = if itype == "submit": enclosing_form_id(doc, node_id) else: None
+      return (BoxButton(label: label, form_id: fid_opt, name: cname, value: cval), w, h)
     else
       raw_w = resolve_length(w_len, avail_w, fs) or 220.0
       w = min_f(max_f(raw_w, 40.0), max_f(avail_w, 40.0))
@@ -739,6 +736,7 @@ fn measure_button_or_input(
       h
     )
   else if tag == "button"
+    btype = (Dom.attr(doc, node_id, "type") or "submit").trim.ascii_lowercase
     cname = Dom.attr(doc, node_id, "name") or ""
     cval = Dom.attr(doc, node_id, "value") or ""
     raw_lbl = Dom.inner_text(doc, node_id)
@@ -748,11 +746,8 @@ fn measure_button_or_input(
     )
     w = min_f(max_f(raw_w, 48.0), max_f(avail_w, 48.0))
     h = max_f(resolve_length(h_len, avail_w, fs) or (fs * 1.4 + 12.0), 28.0)
-    return (
-      BoxButton(label: label, form_id: enclosing_form_id(doc, node_id), name: cname, value: cval),
-      w,
-      h
-    )
+    fid_opt = if btype == "submit": enclosing_form_id(doc, node_id) else: None
+    return (BoxButton(label: label, form_id: fid_opt, name: cname, value: cval), w, h)
   else if tag == "select"
     cname = Dom.attr(doc, node_id, "name") or ""
     opts = Dom.select_options(doc, node_id)

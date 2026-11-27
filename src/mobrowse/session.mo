@@ -11,6 +11,7 @@ default_tab,
 empty_network_stats,
 render_state,
 render_with_doc,
+doc_of_state,
 about_mobrowse_html,
 about_showcase_html,
 extract_title_fast,
@@ -19,6 +20,8 @@ navigate_with_config,
 find_anchor_y,
 agent_snapshot,
 format_agent_snapshot,
+eval_js,
+eval_js_with_nav,
 submit_form,
 submit_form_with_config,
 click_at,
@@ -41,6 +44,7 @@ use Mobrowse.Css
 use Mobrowse.Dom
 use Mobrowse.Html
 use Mobrowse.Jpeg
+use Mobrowse.Js
 use Mobrowse.Layout
 use Mobrowse.Net
 use Mobrowse.Paint
@@ -99,6 +103,8 @@ struct TabState
   form_values: Map(Text, Text)
   checked_boxes: List(Int)
   open_details: List(Int)
+  mutated_doc: Option(Dom.Document)
+  js_state: Js.JsState
   viewport_w: Float
   viewport_h: Float
   scroll_y: Float
@@ -190,40 +196,40 @@ fn about_mobrowse_html() : Text
                 <circle cx="18" cy="18" r="9" fill="#f8fafc"/>
                 <circle cx="18" cy="18" r="4" fill="#0f172a"/>
               </svg>
-              <h1>MoBrowse v0.5</h1>
-            </div>
-            <p>A web browser engine built from scratch in pure Mo — zero Chromium, zero FFI, capability-sandboxed.</p>
-            <div class="badge-row">
-              <img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAHElEQVR4nGOw2PvjP9/Sl/9x0Qz4JEE0w7AwAQDfXrDhGVYEAwAAAABJRU5ErkJggg==" width="16" height="16" alt="PNG"/>
-              <span>Progressive JPEG + <code>srcset</code> + <code>linear-gradient</code> + Live Agent API</span>
-            </div>
-          </div>
-          <div class="grid">
-            <div class="card">
-              <h2>Pure-Mo Stack</h2>
-              <p>HTTP/1.1 + TLS + gzip + SQLite cache, baseline/progressive JPEG, PNG/SVG, floats, opacity compositing, and <code>/api/snapshot</code>.</p>
-              <a href="about:showcase">Open Layout &amp; Form Showcase</a>
-            </div>
-            <div class="card">
-              <h2>Canvas Isolation</h2>
-              <p>This viewer paints only MoBrowse's computed PaintCmd display list — untrusted site HTML never touches your browser DOM.</p>
-              <a href="https://example.com">Visit example.com</a>
-            </div>
-          </div>
-          <div class="links">
-            <h2>Quick Destinations</h2>
-            <ul>
-              <li><a href="about:showcase">about:showcase</a> — Interactive Flexbox, Select, Details, and Form Demo</li>
-              <li><a href="https://example.com">https://example.com</a> — Classic IANA Example Domain over TLS</li>
-              <li><a href="https://simple.wikipedia.org/wiki/Web_browser">https://simple.wikipedia.org/wiki/Web_browser</a> — Real-Web Vector-2022 CSS &amp; Multi-Batch Images</li>
-              <li><a href="https://news.ycombinator.com">https://news.ycombinator.com</a> — Live Hacker News front page</li>
-              <li><a href="https://info.cern.ch">https://info.cern.ch</a> — The first website in the world</li>
-            </ul>
-          </div>
-          <details>
-            <summary>Engine Capabilities &amp; Release v0.5.0 Details</summary>
-            <p>MoBrowse v0.5 adds progressive SOF2 JPEG decoding, responsive picture/srcset image selection, CSS linear-gradient and background-image url() rendering, deferred real-web CSS compaction, multi-batch progressive image hydration, interactive select/details controls, and the Live Viewer Agent API (/api/snapshot + /api/act).</p>
-          </details>
+               <h1>MoBrowse v0.6</h1>
+             </div>
+             <p>A web browser engine built from scratch in pure Mo — zero Chromium, zero FFI, capability-sandboxed.</p>
+             <div class="badge-row">
+               <img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAHElEQVR4nGOw2PvjP9/Sl/9x0Qz4JEE0w7AwAQDfXrDhGVYEAwAAAABJRU5ErkJggg==" width="16" height="16" alt="PNG"/>
+               <span>Sandboxed JS + DOM + MCP Server + Progressive JPEG + Live Agent API</span>
+             </div>
+           </div>
+           <div class="grid">
+             <div class="card">
+               <h2>Pure-Mo Stack</h2>
+               <p>HTTP/1.1 + TLS + gzip + SQLite cache, pure-Mo JS/DOM, stdio &amp; HTTP MCP, baseline/progressive JPEG, PNG/SVG, and <code>/api/snapshot</code>.</p>
+               <a href="about:showcase">Open Layout, JS &amp; Form Showcase</a>
+             </div>
+             <div class="card">
+               <h2>Canvas Isolation</h2>
+               <p>This viewer paints only MoBrowse's computed PaintCmd display list — untrusted site HTML/JS never touches your browser DOM.</p>
+               <a href="https://example.com">Visit example.com</a>
+             </div>
+           </div>
+           <div class="links">
+             <h2>Quick Destinations</h2>
+             <ul>
+               <li><a href="about:showcase">about:showcase</a> — Interactive Flexbox, Select, Details, JS Widget &amp; Form Demo</li>
+               <li><a href="https://example.com">https://example.com</a> — Classic IANA Example Domain over TLS</li>
+               <li><a href="https://simple.wikipedia.org/wiki/Web_browser">https://simple.wikipedia.org/wiki/Web_browser</a> — Real-Web Vector-2022 CSS &amp; Multi-Batch Images</li>
+               <li><a href="https://news.ycombinator.com">https://news.ycombinator.com</a> — Live Hacker News front page</li>
+               <li><a href="https://info.cern.ch">https://info.cern.ch</a> — The first website in the world</li>
+             </ul>
+           </div>
+           <details>
+             <summary>Engine Capabilities &amp; Release v0.6.0 Details</summary>
+             <p>MoBrowse v0.6 adds a pure-Mo sandboxed JavaScript + DOM engine, standards-compliant MCP tools over stdio and HTTP POST /mcp, multi-layer CSS background-image url() parsing, and live DevTools Console inspection.</p>
+           </details>
         </div>
       </body>
     </html>
@@ -268,6 +274,7 @@ fn about_showcase_html(query_str: Text) : Text
           .field { margin-bottom: 10px; }
           label { font-weight: bold; display: block; margin-bottom: 4px; }
           button { background-color: #0284c7; color: #ffffff; border: 1px solid #0369a1; }
+          .hidden { display: none; }
           @media (max-width: 600px) {
             body { padding: 12px; }
             .cards { flex-direction: column; }
@@ -327,6 +334,36 @@ fn about_showcase_html(query_str: Text) : Text
               <summary>Interactive Disclosures &amp; Engine Architecture</summary>
               <p>All layout, style cascade, gzip decompression, PNG/JPEG/SVG decoding, and form controls run inside pure Mo without external browser engines.</p>
             </details>
+          </div>
+          <div class="panel">
+            <h2>Interactive JavaScript Widget</h2>
+            <p>Count: <strong id="js-count">0</strong></p>
+            <div style="display:flex;gap:8px;margin:8px 0;">
+              <button id="js-inc" type="button">+1</button>
+              <button id="js-reset" type="button">Reset</button>
+              <button id="js-toggle" type="button">Toggle Note</button>
+            </div>
+            <p id="js-note" class="hidden">JavaScript DOM toggle active!</p>
+            <script>
+              (function() {
+                let count = 0;
+                const out = document.getElementById("js-count");
+                const note = document.getElementById("js-note");
+                document.getElementById("js-inc").addEventListener("click", () => {
+                  count += 1;
+                  out.textContent = String(count);
+                  console.log("count=" + count);
+                });
+                document.getElementById("js-reset").addEventListener("click", () => {
+                  count = 0;
+                  out.textContent = "0";
+                  console.log("reset");
+                });
+                document.getElementById("js-toggle").addEventListener("click", () => {
+                  note.classList.toggle("hidden");
+                });
+              })();
+            </script>
           </div>
           <div class="panel">
             <h2>Engine Capabilities Table</h2>
@@ -440,13 +477,26 @@ fn render_with_doc(state: TabState, doc: Dom.Document) : PageView
     open_set,
     image_dims
   )
-  dl = Paint.paint_with_state(doc, styles, layout, image_map, open_set)
+  clickable = if state.html.contains?("onclick") or not state.js_state.listeners.empty?
+    Js.clickable_node_ids(doc, state.js_state)
+  else
+    Set.empty
+  end
+  dl = Paint.paint_with_interactive(doc, styles, layout, image_map, open_set, clickable)
   PageView(state: state, doc: doc, styles: styles, layout: layout, display_list: dl)
+end
+
+## Returns `state.mutated_doc` when JavaScript mutated the DOM, otherwise parses `state.html`.
+fn doc_of_state(state: TabState) : Dom.Document
+  case state.mutated_doc
+    Some(d): d
+    None: Html.parse(state.html)
+  end
 end
 
 ## Renders `state` purely (HTML -> DOM -> CSS -> Style -> Layout -> Paint) into a `PageView`.
 fn render_state(state: TabState) : PageView
-  render_with_doc(state, Html.parse(state.html))
+  render_with_doc(state, doc_of_state(state))
 end
 
 fn match_ci_bytes(bs: Bytes, at: Int, lower: Bytes) : Bool
@@ -517,6 +567,8 @@ fn default_tab(viewport_w: Float, viewport_h: Float) : PageView
     form_values: {},
     checked_boxes: [],
     open_details: [],
+    mutated_doc: None,
+    js_state: Js.empty_state(),
     viewport_w: viewport_w,
     viewport_h: viewport_h,
     scroll_y: 0.0
@@ -626,6 +678,38 @@ fn find_anchor_y(view: PageView, raw_fragment: Text) : Option(Float)
   end
 end
 
+fn apply_js_result(st0: TabState, res: Js.JsResult) : TabState
+  var st = st0
+  st.js_state = res.state
+  st.form_values = res.form_values
+  st.checked_boxes = res.checked_boxes
+  if res.doc_mutated?
+    st.mutated_doc = Some(res.doc)
+    st.html = Dom.to_html(res.doc)
+  end
+  st
+end
+
+fn run_initial_js_for_doc(doc: Dom.Document, page_html: Text, url_str: Text, init_chk: List(Int)) : (
+  Dom.Document,
+  Text,
+  Option(Dom.Document),
+  Js.JsState,
+  Map(Text, Text),
+  List(Int)
+)
+  if not Js.has_page_scripts?(page_html)
+    return (doc, page_html, None, Js.empty_state(), {}, init_chk)
+  end
+  cfg = if page_html.byte_count > 49152: Js.viewer_config() else: Js.default_config()
+  res = Js.run_page_scripts(doc, url_str, {}, init_chk, cfg)
+  if res.doc_mutated?
+    (res.doc, Dom.to_html(res.doc), Some(res.doc), res.state, res.form_values, res.checked_boxes)
+  else
+    (doc, page_html, None, res.state, res.form_values, res.checked_boxes)
+  end
+end
+
 fn load_url(
   network: Network,
   base_state: TabState,
@@ -652,12 +736,15 @@ fn load_url(
     else
       about_mobrowse_html()
     end
-    doc = Html.parse(html)
+    doc0 = Html.parse(html)
+    url_txt = Url.to_text(target_url)
+    init_chk0 = initial_checked_boxes(doc0)
+    (doc, html2, mut_doc, js_st, fv, chk) = run_initial_js_for_doc(doc0, html, url_txt, init_chk0)
     st = TabState(
-      url: Url.to_text(target_url),
+      url: url_txt,
       status: 200,
       content_type: "text/html",
-      html: html,
+      html: html2,
       stylesheets: [],
       images: [],
       broken_assets: [],
@@ -665,9 +752,11 @@ fn load_url(
       cookies: base_state.cookies,
       back_stack: next_back,
       forward_stack: next_fwd,
-      form_values: {},
-      checked_boxes: initial_checked_boxes(doc),
+      form_values: fv,
+      checked_boxes: chk,
       open_details: Dom.initial_open_details(doc),
+      mutated_doc: mut_doc,
+      js_state: js_st,
       viewport_w: base_state.viewport_w,
       viewport_h: base_state.viewport_h,
       scroll_y: 0.0
@@ -769,11 +858,18 @@ fn load_url(
   if final_u.fragment.empty? and not target_url.fragment.empty?
     final_u.fragment = target_url.fragment
   end
+  final_url_txt = Url.to_text(final_u)
+  init_chk = initial_checked_boxes(doc)
+  (doc_js, page_html_js, mut_doc, js_st, fv, chk) = if is_html
+    run_initial_js_for_doc(doc, page_html, final_url_txt, init_chk)
+  else
+    (doc, page_html, None, Js.empty_state(), {}, init_chk)
+  end
   st = TabState(
-    url: Url.to_text(final_u),
+    url: final_url_txt,
     status: resp.status,
     content_type: ct,
-    html: page_html,
+    html: page_html_js,
     stylesheets: sheets,
     images: cached_imgs,
     broken_assets: all_broken,
@@ -781,14 +877,16 @@ fn load_url(
     cookies: jar3,
     back_stack: next_back,
     forward_stack: next_fwd,
-    form_values: {},
-    checked_boxes: initial_checked_boxes(doc),
-    open_details: Dom.initial_open_details(doc),
+    form_values: fv,
+    checked_boxes: chk,
+    open_details: Dom.initial_open_details(doc_js),
+    mutated_doc: mut_doc,
+    js_state: js_st,
     viewport_w: base_state.viewport_w,
     viewport_h: base_state.viewport_h,
     scroll_y: 0.0
   )
-  view0 = render_with_doc(st, doc)
+  view0 = render_with_doc(st, doc_js)
   if not final_u.fragment.empty?
     if find_anchor_y(view0, final_u.fragment) is Some(ay)
       var upd = view0
@@ -842,7 +940,7 @@ fn navigate_with_config(network: Network, state: TabState, raw_url: Text, cfg: N
     try Url.parse("https://#{trimmed}")
   end
   if not state.html.empty? and same_doc_except_fragment?(state.url, target)
-    doc = Html.parse(state.html)
+    doc = doc_of_state(state)
     target_txt = Url.to_text(target)
     var next_st = state
     if target_txt != state.url
@@ -893,6 +991,8 @@ fn back_with_config(network: Network, state: TabState, cfg: Net.FetchConfig) : R
     form_values: state.form_values,
     checked_boxes: state.checked_boxes,
     open_details: state.open_details,
+    mutated_doc: state.mutated_doc,
+    js_state: state.js_state,
     viewport_w: state.viewport_w,
     viewport_h: state.viewport_h,
     scroll_y: 0.0
@@ -933,6 +1033,8 @@ fn forward_with_config(network: Network, state: TabState, cfg: Net.FetchConfig) 
     form_values: state.form_values,
     checked_boxes: state.checked_boxes,
     open_details: state.open_details,
+    mutated_doc: state.mutated_doc,
+    js_state: state.js_state,
     viewport_w: state.viewport_w,
     viewport_h: state.viewport_h,
     scroll_y: 0.0
@@ -968,11 +1070,74 @@ fn resize(state: TabState, viewport_w: Float, viewport_h: Float) : PageView
   render_state(upd)
 end
 
-## Updates an input/textarea control's value and re-renders the `PageView`.
+## Evaluates JavaScript `code` against `view`'s live DOM and `js_state`, returning the re-rendered `PageView`.
+fn eval_js(view: PageView, code: Text) : (PageView, Js.JsResult)
+  res = Js.eval(
+    view.doc,
+    view.state.url,
+    view.state.js_state,
+    view.state.form_values,
+    view.state.checked_boxes,
+    code,
+    Js.default_config()
+  )
+  next_st = apply_js_result(view.state, res)
+  next_doc = if res.doc_mutated?: res.doc else: view.doc
+  (render_with_doc(next_st, next_doc), res)
+end
+
+## Evaluates JavaScript `code` and follows `window.location` navigation if triggered.
+fn eval_js_with_nav(network: Network, view: PageView, code: Text, cfg: Net.FetchConfig) : Result(
+  (PageView, Js.JsResult),
+  Text
+)
+  (next_view, res) = eval_js(view, code)
+  case res.navigate_to
+    Some(nav_u):
+      nv = try navigate_with_config(network, next_view.state, nav_u, cfg)
+      Ok((nv, res))
+    None: Ok((next_view, res))
+  end
+end
+
+## Updates an input/textarea control's value (firing `input` and `change` JS events) and re-renders.
 fn set_input_value(view: PageView, node_id: Int, value: Text) : PageView
   var st = view.state
   st.form_values = st.form_values.set("#{node_id}", value)
-  render_state(st)
+  var cur_doc = view.doc
+  if Js.has_event_handler?(cur_doc, st.js_state, node_id, "input")
+    r_inp = Js.dispatch_event(
+      cur_doc,
+      st.url,
+      st.js_state,
+      st.form_values,
+      st.checked_boxes,
+      node_id,
+      "input",
+      Js.default_config()
+    )
+    st = apply_js_result(st, r_inp)
+    if r_inp.doc_mutated?
+      cur_doc = r_inp.doc
+    end
+  end
+  if Js.has_event_handler?(cur_doc, st.js_state, node_id, "change")
+    r_chg = Js.dispatch_event(
+      cur_doc,
+      st.url,
+      st.js_state,
+      st.form_values,
+      st.checked_boxes,
+      node_id,
+      "change",
+      Js.default_config()
+    )
+    st = apply_js_result(st, r_chg)
+    if r_chg.doc_mutated?
+      cur_doc = r_chg.doc
+    end
+  end
+  render_with_doc(st, cur_doc)
 end
 
 ## Toggles a checkbox control's checked state and re-renders the `PageView`.
@@ -983,7 +1148,7 @@ fn toggle_checkbox(view: PageView, node_id: Int) : PageView
   else
     st.checked_boxes = st.checked_boxes.append(node_id)
   end
-  render_state(st)
+  render_with_doc(st, view.doc)
 end
 
 ## Toggles a `<details>` element's open state and re-renders the `PageView`.
@@ -994,7 +1159,7 @@ fn toggle_details(view: PageView, details_node_id: Int) : PageView
   else
     st.open_details = st.open_details.append(details_node_id)
   end
-  render_state(st)
+  render_with_doc(st, view.doc)
 end
 
 ## Collects fields for `form_node_id` and submits over `network` using `cfg`.
@@ -1083,24 +1248,55 @@ fn click_at_with_config(network: Network, view: PageView, x: Float, y: Float, cf
   case Paint.hit_test(view.display_list, x, y)
     None: Ok((view, "none"))
     Some(hr):
+      var cur_view = view
+      var prevented? = false
+      has_js? = hr.kind is Paint.HitButton(name: _, value: _) or
+        Js.has_click_handler?(view.doc, view.state.js_state, hr.node_id)
+      if has_js?
+        jres = Js.dispatch_event(
+          cur_view.doc,
+          cur_view.state.url,
+          cur_view.state.js_state,
+          cur_view.state.form_values,
+          cur_view.state.checked_boxes,
+          hr.node_id,
+          "click",
+          Js.default_config()
+        )
+        st_js = apply_js_result(cur_view.state, jres)
+        if jres.navigate_to is Some(nav_u)
+          nv = try navigate_with_config(network, st_js, nav_u, cfg)
+          return Ok((nv, "navigated"))
+        end
+        next_doc = if jres.doc_mutated?: jres.doc else: cur_view.doc
+        cur_view = render_with_doc(st_js, next_doc)
+        prevented? = jres.default_prevented?
+      end
+      if hr.kind is Paint.HitButton(name: _, value: _)
+        return Ok((cur_view, if prevented?: "script_handled" else: "clicked"))
+      end
+      if prevented?
+        return Ok((cur_view, "script_handled"))
+      end
       case hr.kind
         Paint.HitLink(href: href):
-          next_view = try navigate_with_config(network, view.state, href, cfg)
+          next_view = try navigate_with_config(network, cur_view.state, href, cfg)
           Ok((next_view, "navigated"))
         Paint.HitCheckbox(name: _, value: _, checked?: _):
-          next_view = toggle_checkbox(view, hr.node_id)
+          next_view = toggle_checkbox(cur_view, hr.node_id)
           Ok((next_view, "toggled"))
         Paint.HitToggleDetails(details_node_id: det_id, open?: _):
-          next_view = toggle_details(view, det_id)
+          next_view = toggle_details(cur_view, det_id)
           Ok((next_view, "toggled_details"))
         Paint.HitInput(name: _, input_type: _, value: _, placeholder: _): Ok((
-          view,
+          cur_view,
           "focus_input:#{hr.node_id}"
         ))
+        Paint.HitButton(name: _, value: _): Ok((cur_view, "clicked"))
         Paint.HitSubmit(form_node_id: fid, name: sname, value: sval):
           sn = if sname.empty?: None else: Some(sname)
           sv = if sname.empty?: None else: Some(sval)
-          next_view = try submit_form_with_config(network, view, fid, sn, sv, cfg)
+          next_view = try submit_form_with_config(network, cur_view, fid, sn, sv, cfg)
           Ok((next_view, "submitted"))
       end
   end
@@ -1201,6 +1397,22 @@ fn agent_snapshot(view: PageView) : AgentSnapshot
             name: None,
             value: None,
             checked?: op,
+            form_node_id: None
+          )
+          Paint.HitButton(name: n, value: v): AgentRef(
+            ref_id: pos + 1,
+            role: "button",
+            label: hr.label.trim,
+            node_id: hr.node_id,
+            x: hr.x,
+            y: hr.y,
+            w: hr.w,
+            h: hr.h,
+            href: None,
+            input_type: Some("button"),
+            name: if n.empty?: None else: Some(n),
+            value: if v.empty?: None else: Some(v),
+            checked?: false,
             form_node_id: None
           )
           Paint.HitSubmit(form_node_id: fid, name: n, value: v): AgentRef(
@@ -1378,4 +1590,20 @@ test "session supports details toggle, summary snapshot refs, select options, an
   ).contains?("Secret detail text")
   snap1 = agent_snapshot(v_open)
   assert format_agent_snapshot(snap1).contains?("summary [open] \"More Info\"")
+
+  # about:showcase JS widget (+1 / Reset / Toggle Note) + eval_js
+  assert navigate(net, default_tab(900.0, 600.0).state, "about:showcase") is Ok(sc0)
+  sc_snap0 = agent_snapshot(sc0)
+  inc_ref = sc_snap0.refs.find(fn(r) r.role == "button" and r.label == "+1" end) or stop "inc ref"
+  assert click_at(net, sc0, inc_ref.x + 4.0, inc_ref.y + 4.0) is Ok((sc1, "clicked"))
+  assert Paint.to_plain_text(sc1.doc, sc1.styles).contains?("Count: 1")
+  assert sc1.state.js_state.console_logs == ["count=1"]
+  tog_ref = sc_snap0.refs.find(fn(r) r.role == "button" and r.label == "Toggle Note" end) or
+    stop "tog ref"
+  assert not Paint.to_plain_text(sc1.doc, sc1.styles).contains?("JavaScript DOM toggle active!")
+  assert click_at(net, sc1, tog_ref.x + 4.0, tog_ref.y + 4.0) is Ok((sc2, "clicked"))
+  assert Paint.to_plain_text(sc2.doc, sc2.styles).contains?("JavaScript DOM toggle active!")
+  (sc3, eval_res) = eval_js(sc2, "document.getElementById('js-count').textContent;")
+  assert eval_res.error is None and eval_res.value == Js.JsStr(val: "1")
+  _ = sc3
 end

@@ -37,6 +37,7 @@ default_grid_placement,
 parse_grid_placement,
 parse_float_lenient,
 strip_comments,
+split_comma_top_level,
 split_ws_top_level,
 parse_declarations,
 parse_selector_list,
@@ -1174,8 +1175,43 @@ fn parse_css_url(raw: Text) : Option(Text)
   return None if not raw.contains?("(")
   t = raw.trim
   low = t.ascii_lowercase
-  return None if not low.starts_with?("url(") or not t.ends_with?(")")
-  var inner = slice_text(t.bytes, 4, t.bytes.size - 1).trim
+  return None if not low.starts_with?("url(")
+  bs = t.bytes
+  n = bs.size
+  var i = 4
+  var quote = 0
+  var paren_depth = 1
+  var close_idx = -1
+  while i < n
+    b = (bs.get(i) or 0).to_int
+    if quote != 0
+      if b == 92 and i + 1 < n
+        i += 2
+        continue
+      end
+      if b == quote
+        quote = 0
+      end
+      i += 1
+    else if b == 34 or b == 39
+      quote = b
+      i += 1
+    else if b == 40
+      paren_depth += 1
+      i += 1
+    else if b == 41
+      paren_depth -= 1
+      if paren_depth == 0
+        close_idx = i
+        break
+      end
+      i += 1
+    else
+      i += 1
+    end
+  end
+  return None if close_idx < 4 or close_idx != n - 1
+  var inner = slice_text(bs, 4, close_idx).trim
   return None if inner.empty?
   if (inner.starts_with?("\"") and inner.ends_with?("\"")) or (
     inner.starts_with?("'") and inner.ends_with?("'")
@@ -1352,6 +1388,12 @@ fn split_top_level(raw: Text, sep: Int) : List(Text)
     out = out.append(slice_text(bs, start, n))
   end
   out
+end
+
+## Splits `raw` on commas `,` at parenthesis/bracket/brace/quote depth 0.
+fn split_comma_top_level(raw: Text) : List(Text)
+  return [raw] if not raw.contains?(",")
+  split_top_level(raw, 44)
 end
 
 ## Splits `raw` on ASCII whitespace at parenthesis/bracket depth 0 (preserving `calc(...)`, `repeat(...)`, etc.).
@@ -3332,6 +3374,12 @@ test "CSS parses linear-gradient, url(), and compacts stylesheets safely"
 
   assert parse_css_url("url('/assets/hero.png')") == Some("/assets/hero.png")
   assert parse_css_url("URL(\"https://example.org/a.svg\")") == Some("https://example.org/a.svg")
+  assert parse_css_url("url(\"triangle.svg\"), linear-gradient(transparent, transparent)") == None
+  multi_layers = split_comma_top_level(
+    "url(\"triangle.svg\"), linear-gradient(transparent, transparent)"
+  )
+  assert multi_layers.size == 2
+  assert parse_css_url(multi_layers.get(0) or "") == Some("triangle.svg")
 
   raw = """
     /* giant comment to strip */

@@ -8,6 +8,7 @@ measure_text_width,
 compute_layout,
 compute_layout_with_forms,
 compute_layout_with_assets,
+compute_layout_with_state,
 box_for_node,
 visible?,
 overflows_viewport_x,
@@ -67,42 +68,158 @@ struct LayoutTree
   node_to_box: Map(Int, Int)
 end
 
-struct LayoutCtx
-  doc: Dom.Document
-  styles: Style.StyleTree
-  viewport_w: Float
-  viewport_h: Float
-  form_values: Map(Int, Text)
-  checked_boxes: Set(Int)
-  image_dims: Map(Text, (Int, Int))
-end
-
-struct SubLayout
-  boxes: List(LayoutBox)
-  direct_kids: List(Int)
-  pending_abs: List((Int, Int))
-  pending_fixed: List(Int)
-  pending_rel_shifts: List((Int, Float, Float))
-end
-
-struct InlineItem
-  node_id: Int
-  kind: BoxKind
-  w: Float
-  h: Float
-  margin_left: Float
-  margin_right: Float
-  padding_x: Float
-  padding_y: Float
-  border_x: Float
-  border_y: Float
-  space_before?: Bool
-  space_w: Float
-  break_before?: Bool
-  nowrap?: Bool
-end
-
 zero_edges = Style.zero_edges()
+
+fn mk_zero_inline_edges() : ((Float, Float), (Float, Float, Float, Float))
+  ((0.0, 0.0), (0.0, 0.0, 0.0, 0.0))
+end
+
+zero_inline_edges = mk_zero_inline_edges()
+
+fn unpack_style(st: Style.ComputedStyle) : (
+  (Style.Display, Css.Position, Style.BoxSizing, Bool),
+  (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+  (
+    (Css.Length, Css.Length),
+    (Option(Css.Length), Option(Css.Length)),
+    (Option(Css.Length), Option(Css.Length)),
+    (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+  ),
+  ((Float, Float, Bool, Bool), (Style.TextAlign, Style.TextTransform, Bool, Bool), (Bool, Bool)),
+  ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+  (
+    ((Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool), (Float, Float, Float, Float)),
+    (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+  )
+)
+  case st
+    Style.ComputedStyle(
+      display: disp,
+      color: _,
+      bg_color: bg_c,
+      bg_gradient: _,
+      bg_image_url: _,
+      border_color: _,
+      border_width: brd,
+      border_radius: _,
+      margin: mar,
+      margin_left_auto?: mla?,
+      margin_right_auto?: mra?,
+      padding: pad,
+      width: w,
+      height: h,
+      min_width: min_w,
+      max_width: max_w,
+      min_height: min_h,
+      max_height: max_h,
+      overflow_hidden?: ov_hid?,
+      font_size: fs,
+      line_height: lh,
+      bold?: b?,
+      italic?: _,
+      underline?: _,
+      monospace?: mo?,
+      text_align: ta,
+      box_sizing: bs,
+      flex_dir: f_dir,
+      justify_content: j_cont,
+      align_items: a_items,
+      flex_wrap?: f_wrap?,
+      gap: _,
+      row_gap: rg,
+      column_gap: cg,
+      flex_grow: fgrow,
+      flex_shrink: fshrink,
+      box_shadow: _,
+      grid_template_columns: gtc,
+      grid_template_rows: gtr,
+      grid_column: gcol,
+      grid_row: grow,
+      position: pos,
+      top: top_l,
+      right: right_l,
+      bottom: bottom_l,
+      left: left_l,
+      z_index: _,
+      opacity: _,
+      white_space_pre?: wsp?,
+      white_space_nowrap?: wsn?,
+      text_transform: tt,
+      text_overflow_ellipsis?: ellip?,
+      float_mode: fm,
+      clear_mode: cm,
+      before_content: bc,
+      after_content: ac,
+      visibility_hidden?: _,
+      custom_props: _
+    ):
+      chr? = (disp == Style.DisplayInline or disp == Style.DisplayInlineBlock) and (
+        bg_c is Some(_) or
+          pad.left > 0.0 or
+          pad.right > 0.0 or
+          pad.top > 0.0 or
+          pad.bottom > 0.0 or
+          brd.left > 0.0 or
+          brd.right > 0.0 or
+          brd.top > 0.0 or
+          brd.bottom > 0.0 or
+          mar.left > 0.0 or
+          mar.right > 0.0
+      )
+      (
+        (disp, pos, bs, chr?),
+        (mar, pad, brd, mla?, mra?),
+        ((w, h), (min_w, max_w), (min_h, max_h), (top_l, right_l, bottom_l, left_l)),
+        ((fs, lh, b?, mo?), (ta, tt, wsp?, wsn?), (ov_hid?, ellip?)),
+        ((fm, cm), (bc, ac)),
+        (((f_dir, j_cont, a_items, f_wrap?), (rg, cg, fgrow, fshrink)), (gtc, gtr, gcol, grow))
+      )
+  end
+end
+
+default_lay_style = unpack_style(Style.default_style())
+
+fn lay_style_of(
+  lstyles: List(
+    (
+      (Style.Display, Css.Position, Style.BoxSizing, Bool),
+      (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+      (
+        (Css.Length, Css.Length),
+        (Option(Css.Length), Option(Css.Length)),
+        (Option(Css.Length), Option(Css.Length)),
+        (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+      ),
+      ((Float, Float, Bool, Bool), (Style.TextAlign, Style.TextTransform, Bool, Bool), (Bool, Bool)),
+      ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+      (
+        (
+          (Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool),
+          (Float, Float, Float, Float)
+        ),
+        (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+      )
+    )
+  ),
+  node_id: Int
+) : (
+  (Style.Display, Css.Position, Style.BoxSizing, Bool),
+  (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+  (
+    (Css.Length, Css.Length),
+    (Option(Css.Length), Option(Css.Length)),
+    (Option(Css.Length), Option(Css.Length)),
+    (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+  ),
+  ((Float, Float, Bool, Bool), (Style.TextAlign, Style.TextTransform, Bool, Bool), (Bool, Bool)),
+  ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+  (
+    ((Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool), (Float, Float, Float, Float)),
+    (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+  )
+)
+  lstyles.get(node_id) or default_lay_style
+end
 
 fn min_f(a: Float, b: Float) : Float
   if a < b: a else: b
@@ -148,21 +265,6 @@ fn apply_text_transform(raw: Text, mode: Style.TextTransform) : Text
     Style.TransformLowercase: raw.ascii_lowercase
     Style.TransformCapitalize: capitalize_text(raw)
   end
-end
-
-fn inline_has_chrome?(st: Style.ComputedStyle) : Bool
-  return false if st.display != Style.DisplayInline and st.display != Style.DisplayInlineBlock
-  st.bg_color is Some(_) or
-    st.padding.left > 0.0 or
-    st.padding.right > 0.0 or
-    st.padding.top > 0.0 or
-    st.padding.bottom > 0.0 or
-    st.border_width.left > 0.0 or
-    st.border_width.right > 0.0 or
-    st.border_width.top > 0.0 or
-    st.border_width.bottom > 0.0 or
-    st.margin.left > 0.0 or
-    st.margin.right > 0.0
 end
 
 ## Estimates horizontal text advance width using Unicode display width and font metrics.
@@ -223,7 +325,9 @@ fn make_boxes(content: Rect, pad: Style.Edges, brd: Style.Edges, mrg: Style.Edge
 end
 
 fn rect_shift(r: Rect, dx: Float, dy: Float) : Rect
-  Rect(x: r.x + dx, y: r.y + dy, w: r.w, h: r.h)
+  case r
+    Rect(x: rx, y: ry, w: rw, h: rh): Rect(x: rx + dx, y: ry + dy, w: rw, h: rh)
+  end
 end
 
 fn make_box(
@@ -270,13 +374,39 @@ fn append_rel_shifts(dst: List((Int, Float, Float)), src: List((Int, Float, Floa
   if dst.empty?: src else: dst.concat(src)
 end
 
-fn empty_sublayout() : SubLayout
-  SubLayout(boxes: [], direct_kids: [], pending_abs: [], pending_fixed: [], pending_rel_shifts: [])
+fn empty_sublayout() : (
+  List(LayoutBox),
+  List(Int),
+  List((Int, Int)),
+  List(Int),
+  List((Int, Float, Float))
+)
+  ([], [], [], [], [])
 end
 
 fn shift_subtree_offset(
   boxes: List(LayoutBox),
-  styles: Style.StyleTree,
+  lstyles: List(
+    (
+      (Style.Display, Css.Position, Style.BoxSizing, Bool),
+      (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+      (
+        (Css.Length, Css.Length),
+        (Option(Css.Length), Option(Css.Length)),
+        (Option(Css.Length), Option(Css.Length)),
+        (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+      ),
+      ((Float, Float, Bool, Bool), (Style.TextAlign, Style.TextTransform, Bool, Bool), (Bool, Bool)),
+      ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+      (
+        (
+          (Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool),
+          (Float, Float, Float, Float)
+        ),
+        (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+      )
+    )
+  ),
   base_id: Int,
   box_id: Int,
   dx: Float,
@@ -291,15 +421,31 @@ fn shift_subtree_offset(
     stack = stack.take(stack.size - 1)
     idx = cur_id - base_id
     if bs.get(idx) is Some(lb)
-      if not root_s? and Style.style_of(styles, lb.node_id).position == Css.PosFixed
+      (lb_nid, lb_kind, lb_c, lb_p, lb_b, lb_m, kids) = case lb
+        LayoutBox(
+          id: _,
+          node_id: a,
+          kind: b,
+          content: c,
+          padding_box: d,
+          border_box: e,
+          margin_box: f,
+          children: g
+        ): (a, b, c, d, e, f, g)
+      end
+      if not root_s? and (lay_style_of(lstyles, lb_nid).0).1 == Css.PosFixed
         continue
       end
-      kids = lb.children
-      var updated = lb
-      updated.content = rect_shift(lb.content, dx, dy)
-      updated.padding_box = rect_shift(lb.padding_box, dx, dy)
-      updated.border_box = rect_shift(lb.border_box, dx, dy)
-      updated.margin_box = rect_shift(lb.margin_box, dx, dy)
+      updated = LayoutBox(
+        id: cur_id,
+        node_id: lb_nid,
+        kind: lb_kind,
+        content: rect_shift(lb_c, dx, dy),
+        padding_box: rect_shift(lb_p, dx, dy),
+        border_box: rect_shift(lb_b, dx, dy),
+        margin_box: rect_shift(lb_m, dx, dy),
+        children: kids
+      )
       bs = bs.set(idx, updated) or stop "layout set"
       for cid in kids
         stack = stack.append((cid, false))
@@ -309,8 +455,31 @@ fn shift_subtree_offset(
   bs
 end
 
-fn out_of_flow?(styles: Style.StyleTree, node_id: Int) : Bool
-  pos = Style.style_of(styles, node_id).position
+fn out_of_flow?(
+  lstyles: List(
+    (
+      (Style.Display, Css.Position, Style.BoxSizing, Bool),
+      (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+      (
+        (Css.Length, Css.Length),
+        (Option(Css.Length), Option(Css.Length)),
+        (Option(Css.Length), Option(Css.Length)),
+        (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+      ),
+      ((Float, Float, Bool, Bool), (Style.TextAlign, Style.TextTransform, Bool, Bool), (Bool, Bool)),
+      ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+      (
+        (
+          (Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool),
+          (Float, Float, Float, Float)
+        ),
+        (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+      )
+    )
+  ),
+  node_id: Int
+) : Bool
+  pos = (lay_style_of(lstyles, node_id).0).1
   pos == Css.PosAbsolute or pos == Css.PosFixed
 end
 
@@ -343,9 +512,33 @@ fn html_px_attr(doc: Dom.Document, node_id: Int, name: Text) : Option(Float)
   end
 end
 
-fn hidden_node?(doc: Dom.Document, styles: Style.StyleTree, node_id: Int) : Bool
-  st = Style.style_of(styles, node_id)
-  return true if st.display == Style.DisplayNone
+fn hidden_node?(
+  doc: Dom.Document,
+  lstyles: List(
+    (
+      (Style.Display, Css.Position, Style.BoxSizing, Bool),
+      (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+      (
+        (Css.Length, Css.Length),
+        (Option(Css.Length), Option(Css.Length)),
+        (Option(Css.Length), Option(Css.Length)),
+        (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+      ),
+      ((Float, Float, Bool, Bool), (Style.TextAlign, Style.TextTransform, Bool, Bool), (Bool, Bool)),
+      ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+      (
+        (
+          (Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool),
+          (Float, Float, Float, Float)
+        ),
+        (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+      )
+    )
+  ),
+  node_id: Int
+) : Bool
+  disp = (lay_style_of(lstyles, node_id).0).0
+  return true if disp == Style.DisplayNone
   if Dom.tag_of(doc, node_id) == Some("input")
     itype = (Dom.attr(doc, node_id, "type") or "text").ascii_lowercase
     return true if itype == "hidden"
@@ -353,7 +546,31 @@ fn hidden_node?(doc: Dom.Document, styles: Style.StyleTree, node_id: Int) : Bool
   false
 end
 
-fn inline_node?(doc: Dom.Document, styles: Style.StyleTree, node_id: Int) : Bool
+fn inline_node?(
+  doc: Dom.Document,
+  lstyles: List(
+    (
+      (Style.Display, Css.Position, Style.BoxSizing, Bool),
+      (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+      (
+        (Css.Length, Css.Length),
+        (Option(Css.Length), Option(Css.Length)),
+        (Option(Css.Length), Option(Css.Length)),
+        (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+      ),
+      ((Float, Float, Bool, Bool), (Style.TextAlign, Style.TextTransform, Bool, Bool), (Bool, Bool)),
+      ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+      (
+        (
+          (Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool),
+          (Float, Float, Float, Float)
+        ),
+        (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+      )
+    )
+  ),
+  node_id: Int
+) : Bool
   case doc.nodes.get(node_id)
     None: false
     Some(n):
@@ -361,34 +578,54 @@ fn inline_node?(doc: Dom.Document, styles: Style.StyleTree, node_id: Int) : Bool
         Dom.NodeText(text: _): true
         Dom.NodeComment(text: _) | Dom.NodeDocument: false
         Dom.NodeElement(tag: _, attrs: _):
-          st = Style.style_of(styles, node_id)
-          return false if st.position == Css.PosAbsolute or st.position == Css.PosFixed
-          st.display == Style.DisplayInline or st.display == Style.DisplayInlineBlock
+          (disp, pos, _, _) = lay_style_of(lstyles, node_id).0
+          return false if pos == Css.PosAbsolute or pos == Css.PosFixed
+          disp == Style.DisplayInline or disp == Style.DisplayInlineBlock
       end
   end
 end
 
-fn compute_block_content_width(st: Style.ComputedStyle, avail_w: Float) : Float
-  h_pad = st.padding.left + st.padding.right + st.border_width.left + st.border_width.right
-  h_mrg = st.margin.left + st.margin.right
-  var w = case resolve_length(st.width, avail_w, st.font_size)
+fn compute_block_content_width(
+  lst: (
+    (Style.Display, Css.Position, Style.BoxSizing, Bool),
+    (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+    (
+      (Css.Length, Css.Length),
+      (Option(Css.Length), Option(Css.Length)),
+      (Option(Css.Length), Option(Css.Length)),
+      (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+    ),
+    ((Float, Float, Bool, Bool), (Style.TextAlign, Style.TextTransform, Bool, Bool), (Bool, Bool)),
+    ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+    (
+      ((Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool), (Float, Float, Float, Float)),
+      (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+    )
+  ),
+  avail_w: Float
+) : Float
+  ((_, _, bs, _), (mar, pad, brd, _, _), ((w_len, _), (min_w, max_w), _, _), (t_f, _, _), _, _) = lst
+  (fs, _, _, _) = t_f
+  h_pad = pad.left + pad.right + brd.left + brd.right
+  h_mrg = mar.left + mar.right
+  var w = case resolve_length(w_len, avail_w, fs)
     Some(explicit):
-      if st.box_sizing == Style.BorderBox
+      if bs == Style.BorderBox
         max_f(explicit - h_pad, 0.0)
       else
         max_f(explicit, 0.0)
       end
     None: max_f(avail_w - h_pad - h_mrg, 0.0)
   end
-  if st.max_width is Some(max_len)
-    if resolve_length(max_len, avail_w, st.font_size) is Some(mw)
-      cap = if st.box_sizing == Style.BorderBox: max_f(mw - h_pad, 0.0) else: max_f(mw, 0.0)
+  if max_w is Some(max_len)
+    if resolve_length(max_len, avail_w, fs) is Some(mw)
+      cap = if bs == Style.BorderBox: max_f(mw - h_pad, 0.0) else: max_f(mw, 0.0)
       w = min_f(w, cap)
     end
   end
-  if st.min_width is Some(min_len)
-    if resolve_length(min_len, avail_w, st.font_size) is Some(mn)
-      floor_w = if st.box_sizing == Style.BorderBox: max_f(mn - h_pad, 0.0) else: max_f(mn, 0.0)
+  if min_w is Some(min_len)
+    if resolve_length(min_len, avail_w, fs) is Some(mn)
+      floor_w = if bs == Style.BorderBox: max_f(mn - h_pad, 0.0) else: max_f(mn, 0.0)
       w = max_f(w, floor_w)
     end
   end
@@ -396,22 +633,71 @@ fn compute_block_content_width(st: Style.ComputedStyle, avail_w: Float) : Float
 end
 
 fn measure_button_or_input(
-  ctx: LayoutCtx,
+  ctx: (
+    (
+      Dom.Document,
+      List(
+        (
+          (Style.Display, Css.Position, Style.BoxSizing, Bool),
+          (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+          (
+            (Css.Length, Css.Length),
+            (Option(Css.Length), Option(Css.Length)),
+            (Option(Css.Length), Option(Css.Length)),
+            (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+          ),
+          (
+            (Float, Float, Bool, Bool),
+            (Style.TextAlign, Style.TextTransform, Bool, Bool),
+            (Bool, Bool)
+          ),
+          ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+          (
+            (
+              (Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool),
+              (Float, Float, Float, Float)
+            ),
+            (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+          )
+        )
+      ),
+      Float,
+      Float
+    ),
+    (Map(Int, Text), Set(Int), Set(Int), Map(Text, (Int, Int)))
+  ),
   node_id: Int,
   tag: Text,
-  st: Style.ComputedStyle,
+  lst: (
+    (Style.Display, Css.Position, Style.BoxSizing, Bool),
+    (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+    (
+      (Css.Length, Css.Length),
+      (Option(Css.Length), Option(Css.Length)),
+      (Option(Css.Length), Option(Css.Length)),
+      (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+    ),
+    ((Float, Float, Bool, Bool), (Style.TextAlign, Style.TextTransform, Bool, Bool), (Bool, Bool)),
+    ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+    (
+      ((Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool), (Float, Float, Float, Float)),
+      (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+    )
+  ),
   avail_w: Float
 ) : (BoxKind, Float, Float)
+  ((doc, _, _, _), (form_values, checked_boxes, _, image_dims)) = ctx
+  (_, _, ((w_len, h_len), _, _, _), ((fs, _, _, _), _, _), _, _) = lst
   if tag == "input"
-    itype = (Dom.attr(ctx.doc, node_id, "type") or "text").ascii_lowercase
-    cname = Dom.attr(ctx.doc, node_id, "name") or ""
-    cval = ctx.form_values.get(node_id) or (Dom.attr(ctx.doc, node_id, "value") or "")
-    ph = Dom.attr(ctx.doc, node_id, "placeholder") or ""
+    itype = (Dom.attr(doc, node_id, "type") or "text").ascii_lowercase
+    cname = Dom.attr(doc, node_id, "name") or ""
+    cval = form_values.get(node_id) or (Dom.attr(doc, node_id, "value") or "")
+    ph = Dom.attr(doc, node_id, "placeholder") or ""
     if itype == "checkbox" or itype == "radio"
-      chk = if ctx.checked_boxes.has?(node_id)
+      chk = if checked_boxes.has?(node_id)
         true
       else
-        Dom.has_attr?(ctx.doc, node_id, "checked")
+        Dom.has_attr?(doc, node_id, "checked")
       end
       return (
         BoxInput(input_type: itype, name: cname, value: cval, placeholder: ph, checked?: chk),
@@ -420,31 +706,20 @@ fn measure_button_or_input(
       )
     else if itype == "submit" or itype == "button" or itype == "reset"
       label = if cval.empty?: "Submit" else: cval
-      raw_w = resolve_length(st.width, avail_w, st.font_size) or (
-        measure_text_width(label, st.font_size, true, false) + 24.0
+      raw_w = resolve_length(w_len, avail_w, fs) or (
+        measure_text_width(label, fs, true, false) + 24.0
       )
       w = min_f(max_f(raw_w, 48.0), max_f(avail_w, 48.0))
-      h = max_f(
-        resolve_length(st.height, avail_w, st.font_size) or (st.font_size * 1.4 + 12.0),
-        26.0
-      )
+      h = max_f(resolve_length(h_len, avail_w, fs) or (fs * 1.4 + 12.0), 26.0)
       return (
-        BoxButton(
-          label: label,
-          form_id: enclosing_form_id(ctx.doc, node_id),
-          name: cname,
-          value: cval
-        ),
+        BoxButton(label: label, form_id: enclosing_form_id(doc, node_id), name: cname, value: cval),
         w,
         h
       )
     else
-      raw_w = resolve_length(st.width, avail_w, st.font_size) or 220.0
+      raw_w = resolve_length(w_len, avail_w, fs) or 220.0
       w = min_f(max_f(raw_w, 40.0), max_f(avail_w, 40.0))
-      h = max_f(
-        resolve_length(st.height, avail_w, st.font_size) or (st.font_size * 1.4 + 12.0),
-        28.0
-      )
+      h = max_f(resolve_length(h_len, avail_w, fs) or (fs * 1.4 + 12.0), 28.0)
       return (
         BoxInput(input_type: itype, name: cname, value: cval, placeholder: ph, checked?: false),
         w,
@@ -452,62 +727,62 @@ fn measure_button_or_input(
       )
     end
   else if tag == "textarea"
-    cname = Dom.attr(ctx.doc, node_id, "name") or ""
-    cval = ctx.form_values.get(node_id) or Dom.raw_text(ctx.doc, node_id)
-    ph = Dom.attr(ctx.doc, node_id, "placeholder") or ""
-    raw_w = resolve_length(st.width, avail_w, st.font_size) or 260.0
+    cname = Dom.attr(doc, node_id, "name") or ""
+    cval = form_values.get(node_id) or Dom.raw_text(doc, node_id)
+    ph = Dom.attr(doc, node_id, "placeholder") or ""
+    raw_w = resolve_length(w_len, avail_w, fs) or 260.0
     w = min_f(max_f(raw_w, 60.0), max_f(avail_w, 60.0))
-    h = max_f(resolve_length(st.height, avail_w, st.font_size) or 72.0, 40.0)
+    h = max_f(resolve_length(h_len, avail_w, fs) or 72.0, 40.0)
     return (
       BoxInput(input_type: "textarea", name: cname, value: cval, placeholder: ph, checked?: false),
       w,
       h
     )
   else if tag == "button"
-    cname = Dom.attr(ctx.doc, node_id, "name") or ""
-    cval = Dom.attr(ctx.doc, node_id, "value") or ""
-    raw_lbl = Dom.inner_text(ctx.doc, node_id)
+    cname = Dom.attr(doc, node_id, "name") or ""
+    cval = Dom.attr(doc, node_id, "value") or ""
+    raw_lbl = Dom.inner_text(doc, node_id)
     label = if raw_lbl.empty?: "Button" else: raw_lbl
-    raw_w = resolve_length(st.width, avail_w, st.font_size) or (
-      measure_text_width(label, st.font_size, true, false) + 24.0
+    raw_w = resolve_length(w_len, avail_w, fs) or (
+      measure_text_width(label, fs, true, false) + 24.0
     )
     w = min_f(max_f(raw_w, 48.0), max_f(avail_w, 48.0))
-    h = max_f(resolve_length(st.height, avail_w, st.font_size) or (st.font_size * 1.4 + 12.0), 28.0)
+    h = max_f(resolve_length(h_len, avail_w, fs) or (fs * 1.4 + 12.0), 28.0)
     return (
-      BoxButton(
-        label: label,
-        form_id: enclosing_form_id(ctx.doc, node_id),
-        name: cname,
-        value: cval
-      ),
+      BoxButton(label: label, form_id: enclosing_form_id(doc, node_id), name: cname, value: cval),
       w,
       h
     )
   else if tag == "select"
-    cname = Dom.attr(ctx.doc, node_id, "name") or ""
-    var chosen = ""
-    if ctx.doc.nodes.get(node_id) is Some(sn)
-      for cid in sn.children
-        if Dom.tag_of(ctx.doc, cid) == Some("option")
-          lbl = Dom.inner_text(ctx.doc, cid)
-          if chosen.empty? or Dom.has_attr?(ctx.doc, cid, "selected")
-            chosen = lbl
+    cname = Dom.attr(doc, node_id, "name") or ""
+    opts = Dom.select_options(doc, node_id)
+    chosen = case form_values.get(node_id)
+      Some(fv):
+        case opts.find(fn(o) o.0 == fv end)
+          Some((_, lbl, _)): lbl
+          None: fv
+        end
+      None:
+        var def_lbl = ""
+        for (_, lbl, sel?) in opts
+          if def_lbl.empty? or sel?
+            def_lbl = lbl
           end
         end
-      end
+        def_lbl
     end
-    raw_w = resolve_length(st.width, avail_w, st.font_size) or 180.0
+    raw_w = resolve_length(w_len, avail_w, fs) or 180.0
     w = min_f(max_f(raw_w, 60.0), max_f(avail_w, 60.0))
-    h = max_f(resolve_length(st.height, avail_w, st.font_size) or 30.0, 26.0)
+    h = max_f(resolve_length(h_len, avail_w, fs) or 30.0, 26.0)
     return (
       BoxInput(input_type: "select", name: cname, value: chosen, placeholder: "", checked?: false),
       w,
       h
     )
   else if tag == "svg"
-    (nat_w, nat_h) = Svg.intrinsic_size(ctx.doc, node_id)
-    w_opt = resolve_length(st.width, avail_w, st.font_size)
-    h_opt = resolve_length(st.height, avail_w, st.font_size)
+    (nat_w, nat_h) = Svg.intrinsic_size(doc, node_id)
+    w_opt = resolve_length(w_len, avail_w, fs)
+    h_opt = resolve_length(h_len, avail_w, fs)
     (raw_w, raw_h) = case (w_opt, h_opt)
       (Some(ew), Some(eh)): (ew, eh)
       (Some(ew), None): (ew, if nat_w > 0.0: ew * nat_h / nat_w else: nat_h)
@@ -519,15 +794,15 @@ fn measure_button_or_input(
     return (BoxSvg(node_id: node_id), w, h)
   else
     # img
-    alt = Dom.attr(ctx.doc, node_id, "alt") or ""
-    src = (Dom.attr(ctx.doc, node_id, "src") or "").trim
-    w_opt = resolve_length(st.width, avail_w, st.font_size)
-    h_opt = resolve_length(st.height, avail_w, st.font_size)
-    attr_w = html_px_attr(ctx.doc, node_id, "width")
-    attr_h = html_px_attr(ctx.doc, node_id, "height")
+    alt = Dom.attr(doc, node_id, "alt") or ""
+    src = Dom.resolve_img_src(doc, node_id).trim
+    w_opt = resolve_length(w_len, avail_w, fs)
+    h_opt = resolve_length(h_len, avail_w, fs)
+    attr_w = html_px_attr(doc, node_id, "width")
+    attr_h = html_px_attr(doc, node_id, "height")
     spec_w = if w_opt is Some(_): w_opt else: attr_w
     spec_h = if h_opt is Some(_): h_opt else: attr_h
-    case ctx.image_dims.get(src)
+    case image_dims.get(src)
       Some((nw_i, nh_i)) if nw_i > 0 and nh_i > 0:
         nw = nw_i.to_float
         nh = nh_i.to_float
@@ -618,104 +893,107 @@ end
 
 fn emit_inline_text_items(
   node_id: Int,
-  st: Style.ComputedStyle,
+  lst: (
+    (Style.Display, Css.Position, Style.BoxSizing, Bool),
+    (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+    (
+      (Css.Length, Css.Length),
+      (Option(Css.Length), Option(Css.Length)),
+      (Option(Css.Length), Option(Css.Length)),
+      (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+    ),
+    ((Float, Float, Bool, Bool), (Style.TextAlign, Style.TextTransform, Bool, Bool), (Bool, Bool)),
+    ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+    (
+      ((Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool), (Float, Float, Float, Float)),
+      (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+    )
+  ),
   raw_txt: Text,
   apply_chrome?: Bool,
-  out_in: List(InlineItem)
-) : List(InlineItem)
+  out_in: List(
+    (
+      (Int, BoxKind),
+      (Float, Float, Float),
+      ((Float, Float), (Float, Float, Float, Float)),
+      (Bool, Bool, Bool)
+    )
+  )
+) : List(
+  (
+    (Int, BoxKind),
+    (Float, Float, Float),
+    ((Float, Float), (Float, Float, Float, Float)),
+    (Bool, Bool, Bool)
+  )
+)
   return out_in if raw_txt.empty?
-  transformed = if st.text_transform == Style.TransformNone
+  (
+    (_, _, _, has_el_chr?),
+    (mar, pad, brd, _, _),
+    _,
+    ((fs, lh, b?, mo?), (_, tt, wsp?, wsn?), _),
+    _,
+    _
+  ) =
+  lst
+  transformed = if tt == Style.TransformNone
     raw_txt
   else
-    apply_text_transform(raw_txt, st.text_transform)
+    apply_text_transform(raw_txt, tt)
   end
   var out = out_in
-  line_h = st.font_size * st.line_height
-  factor = if st.monospace?
+  line_h = fs * lh
+  factor = if mo?
     0.60
-  else if st.bold?
+  else if b?
     0.57
   else
     0.53
   end
-  char_w = st.font_size * factor
-  nowrap? = st.white_space_nowrap?
-  has_chr? = apply_chrome? and inline_has_chrome?(st)
-  ml0 = if has_chr?: st.margin.left else: 0.0
-  mr0 = if has_chr?: st.margin.right else: 0.0
-  px0 = if has_chr?: st.padding.left + st.padding.right else: 0.0
-  py0 = if has_chr?: st.padding.top + st.padding.bottom else: 0.0
-  bx0 = if has_chr?: st.border_width.left + st.border_width.right else: 0.0
-  by0 = if has_chr?: st.border_width.top + st.border_width.bottom else: 0.0
+  char_w = fs * factor
+  has_chr? = apply_chrome? and has_el_chr?
+  chr_edges = if has_chr?
+    (
+      (mar.left, mar.right),
+      (pad.left + pad.right, pad.top + pad.bottom, brd.left + brd.right, brd.top + brd.bottom)
+    )
+  else
+    zero_inline_edges
+  end
   var used_chr? = false
 
-  if st.white_space_pre?
+  if wsp?
     tokens = split_text_tokens(transformed, true)
     for tok in tokens
       if tok == "\n"
-        out = out.append(
-          InlineItem(
-            node_id: node_id,
-            kind: BoxText(text: ""),
-            w: 0.0,
-            h: line_h,
-            margin_left: 0.0,
-            margin_right: 0.0,
-            padding_x: 0.0,
-            padding_y: 0.0,
-            border_x: 0.0,
-            border_y: 0.0,
-            space_before?: false,
-            space_w: 0.0,
-            break_before?: true,
-            nowrap?: nowrap?
-          )
-        )
+        out = out.append((
+          (node_id, BoxText(text: "")),
+          (0.0, line_h, 0.0),
+          zero_inline_edges,
+          (false, true, wsn?)
+        ))
       else
-        w = measure_text_width(tok, st.font_size, st.bold?, st.monospace?)
+        w = measure_text_width(tok, fs, b?, mo?)
         add_c? = has_chr? and not used_chr?
         used_chr? = true
-        out = out.append(
-          InlineItem(
-            node_id: node_id,
-            kind: BoxText(text: tok),
-            w: w,
-            h: line_h,
-            margin_left: if add_c?: ml0 else: 0.0,
-            margin_right: if add_c?: mr0 else: 0.0,
-            padding_x: if add_c?: px0 else: 0.0,
-            padding_y: if add_c?: py0 else: 0.0,
-            border_x: if add_c?: bx0 else: 0.0,
-            border_y: if add_c?: by0 else: 0.0,
-            space_before?: false,
-            space_w: 0.0,
-            break_before?: false,
-            nowrap?: nowrap?
-          )
-        )
+        out = out.append((
+          (node_id, BoxText(text: tok)),
+          (w, line_h, 0.0),
+          if add_c?: chr_edges else: zero_inline_edges,
+          (false, false, wsn?)
+        ))
       end
     end
   else
     ws = transformed.words
     if ws.empty?
-      out = out.append(
-        InlineItem(
-          node_id: node_id,
-          kind: BoxText(text: " "),
-          w: char_w,
-          h: line_h,
-          margin_left: if has_chr?: ml0 else: 0.0,
-          margin_right: if has_chr?: mr0 else: 0.0,
-          padding_x: if has_chr?: px0 else: 0.0,
-          padding_y: if has_chr?: py0 else: 0.0,
-          border_x: if has_chr?: bx0 else: 0.0,
-          border_y: if has_chr?: by0 else: 0.0,
-          space_before?: false,
-          space_w: 0.0,
-          break_before?: false,
-          nowrap?: nowrap?
-        )
-      )
+      out = out.append((
+        (node_id, BoxText(text: " ")),
+        (char_w, line_h, 0.0),
+        chr_edges,
+        (false, false, wsn?)
+      ))
     else
       rbs = transformed.bytes
       raw_ascii? = transformed.byte_count == transformed.char_count
@@ -731,24 +1009,12 @@ fn emit_inline_text_items(
           end
           sp_before? = not first_w? or lead_ws?
           first_w? = false
-          out = out.append(
-            InlineItem(
-              node_id: node_id,
-              kind: BoxText(text: tok),
-              w: tw,
-              h: line_h,
-              margin_left: 0.0,
-              margin_right: 0.0,
-              padding_x: 0.0,
-              padding_y: 0.0,
-              border_x: 0.0,
-              border_y: 0.0,
-              space_before?: sp_before?,
-              space_w: if sp_before?: char_w else: 0.0,
-              break_before?: false,
-              nowrap?: nowrap?
-            )
-          )
+          out = out.append((
+            (node_id, BoxText(text: tok)),
+            (tw, line_h, if sp_before?: char_w else: 0.0),
+            zero_inline_edges,
+            (sp_before?, false, wsn?)
+          ))
         end
       else
         for tok in ws
@@ -761,45 +1027,21 @@ fn emit_inline_text_items(
           first_w? = false
           add_c? = not used_chr?
           used_chr? = true
-          out = out.append(
-            InlineItem(
-              node_id: node_id,
-              kind: BoxText(text: tok),
-              w: tw,
-              h: line_h,
-              margin_left: if add_c?: ml0 else: 0.0,
-              margin_right: if add_c?: mr0 else: 0.0,
-              padding_x: if add_c?: px0 else: 0.0,
-              padding_y: if add_c?: py0 else: 0.0,
-              border_x: if add_c?: bx0 else: 0.0,
-              border_y: if add_c?: by0 else: 0.0,
-              space_before?: sp_before?,
-              space_w: if sp_before?: char_w else: 0.0,
-              break_before?: false,
-              nowrap?: nowrap?
-            )
-          )
+          out = out.append((
+            (node_id, BoxText(text: tok)),
+            (tw, line_h, if sp_before?: char_w else: 0.0),
+            if add_c?: chr_edges else: zero_inline_edges,
+            (sp_before?, false, wsn?)
+          ))
         end
       end
       if trail_ws?
-        out = out.append(
-          InlineItem(
-            node_id: node_id,
-            kind: BoxText(text: " "),
-            w: char_w,
-            h: line_h,
-            margin_left: 0.0,
-            margin_right: 0.0,
-            padding_x: 0.0,
-            padding_y: 0.0,
-            border_x: 0.0,
-            border_y: 0.0,
-            space_before?: false,
-            space_w: 0.0,
-            break_before?: false,
-            nowrap?: nowrap?
-          )
-        )
+        out = out.append((
+          (node_id, BoxText(text: " ")),
+          (char_w, line_h, 0.0),
+          zero_inline_edges,
+          (false, false, wsn?)
+        ))
       end
     end
   end
@@ -807,34 +1049,94 @@ fn emit_inline_text_items(
 end
 
 fn collect_inline_into(
-  ctx: LayoutCtx,
+  ctx: (
+    (
+      Dom.Document,
+      List(
+        (
+          (Style.Display, Css.Position, Style.BoxSizing, Bool),
+          (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+          (
+            (Css.Length, Css.Length),
+            (Option(Css.Length), Option(Css.Length)),
+            (Option(Css.Length), Option(Css.Length)),
+            (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+          ),
+          (
+            (Float, Float, Bool, Bool),
+            (Style.TextAlign, Style.TextTransform, Bool, Bool),
+            (Bool, Bool)
+          ),
+          ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+          (
+            (
+              (Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool),
+              (Float, Float, Float, Float)
+            ),
+            (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+          )
+        )
+      ),
+      Float,
+      Float
+    ),
+    (Map(Int, Text), Set(Int), Set(Int), Map(Text, (Int, Int)))
+  ),
   parent_box_id: Int,
   node_ids: List(Int),
   avail_w: Float,
-  out_in: List(InlineItem),
+  out_in: List(
+    (
+      (Int, BoxKind),
+      (Float, Float, Float),
+      ((Float, Float), (Float, Float, Float, Float)),
+      (Bool, Bool, Bool)
+    )
+  ),
   abs_in: List((Int, Int)),
   fix_in: List(Int)
-) : (List(InlineItem), List((Int, Int)), List(Int))
+) : (
+  List(
+    (
+      (Int, BoxKind),
+      (Float, Float, Float),
+      ((Float, Float), (Float, Float, Float, Float)),
+      (Bool, Bool, Bool)
+    )
+  ),
+  List((Int, Int)),
+  List(Int)
+)
+  ((doc, lstyles, _, _), (_, _, open_details, _)) = ctx
   var out = out_in
   var p_abs = abs_in
   var p_fix = fix_in
   for node_id in node_ids
-    n = case ctx.doc.nodes.get(node_id)
-      Some(v): v
+    (n_kind, n_parent, n_children) = case doc.nodes.get(node_id)
+      Some(Dom.Node(id: _, kind: nk, parent: np, children: nch)): (nk, np, nch)
       None: continue
     end
-    st = Style.style_of(ctx.styles, node_id)
-    continue if st.display == Style.DisplayNone
-    if st.position == Css.PosFixed
+    lst = lay_style_of(lstyles, node_id)
+    (
+      (disp, pos, _, _),
+      (mar, pad, brd, _, _),
+      _,
+      ((fs, lh, _, _), (_, _, _, wsn?), _),
+      (_, (bc_opt, ac_opt)),
+      _
+    ) =
+    lst
+    continue if disp == Style.DisplayNone
+    if pos == Css.PosFixed
       p_fix = p_fix.append(node_id)
       continue
-    else if st.position == Css.PosAbsolute
+    else if pos == Css.PosAbsolute
       p_abs = p_abs.append((parent_box_id, node_id))
       continue
     end
-    case n.kind
+    case n_kind
       Dom.NodeComment(text: _) | Dom.NodeDocument: Unit
-      Dom.NodeText(text: raw_txt): out = emit_inline_text_items(node_id, st, raw_txt, true, out)
+      Dom.NodeText(text: raw_txt): out = emit_inline_text_items(node_id, lst, raw_txt, true, out)
       Dom.NodeElement(tag: tag, attrs: attrs):
         if tag == "input"
           var hidden_inp? = false
@@ -846,54 +1148,44 @@ fn collect_inline_into(
           end
           continue if hidden_inp?
         end
-        if st.before_content is Some(bt)
-          out = emit_inline_text_items(node_id, st, bt, n.children.empty?, out)
+        if bc_opt is Some(bt)
+          out = emit_inline_text_items(node_id, lst, bt, n_children.empty?, out)
+        end
+        if tag == "summary"
+          if n_parent is Some(pid) and Dom.tag_of(doc, pid) == Some("details")
+            ind = if open_details.has?(pid): "▼ " else: "▶ "
+            out = emit_inline_text_items(node_id, lst, ind, false, out)
+          end
         end
         if tag == "br"
-          line_h = st.font_size * st.line_height
-          out = out.append(
-            InlineItem(
-              node_id: node_id,
-              kind: BoxInline,
-              w: 0.0,
-              h: line_h,
-              margin_left: 0.0,
-              margin_right: 0.0,
-              padding_x: 0.0,
-              padding_y: 0.0,
-              border_x: 0.0,
-              border_y: 0.0,
-              space_before?: false,
-              space_w: 0.0,
-              break_before?: true,
-              nowrap?: st.white_space_nowrap?
-            )
-          )
+          line_h = fs * lh
+          out = out.append((
+            (node_id, BoxInline),
+            (0.0, line_h, 0.0),
+            zero_inline_edges,
+            (false, true, wsn?)
+          ))
         else if form_or_img_tag?(tag)
-          (bk, w, h) = measure_button_or_input(ctx, node_id, tag, st, avail_w)
-          out = out.append(
-            InlineItem(
-              node_id: node_id,
-              kind: bk,
-              w: w,
-              h: h,
-              margin_left: st.margin.left,
-              margin_right: st.margin.right,
-              padding_x: st.padding.left + st.padding.right,
-              padding_y: st.padding.top + st.padding.bottom,
-              border_x: st.border_width.left + st.border_width.right,
-              border_y: st.border_width.top + st.border_width.bottom,
-              space_before?: false,
-              space_w: 0.0,
-              break_before?: false,
-              nowrap?: st.white_space_nowrap?
-            )
-          )
-        else if not n.children.empty?
+          (bk, w, h) = measure_button_or_input(ctx, node_id, tag, lst, avail_w)
+          out = out.append((
+            (node_id, bk),
+            (w, h, 0.0),
+            (
+              (mar.left, mar.right),
+              (
+                pad.left + pad.right,
+                pad.top + pad.bottom,
+                brd.left + brd.right,
+                brd.top + brd.bottom
+              )
+            ),
+            (false, false, wsn?)
+          ))
+        else if not n_children.empty?
           (next_out, next_abs, next_fix) = collect_inline_into(
             ctx,
             parent_box_id,
-            n.children,
+            n_children,
             avail_w,
             out,
             p_abs,
@@ -903,8 +1195,8 @@ fn collect_inline_into(
           p_abs = next_abs
           p_fix = next_fix
         end
-        if st.after_content is Some(at)
-          out = emit_inline_text_items(node_id, st, at, false, out)
+        if ac_opt is Some(at)
+          out = emit_inline_text_items(node_id, lst, at, false, out)
         end
     end
   end
@@ -912,61 +1204,166 @@ fn collect_inline_into(
 end
 
 fn collect_inline_items_run(
-  ctx: LayoutCtx,
+  ctx: (
+    (
+      Dom.Document,
+      List(
+        (
+          (Style.Display, Css.Position, Style.BoxSizing, Bool),
+          (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+          (
+            (Css.Length, Css.Length),
+            (Option(Css.Length), Option(Css.Length)),
+            (Option(Css.Length), Option(Css.Length)),
+            (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+          ),
+          (
+            (Float, Float, Bool, Bool),
+            (Style.TextAlign, Style.TextTransform, Bool, Bool),
+            (Bool, Bool)
+          ),
+          ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+          (
+            (
+              (Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool),
+              (Float, Float, Float, Float)
+            ),
+            (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+          )
+        )
+      ),
+      Float,
+      Float
+    ),
+    (Map(Int, Text), Set(Int), Set(Int), Map(Text, (Int, Int)))
+  ),
   parent_box_id: Int,
   inline_node_ids: List(Int),
   avail_w: Float
-) : (List(InlineItem), List((Int, Int)), List(Int))
+) : (
+  List(
+    (
+      (Int, BoxKind),
+      (Float, Float, Float),
+      ((Float, Float), (Float, Float, Float, Float)),
+      (Bool, Bool, Bool)
+    )
+  ),
+  List((Int, Int)),
+  List(Int)
+)
   collect_inline_into(ctx, parent_box_id, inline_node_ids, avail_w, [], [], [])
 end
 
-fn flush_text_run(merged: List(InlineItem), pending: Option((InlineItem, List(Text), Float))) : List(
-  InlineItem
+fn flush_text_run(
+  merged: List(
+    (
+      (Int, BoxKind),
+      (Float, Float, Float),
+      ((Float, Float), (Float, Float, Float, Float)),
+      (Bool, Bool, Bool)
+    )
+  ),
+  pending: Option(
+    (
+      (
+        (Int, BoxKind),
+        (Float, Float, Float),
+        ((Float, Float), (Float, Float, Float, Float)),
+        (Bool, Bool, Bool)
+      ),
+      List(Text),
+      Float
+    )
+  )
+) : List(
+  (
+    (Int, BoxKind),
+    (Float, Float, Float),
+    ((Float, Float), (Float, Float, Float, Float)),
+    (Bool, Bool, Bool)
+  )
 )
   case pending
     None: merged
     Some((first, parts, w_sum)):
-      if parts.size == 1 and not first.space_before?
+      ((fnid, _), (_, fh, _), fchr, (fsp?, fbb?, fnw?)) = first
+      if parts.size == 1 and not fsp?
         merged.append(first)
       else
         combined = parts.join("")
-        var upd = first
-        upd.kind = BoxText(text: combined)
-        upd.w = w_sum
-        upd.space_before? = false
-        upd.space_w = 0.0
-        merged.append(upd)
+        merged.append(((fnid, BoxText(text: combined)), (w_sum, fh, 0.0), fchr, (false, fbb?, fnw?)))
       end
   end
 end
 
-fn apply_ellipsis_truncation(ctx: LayoutCtx, merged: List(InlineItem), avail_w: Float) : (
-  List(InlineItem),
+fn apply_ellipsis_truncation(
+  lstyles: List(
+    (
+      (Style.Display, Css.Position, Style.BoxSizing, Bool),
+      (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+      (
+        (Css.Length, Css.Length),
+        (Option(Css.Length), Option(Css.Length)),
+        (Option(Css.Length), Option(Css.Length)),
+        (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+      ),
+      ((Float, Float, Bool, Bool), (Style.TextAlign, Style.TextTransform, Bool, Bool), (Bool, Bool)),
+      ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+      (
+        (
+          (Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool),
+          (Float, Float, Float, Float)
+        ),
+        (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+      )
+    )
+  ),
+  merged: List(
+    (
+      (Int, BoxKind),
+      (Float, Float, Float),
+      ((Float, Float), (Float, Float, Float, Float)),
+      (Bool, Bool, Bool)
+    )
+  ),
+  avail_w: Float
+) : (
+  List(
+    (
+      (Int, BoxKind),
+      (Float, Float, Float),
+      ((Float, Float), (Float, Float, Float, Float)),
+      (Bool, Bool, Bool)
+    )
+  ),
   Float
 )
   var out = []
   var used_w = 0.0
   for item in merged
-    chrome_w = item.margin_left + item.border_x + item.padding_x + item.margin_right
-    item_full_w = chrome_w + item.w
+    ((inid, ikind), (iw, ih, isw), ichr, iflags) = item
+    ((iml, imr), (ipx, _, ibx, _)) = ichr
+    chrome_w = iml + ibx + ipx + imr
+    item_full_w = chrome_w + iw
     if used_w + item_full_w <= avail_w + 0.01
       out = out.append(item)
       used_w += item_full_w
       continue
     end
-    case item.kind
+    case ikind
       BoxText(text: txt):
-        ist = Style.style_of(ctx.styles, item.node_id)
-        ell_w = measure_text_width("…", ist.font_size, ist.bold?, ist.monospace?)
+        (_, _, _, ((fs, _, b?, mo?), _, _), _, _) = lay_style_of(lstyles, inid)
+        ell_w = measure_text_width("…", fs, b?, mo?)
         budget_txt = max_f(avail_w - used_w - chrome_w - ell_w, 0.0)
-        factor = if ist.monospace?
+        factor = if mo?
           0.60
-        else if ist.bold?
+        else if b?
           0.57
         else
           0.53
         end
-        char_w = max_f(ist.font_size * factor, 1.0)
+        char_w = max_f(fs * factor, 1.0)
         keep_chars = case (budget_txt / char_w).round.to_decimal
           Some(d):
             v = d.to_int or 0
@@ -988,11 +1385,8 @@ fn apply_ellipsis_truncation(ctx: LayoutCtx, merged: List(InlineItem), avail_w: 
           prefix = (bs_t.slice(0, cut).decode_utf8 or "").trim_end
         end
         truncated = "#{prefix}…"
-        tw = measure_text_width(truncated, ist.font_size, ist.bold?, ist.monospace?)
-        var upd = item
-        upd.kind = BoxText(text: truncated)
-        upd.w = tw
-        out = out.append(upd)
+        tw = measure_text_width(truncated, fs, b?, mo?)
+        out = out.append(((inid, BoxText(text: truncated)), (tw, ih, isw), ichr, iflags))
         used_w += chrome_w + tw
       BoxInline | BoxBlock | BoxFlex | BoxGrid | BoxTable | BoxTableRow | BoxTableCell | BoxInput(
         input_type: _,
@@ -1010,9 +1404,36 @@ fn apply_ellipsis_truncation(ctx: LayoutCtx, merged: List(InlineItem), avail_w: 
 end
 
 fn flush_inline_line(
-  ctx: LayoutCtx,
+  lstyles: List(
+    (
+      (Style.Display, Css.Position, Style.BoxSizing, Bool),
+      (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+      (
+        (Css.Length, Css.Length),
+        (Option(Css.Length), Option(Css.Length)),
+        (Option(Css.Length), Option(Css.Length)),
+        (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+      ),
+      ((Float, Float, Bool, Bool), (Style.TextAlign, Style.TextTransform, Bool, Bool), (Bool, Bool)),
+      ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+      (
+        (
+          (Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool),
+          (Float, Float, Float, Float)
+        ),
+        (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+      )
+    )
+  ),
   next_id: Int,
-  line: List(InlineItem),
+  line: List(
+    (
+      (Int, BoxKind),
+      (Float, Float, Float),
+      ((Float, Float), (Float, Float, Float, Float)),
+      (Bool, Bool, Bool)
+    )
+  ),
   start_x: Float,
   y: Float,
   avail_w: Float,
@@ -1026,7 +1447,7 @@ fn flush_inline_line(
       Some(li): li
       None: break
     end
-    if last_item.kind is BoxText(text: t) and t == " "
+    if (last_item.0).1 is BoxText(text: t) and t == " "
       end_idx -= 1
     else
       break
@@ -1040,18 +1461,19 @@ fn flush_inline_line(
   var total_w = 0.0
   var line_h = 0.0
   for item in trimmed
-    case item.kind
+    ((inid, ikind), (iw, ih_b, isw), ((iml, imr), (ipx, ipy, ibx, iby)), (isp?, _, _)) = item
+    case ikind
       BoxText(text: t):
-        piece = if item.space_before?: " #{t}" else: t
-        extra_c = item.margin_left + item.border_x + item.padding_x + item.margin_right
-        pw = item.space_w + item.w
+        piece = if isp?: " #{t}" else: t
+        extra_c = iml + ibx + ipx + imr
+        pw = isw + iw
         total_w += pw + extra_c
-        ih = item.h + item.padding_y + item.border_y
+        ih = ih_b + ipy + iby
         if ih > line_h
           line_h = ih
         end
         case pending
-          Some((first, parts, w_sum)) if first.node_id == item.node_id: pending = Some((
+          Some((first, parts, w_sum)) if (first.0).0 == inid: pending = Some((
             first,
             parts.append(piece),
             w_sum + pw
@@ -1072,8 +1494,8 @@ fn flush_inline_line(
         merged = flush_text_run(merged, pending)
         pending = None
         merged = merged.append(item)
-        total_w += item.margin_left + item.border_x + item.padding_x + item.w + item.margin_right
-        ih = item.h + item.padding_y + item.border_y
+        total_w += iml + ibx + ipx + iw + imr
+        ih = ih_b + ipy + iby
         if ih > line_h
           line_h = ih
         end
@@ -1082,7 +1504,7 @@ fn flush_inline_line(
   merged = flush_text_run(merged, pending)
 
   (final_merged, final_w) = if ellipsis? and avail_w > 0.0 and total_w > avail_w + 0.01
-    apply_ellipsis_truncation(ctx, merged, avail_w)
+    apply_ellipsis_truncation(lstyles, merged, avail_w)
   else
     (merged, total_w)
   end
@@ -1097,34 +1519,22 @@ fn flush_inline_line(
   var bid = next_id
   var cx = start_x + offset_x
   for item in final_merged
-    item_h = item.h + item.padding_y + item.border_y
+    ((inid, ikind), (iw, ih_b, _), ((iml, imr), (ipx, ipy, ibx, iby)), _) = item
+    item_h = ih_b + ipy + iby
     cy = y + (line_h - item_h) / 2.0
-    lb = case item.kind
+    lb = case ikind
       BoxText(text: _):
-        if item.padding_x > 0.0 or
-          item.padding_y > 0.0 or
-          item.border_x > 0.0 or
-          item.border_y > 0.0 or
-          item.margin_left > 0.0 or
-          item.margin_right > 0.0
-          ist = Style.style_of(ctx.styles, item.node_id)
-          c_x = cx + item.margin_left + ist.border_width.left + ist.padding.left
-          c_y = cy + ist.border_width.top + ist.padding.top
-          make_box(
-            bid,
-            item.node_id,
-            item.kind,
-            Rect(x: c_x, y: c_y, w: item.w, h: item.h),
-            ist.padding,
-            ist.border_width,
-            ist.margin
-          )
+        if ipx > 0.0 or ipy > 0.0 or ibx > 0.0 or iby > 0.0 or iml > 0.0 or imr > 0.0
+          (_, (mar, pad, brd, _, _), _, _, _, _) = lay_style_of(lstyles, inid)
+          c_x = cx + iml + brd.left + pad.left
+          c_y = cy + brd.top + pad.top
+          make_box(bid, inid, ikind, Rect(x: c_x, y: c_y, w: iw, h: ih_b), pad, brd, mar)
         else
-          r = Rect(x: cx, y: cy, w: item.w, h: item.h)
+          r = Rect(x: cx, y: cy, w: iw, h: ih_b)
           LayoutBox(
             id: bid,
-            node_id: item.node_id,
-            kind: item.kind,
+            node_id: inid,
+            kind: ikind,
             content: r,
             padding_box: r,
             border_box: r,
@@ -1141,22 +1551,14 @@ fn flush_inline_line(
       ) | BoxButton(label: _, form_id: _, name: _, value: _) | BoxImage(alt: _, src: _) | BoxSvg(
         node_id: _
       ) | BoxHr | BoxListMarker(marker: _):
-        ist = Style.style_of(ctx.styles, item.node_id)
-        content_x = cx + item.margin_left + ist.border_width.left + ist.padding.left
-        content_y = cy + ist.border_width.top + ist.padding.top
-        make_box(
-          bid,
-          item.node_id,
-          item.kind,
-          Rect(x: content_x, y: content_y, w: item.w, h: item.h),
-          ist.padding,
-          ist.border_width,
-          ist.margin
-        )
+        (_, (mar, pad, brd, _, _), _, _, _, _) = lay_style_of(lstyles, inid)
+        content_x = cx + iml + brd.left + pad.left
+        content_y = cy + brd.top + pad.top
+        make_box(bid, inid, ikind, Rect(x: content_x, y: content_y, w: iw, h: ih_b), pad, brd, mar)
     end
     out_boxes = out_boxes.append(lb)
     bid += 1
-    cx += item.margin_left + item.border_x + item.padding_x + item.w + item.margin_right
+    cx += iml + ibx + ipx + iw + imr
   end
   (out_boxes, y + line_h)
 end
@@ -1181,9 +1583,36 @@ fn float_insets_at(lefts: List((Float, Float)), rights: List((Float, Float)), y:
 end
 
 fn layout_inline_items_band(
-  ctx: LayoutCtx,
+  lstyles: List(
+    (
+      (Style.Display, Css.Position, Style.BoxSizing, Bool),
+      (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+      (
+        (Css.Length, Css.Length),
+        (Option(Css.Length), Option(Css.Length)),
+        (Option(Css.Length), Option(Css.Length)),
+        (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+      ),
+      ((Float, Float, Bool, Bool), (Style.TextAlign, Style.TextTransform, Bool, Bool), (Bool, Bool)),
+      ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+      (
+        (
+          (Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool),
+          (Float, Float, Float, Float)
+        ),
+        (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+      )
+    )
+  ),
   next_id: Int,
-  items: List(InlineItem),
+  items: List(
+    (
+      (Int, BoxKind),
+      (Float, Float, Float),
+      ((Float, Float), (Float, Float, Float, Float)),
+      (Bool, Bool, Bool)
+    )
+  ),
   p_abs: List((Int, Int)),
   p_fix: List(Int),
   start_x: Float,
@@ -1194,18 +1623,9 @@ fn layout_inline_items_band(
   ellipsis?: Bool,
   left_floats: List((Float, Float)),
   right_floats: List((Float, Float))
-) : (SubLayout, Float)
+) : ((List(LayoutBox), List(Int), List((Int, Int)), List(Int), List((Int, Float, Float))), Float)
   if items.empty?
-    return (
-      SubLayout(
-        boxes: [],
-        direct_kids: [],
-        pending_abs: p_abs,
-        pending_fixed: p_fix,
-        pending_rel_shifts: []
-      ),
-      start_y
-    )
+    return (([], [], p_abs, p_fix, []), start_y)
   end
 
   has_floats? = not left_floats.empty? or not right_floats.empty?
@@ -1226,9 +1646,11 @@ fn layout_inline_items_band(
   var cur_w = if has_floats?: max_f(avail_w - cur_li - cur_ri, 20.0) else: avail_w
 
   for item in items
-    if item.break_before?
+    ((inid, ikind), (iw, ih_b, isw), ichr, (isp?, ibb?, inw?)) = item
+    ((iml, imr), (ipx, _, ibx, _)) = ichr
+    if ibb?
       (line_boxes, next_y) = flush_inline_line(
-        ctx,
+        lstyles,
         cur_next,
         line,
         cur_x,
@@ -1242,7 +1664,7 @@ fn layout_inline_items_band(
       end
       out_boxes = append_boxes(out_boxes, line_boxes)
       cur_next += line_boxes.size
-      cur_y = if line.empty?: cur_y + item.h else: next_y
+      cur_y = if line.empty?: cur_y + ih_b else: next_y
       line = []
       line_w = 0.0
       if has_floats?
@@ -1252,17 +1674,17 @@ fn layout_inline_items_band(
       end
       continue
     end
-    item_base_w = item.margin_left + item.border_x + item.padding_x + item.w + item.margin_right
-    needed_w = item.space_w + item_base_w
-    suppress_wrap? = nowrap? or item.nowrap?
+    item_base_w = iml + ibx + ipx + iw + imr
+    needed_w = isw + item_base_w
+    suppress_wrap? = nowrap? or inw?
     if line.empty?
-      if item.kind is BoxText(text: t) and t == " "
+      if ikind is BoxText(text: t) and t == " "
         continue
       end
-      var first_item = item
-      if first_item.space_before?
-        first_item.space_before? = false
-        first_item.space_w = 0.0
+      first_item = if isp?
+        ((inid, ikind), (iw, ih_b, 0.0), ichr, (false, ibb?, inw?))
+      else
+        item
       end
       line = line.append(first_item)
       line_w = item_base_w
@@ -1271,7 +1693,7 @@ fn layout_inline_items_band(
       line_w += needed_w
     else
       (line_boxes, next_y) = flush_inline_line(
-        ctx,
+        lstyles,
         cur_next,
         line,
         cur_x,
@@ -1291,14 +1713,14 @@ fn layout_inline_items_band(
         cur_x = start_x + nli
         cur_w = max_f(avail_w - nli - nri, 20.0)
       end
-      if item.kind is BoxText(text: t) and t == " "
+      if ikind is BoxText(text: t) and t == " "
         line = []
         line_w = 0.0
       else
-        var wrapped = item
-        if wrapped.space_before?
-          wrapped.space_before? = false
-          wrapped.space_w = 0.0
+        wrapped = if isp?
+          ((inid, ikind), (iw, ih_b, 0.0), ichr, (false, ibb?, inw?))
+        else
+          item
         end
         line = [wrapped]
         line_w = item_base_w
@@ -1306,7 +1728,7 @@ fn layout_inline_items_band(
     end
   end
   (last_boxes, final_y) = flush_inline_line(
-    ctx,
+    lstyles,
     cur_next,
     line,
     cur_x,
@@ -1319,20 +1741,43 @@ fn layout_inline_items_band(
     direct_kids = direct_kids.append(lb.id)
   end
   out_boxes = append_boxes(out_boxes, last_boxes)
-  (
-    SubLayout(
-      boxes: out_boxes,
-      direct_kids: direct_kids,
-      pending_abs: p_abs,
-      pending_fixed: p_fix,
-      pending_rel_shifts: []
-    ),
-    final_y
-  )
+  ((out_boxes, direct_kids, p_abs, p_fix, []), final_y)
 end
 
 fn layout_inline_run(
-  ctx: LayoutCtx,
+  ctx: (
+    (
+      Dom.Document,
+      List(
+        (
+          (Style.Display, Css.Position, Style.BoxSizing, Bool),
+          (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+          (
+            (Css.Length, Css.Length),
+            (Option(Css.Length), Option(Css.Length)),
+            (Option(Css.Length), Option(Css.Length)),
+            (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+          ),
+          (
+            (Float, Float, Bool, Bool),
+            (Style.TextAlign, Style.TextTransform, Bool, Bool),
+            (Bool, Bool)
+          ),
+          ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+          (
+            (
+              (Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool),
+              (Float, Float, Float, Float)
+            ),
+            (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+          )
+        )
+      ),
+      Float,
+      Float
+    ),
+    (Map(Int, Text), Set(Int), Set(Int), Map(Text, (Int, Int)))
+  ),
   next_id: Int,
   parent_box_id: Int,
   inline_node_ids: List(Int),
@@ -1340,10 +1785,11 @@ fn layout_inline_run(
   start_y: Float,
   avail_w: Float,
   text_align: Style.TextAlign
-) : (SubLayout, Float)
+) : ((List(LayoutBox), List(Int), List((Int, Int)), List(Int), List((Int, Float, Float))), Float)
+  ((_, lstyles, _, _), _) = ctx
   (items, p_abs, p_fix) = collect_inline_items_run(ctx, parent_box_id, inline_node_ids, avail_w)
   layout_inline_items_band(
-    ctx,
+    lstyles,
     next_id,
     items,
     p_abs,
@@ -1359,18 +1805,41 @@ fn layout_inline_run(
   )
 end
 
-fn collect_table_rows(doc: Dom.Document, styles: Style.StyleTree, node_id: Int) : List(Int)
+fn collect_table_rows(
+  doc: Dom.Document,
+  lstyles: List(
+    (
+      (Style.Display, Css.Position, Style.BoxSizing, Bool),
+      (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+      (
+        (Css.Length, Css.Length),
+        (Option(Css.Length), Option(Css.Length)),
+        (Option(Css.Length), Option(Css.Length)),
+        (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+      ),
+      ((Float, Float, Bool, Bool), (Style.TextAlign, Style.TextTransform, Bool, Bool), (Bool, Bool)),
+      ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+      (
+        (
+          (Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool),
+          (Float, Float, Float, Float)
+        ),
+        (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+      )
+    )
+  ),
+  node_id: Int
+) : List(Int)
   var rows = []
   if doc.nodes.get(node_id) is Some(n)
     for cid in n.children
-      continue if hidden_node?(doc, styles, cid)
-      st = Style.style_of(styles, cid)
-      if st.display == Style.DisplayTableRow
+      continue if hidden_node?(doc, lstyles, cid)
+      if (lay_style_of(lstyles, cid).0).0 == Style.DisplayTableRow
         rows = rows.append(cid)
       else
         tag = Dom.tag_of(doc, cid) or ""
         if tag == "tbody" or tag == "thead" or tag == "tfoot"
-          rows = rows.concat(collect_table_rows(doc, styles, cid))
+          rows = rows.concat(collect_table_rows(doc, lstyles, cid))
         end
       end
     end
@@ -1378,13 +1847,36 @@ fn collect_table_rows(doc: Dom.Document, styles: Style.StyleTree, node_id: Int) 
   rows
 end
 
-fn collect_row_cells(doc: Dom.Document, styles: Style.StyleTree, row_id: Int) : List(Int)
+fn collect_row_cells(
+  doc: Dom.Document,
+  lstyles: List(
+    (
+      (Style.Display, Css.Position, Style.BoxSizing, Bool),
+      (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+      (
+        (Css.Length, Css.Length),
+        (Option(Css.Length), Option(Css.Length)),
+        (Option(Css.Length), Option(Css.Length)),
+        (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+      ),
+      ((Float, Float, Bool, Bool), (Style.TextAlign, Style.TextTransform, Bool, Bool), (Bool, Bool)),
+      ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+      (
+        (
+          (Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool),
+          (Float, Float, Float, Float)
+        ),
+        (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+      )
+    )
+  ),
+  row_id: Int
+) : List(Int)
   var cells = []
   if doc.nodes.get(row_id) is Some(n)
     for cid in n.children
-      continue if hidden_node?(doc, styles, cid)
-      st = Style.style_of(styles, cid)
-      if st.display == Style.DisplayTableCell
+      continue if hidden_node?(doc, lstyles, cid)
+      if (lay_style_of(lstyles, cid).0).0 == Style.DisplayTableCell
         cells = cells.append(cid)
       end
     end
@@ -1392,74 +1884,174 @@ fn collect_row_cells(doc: Dom.Document, styles: Style.StyleTree, row_id: Int) : 
   cells
 end
 
-fn measure_min_max_width(ctx: LayoutCtx, node_id: Int, avail_w: Float) : Float
-  return 0.0 if hidden_node?(ctx.doc, ctx.styles, node_id)
-  st = Style.style_of(ctx.styles, node_id)
-  case ctx.doc.nodes.get(node_id)
-    None: 0.0
-    Some(n):
-      case n.kind
-        Dom.NodeText(text: t):
-          trimmed = t.trim
-          return 0.0 if trimmed.empty?
-          normalized = if trimmed.byte_count == trimmed.char_count and
-            not trimmed.contains?("  ") and
-            not trimmed.contains?("\n") and
-            not trimmed.contains?("\t") and
-            not trimmed.contains?("\r")
-            trimmed
-          else
-            trimmed.words.join(" ")
-          end
-          transformed = apply_text_transform(normalized, st.text_transform)
-          measure_text_width(transformed, st.font_size, st.bold?, st.monospace?)
-        Dom.NodeComment(text: _) | Dom.NodeDocument: 0.0
-        Dom.NodeElement(tag: tag, attrs: _):
-          if resolve_length(st.width, avail_w, st.font_size) is Some(ew)
-            return ew + st.margin.left + st.margin.right
-          end
-          h_extra = st.padding.left +
-            st.padding.right +
-            st.border_width.left +
-            st.border_width.right +
-            st.margin.left +
-            st.margin.right
-          if form_or_img_tag?(tag)
-            (_, w, _) = measure_button_or_input(ctx, node_id, tag, st, avail_w)
-            return w + h_extra
-          end
-          if st.display == Style.DisplayFlex and st.flex_dir == Style.FlexRow
-            var flex_sum = 0.0
-            var flex_cnt = 0
-            for cid in n.children
-              continue if hidden_node?(ctx.doc, ctx.styles, cid)
-              continue if grid_child_is_whitespace?(ctx.doc, cid)
-              continue if out_of_flow?(ctx.styles, cid)
-              flex_sum += measure_min_max_width(ctx, cid, avail_w)
-              flex_cnt += 1
-            end
-            gap_w = if flex_cnt > 1: st.column_gap * (flex_cnt - 1).to_float else: 0.0
-            return min_f(flex_sum + gap_w + h_extra, avail_w)
-          end
-          var max_w = 0.0
-          var inline_sum = 0.0
-          for cid in n.children
-            cw = measure_min_max_width(ctx, cid, avail_w)
-            if inline_node?(ctx.doc, ctx.styles, cid)
-              inline_sum += cw
-              if inline_sum > max_w
-                max_w = inline_sum
-              end
-            else
-              inline_sum = 0.0
-              if cw > max_w
-                max_w = cw
-              end
-            end
-            break if max_w + h_extra >= avail_w
-          end
-          min_f(max_w + h_extra, avail_w)
+fn measure_min_max_width(
+  ctx: (
+    (
+      Dom.Document,
+      List(
+        (
+          (Style.Display, Css.Position, Style.BoxSizing, Bool),
+          (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+          (
+            (Css.Length, Css.Length),
+            (Option(Css.Length), Option(Css.Length)),
+            (Option(Css.Length), Option(Css.Length)),
+            (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+          ),
+          (
+            (Float, Float, Bool, Bool),
+            (Style.TextAlign, Style.TextTransform, Bool, Bool),
+            (Bool, Bool)
+          ),
+          ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+          (
+            (
+              (Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool),
+              (Float, Float, Float, Float)
+            ),
+            (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+          )
+        )
+      ),
+      Float,
+      Float
+    ),
+    (Map(Int, Text), Set(Int), Set(Int), Map(Text, (Int, Int)))
+  ),
+  node_id: Int,
+  avail_w: Float
+) : Float
+  ((doc, lstyles, _, _), (_, _, open_details, _)) = ctx
+  (n_kind, n_children) = case doc.nodes.get(node_id)
+    Some(Dom.Node(id: _, kind: nk, parent: _, children: nch)): (nk, nch)
+    None: return 0.0
+  end
+  lst = lay_style_of(lstyles, node_id)
+  (
+    (disp, _, _, _),
+    (mar, pad, brd, _, _),
+    ((w_len, _), _, _, _),
+    ((fs, _, b?, mo?), (_, tt, _, _), _),
+    _,
+    (flex_f, _)
+  ) =
+  lst
+  return 0.0 if disp == Style.DisplayNone
+  case n_kind
+    Dom.NodeText(text: t):
+      trimmed = t.trim
+      return 0.0 if trimmed.empty?
+      normalized = if trimmed.byte_count == trimmed.char_count and
+        not trimmed.contains?("  ") and
+        not trimmed.contains?("\n") and
+        not trimmed.contains?("\t") and
+        not trimmed.contains?("\r")
+        trimmed
+      else
+        trimmed.words.join(" ")
       end
+      transformed = if tt == Style.TransformNone
+        normalized
+      else
+        apply_text_transform(normalized, tt)
+      end
+      if transformed.byte_count == transformed.char_count and
+        not transformed.contains?("\t") and
+        not transformed.contains?("\n") and
+        not transformed.contains?("\r")
+        factor = if mo?
+          0.60
+        else if b?
+          0.57
+        else
+          0.53
+        end
+        return transformed.byte_count.to_float * fs * factor
+      end
+      measure_text_width(transformed, fs, b?, mo?)
+    Dom.NodeComment(text: _) | Dom.NodeDocument: 0.0
+    Dom.NodeElement(tag: tag, attrs: attrs):
+      if tag == "input"
+        for (ak, av) in attrs
+          if ak == "type"
+            return 0.0 if av.ascii_lowercase == "hidden"
+            break
+          end
+        end
+      end
+      if resolve_length(w_len, avail_w, fs) is Some(ew)
+        return ew + mar.left + mar.right
+      end
+      h_extra = pad.left + pad.right + brd.left + brd.right + mar.left + mar.right
+      if form_or_img_tag?(tag)
+        (_, w, _) = measure_button_or_input(ctx, node_id, tag, lst, avail_w)
+        return w + h_extra
+      end
+      ((f_dir, _, _, _), (_, cg, _, _)) = flex_f
+      if disp == Style.DisplayFlex and f_dir == Style.FlexRow
+        var flex_sum = 0.0
+        var flex_cnt = 0
+        for cid in n_children
+          continue if hidden_node?(doc, lstyles, cid)
+          continue if grid_child_is_whitespace?(doc, cid)
+          continue if out_of_flow?(lstyles, cid)
+          flex_sum += measure_min_max_width(ctx, cid, avail_w)
+          flex_cnt += 1
+        end
+        gap_w = if flex_cnt > 1: cg * (flex_cnt - 1).to_float else: 0.0
+        return min_f(flex_sum + gap_w + h_extra, avail_w)
+      end
+      child_ids = if tag == "details" and not open_details.has?(node_id)
+        case Dom.details_summary_id(doc, node_id)
+          Some(sid): [sid]
+          None: []
+        end
+      else
+        n_children
+      end
+      var max_w = 0.0
+      var inline_sum = 0.0
+      for cid in child_ids
+        cn_kind = case doc.nodes.get(cid)
+          Some(Dom.Node(id: _, kind: nk, parent: _, children: _)): nk
+          None: continue
+        end
+        (c_disp, c_pos, _, _) = lay_style_of(lstyles, cid).0
+        continue if c_disp == Style.DisplayNone
+        c_inline? = case cn_kind
+          Dom.NodeText(text: _): true
+          Dom.NodeComment(text: _) | Dom.NodeDocument: continue
+          Dom.NodeElement(tag: ctag, attrs: cattrs):
+            if ctag == "input"
+              var hid? = false
+              for (ak, av) in cattrs
+                if ak == "type"
+                  hid? = av.ascii_lowercase == "hidden"
+                  break
+                end
+              end
+              continue if hid?
+            end
+            c_pos != Css.PosAbsolute and
+              c_pos != Css.PosFixed and (
+                c_disp == Style.DisplayInline or c_disp == Style.DisplayInlineBlock
+              )
+        end
+        cw = measure_min_max_width(ctx, cid, avail_w)
+        if c_inline?
+          inline_sum += cw
+          if inline_sum > max_w
+            max_w = inline_sum
+          end
+        else
+          inline_sum = 0.0
+          if cw > max_w
+            max_w = cw
+          end
+        end
+        break if max_w + h_extra >= avail_w
+      end
+      min_f(max_w + h_extra, avail_w)
   end
 end
 
@@ -1484,18 +2076,21 @@ fn resolve_grid_line(line_opt: Option(Int), explicit_count: Int) : Option(Int)
 end
 
 fn resolve_grid_axis(gp: Css.GridPlacement, explicit_count: Int) : (Option(Int), Int)
-  s_res = resolve_grid_line(gp.start, explicit_count)
-  e_res = resolve_grid_line(gp.end_line, explicit_count)
+  (gp_start, gp_end, gp_span) = case gp
+    Css.GridPlacement(start: a, end_line: b, span: c): (a, b, c)
+  end
+  s_res = resolve_grid_line(gp_start, explicit_count)
+  e_res = resolve_grid_line(gp_end, explicit_count)
   case (s_res, e_res)
     (Some(s), Some(e)):
       a_s = if e < s: e else: s
       a_e = if e < s: s else: e
       (Some(max_i(a_s - 1, 0)), max_i(a_e - a_s, 1))
-    (Some(s), None): (Some(max_i(s - 1, 0)), max_i(gp.span, 1))
+    (Some(s), None): (Some(max_i(s - 1, 0)), max_i(gp_span, 1))
     (None, Some(e)):
-      sp = max_i(gp.span, 1)
+      sp = max_i(gp_span, 1)
       (Some(max_i(e - 1 - sp, 0)), sp)
-    (None, None): (None, max_i(gp.span, 1))
+    (None, None): (None, max_i(gp_span, 1))
   end
 end
 
@@ -1558,8 +2153,42 @@ fn resolve_grid_bound_px(b: Css.TrackBound, ref_px: Float, font_size: Float, aut
 end
 
 fn size_grid_columns(
-  ctx: LayoutCtx,
-  st: Style.ComputedStyle,
+  ctx: (
+    (
+      Dom.Document,
+      List(
+        (
+          (Style.Display, Css.Position, Style.BoxSizing, Bool),
+          (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+          (
+            (Css.Length, Css.Length),
+            (Option(Css.Length), Option(Css.Length)),
+            (Option(Css.Length), Option(Css.Length)),
+            (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+          ),
+          (
+            (Float, Float, Bool, Bool),
+            (Style.TextAlign, Style.TextTransform, Bool, Bool),
+            (Bool, Bool)
+          ),
+          ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+          (
+            (
+              (Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool),
+              (Float, Float, Float, Float)
+            ),
+            (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+          )
+        )
+      ),
+      Float,
+      Float
+    ),
+    (Map(Int, Text), Set(Int), Set(Int), Map(Text, (Int, Int)))
+  ),
+  disp: Style.Display,
+  fs: Float,
+  gtc: List(Css.GridTrack),
   placed: List(GridPlacedItem),
   num_cols: Int,
   content_w: Float,
@@ -1568,18 +2197,43 @@ fn size_grid_columns(
   total_gap = col_gap * (if num_cols > 1: num_cols - 1 else: 0).to_float
   avail_track_w = max_f(content_w - total_gap, 0.0)
 
+  var col_needs_auto = []
+  var any_auto? = false
+  var ci_chk = 0
+  while ci_chk < num_cols
+    na? = case gtc.get(ci_chk)
+      Some(Css.TrackLength(len)): len == Css.LenAuto
+      Some(Css.TrackFr(_)): false
+      Some(Css.TrackAuto): true
+      Some(Css.TrackMinMax(min_bound: mb, max_bound: xb)): mb == Css.BoundAuto or
+        xb == Css.BoundAuto or
+        mb == Css.BoundLength(Css.LenAuto) or
+        xb == Css.BoundLength(Css.LenAuto)
+      None: true
+    end
+    col_needs_auto = col_needs_auto.append(na?)
+    if na?
+      any_auto? = true
+    end
+    ci_chk += 1
+  end
+
   var auto_widths = []
   var ci = 0
   while ci < num_cols
     auto_widths = auto_widths.append(0.0)
     ci += 1
   end
-  for p in placed
-    if p.col_span == 1 and p.col >= 0 and p.col < num_cols
-      iw = measure_min_max_width(ctx, p.node_id, avail_track_w)
-      prev = auto_widths.get(p.col) or 0.0
-      if iw > prev
-        auto_widths = auto_widths.set(p.col, iw) or stop "layout set"
+  if any_auto?
+    for p in placed
+      if p.col_span == 1 and
+        p.col >= 0 and
+        p.col < num_cols and (col_needs_auto.get(p.col) or false)
+        iw = measure_min_max_width(ctx, p.node_id, avail_track_w)
+        prev = auto_widths.get(p.col) or 0.0
+        if iw > prev
+          auto_widths = auto_widths.set(p.col, iw) or stop "layout set"
+        end
       end
     end
   end
@@ -1594,12 +2248,12 @@ fn size_grid_columns(
   var c = 0
   while c < num_cols
     auto_w = auto_widths.get(c) or 0.0
-    trk = st.grid_template_columns.get(c) or Css.TrackAuto
+    trk = gtc.get(c) or Css.TrackAuto
     var bw = 0.0
     var fr = 0.0
     var auto_flag = false
     case trk
-      Css.TrackLength(len): bw = max_f(resolve_length(len, content_w, st.font_size) or auto_w, 0.0)
+      Css.TrackLength(len): bw = max_f(resolve_length(len, content_w, fs) or auto_w, 0.0)
       Css.TrackFr(w):
         bw = 0.0
         fr = w
@@ -1607,15 +2261,12 @@ fn size_grid_columns(
         bw = max_f(auto_w, 0.0)
         auto_flag = true
       Css.TrackMinMax(min_bound: min_b, max_bound: max_b):
-        min_px = max_f(resolve_grid_bound_px(min_b, content_w, st.font_size, auto_w), 0.0)
+        min_px = max_f(resolve_grid_bound_px(min_b, content_w, fs, auto_w), 0.0)
         case max_b
           Css.BoundFr(w):
             bw = min_px
             fr = w
-          Css.BoundLength(len): bw = max_f(
-            resolve_length(len, content_w, st.font_size) or auto_w,
-            min_px
-          )
+          Css.BoundLength(len): bw = max_f(resolve_length(len, content_w, fs) or auto_w, min_px)
           Css.BoundAuto:
             bw = max_f(auto_w, min_px)
             auto_flag = true
@@ -1674,7 +2325,7 @@ fn size_grid_columns(
       break if not newly_frozen
       iter += 1
     end
-  else if avail_track_w > used_base and auto_count > 0 and st.display == Style.DisplayGrid
+  else if avail_track_w > used_base and auto_count > 0 and disp == Style.DisplayGrid
     extra_per_auto = (avail_track_w - used_base) / auto_count.to_float
     var j = 0
     while j < num_cols
@@ -1705,108 +2356,140 @@ fn resolve_pos_offset(len_opt: Option(Css.Length), ref_px: Float, font_size: Flo
   resolve_length(len, ref_px, font_size)
 end
 
+fn rel_shift_for_node(
+  pos: Css.Position,
+  top_l: Option(Css.Length),
+  right_l: Option(Css.Length),
+  bottom_l: Option(Css.Length),
+  left_l: Option(Css.Length),
+  fs: Float,
+  avail_w: Float,
+  vh: Float,
+  box_id: Int,
+  is_positioned_root?: Bool
+) : List((Int, Float, Float))
+  if is_positioned_root? or pos != Css.PosRelative
+    return []
+  end
+  rx = (
+    resolve_pos_offset(left_l, avail_w, fs) or -(resolve_pos_offset(right_l, avail_w, fs) or 0.0)
+  )
+  ry = (resolve_pos_offset(top_l, vh, fs) or -(resolve_pos_offset(bottom_l, vh, fs) or 0.0))
+  if rx != 0.0 or ry != 0.0: [(box_id, rx, ry)] else: []
+end
+
 fn layout_node_inner(
-  ctx: LayoutCtx,
+  ctx: (
+    (
+      Dom.Document,
+      List(
+        (
+          (Style.Display, Css.Position, Style.BoxSizing, Bool),
+          (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+          (
+            (Css.Length, Css.Length),
+            (Option(Css.Length), Option(Css.Length)),
+            (Option(Css.Length), Option(Css.Length)),
+            (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+          ),
+          (
+            (Float, Float, Bool, Bool),
+            (Style.TextAlign, Style.TextTransform, Bool, Bool),
+            (Bool, Bool)
+          ),
+          ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+          (
+            (
+              (Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool),
+              (Float, Float, Float, Float)
+            ),
+            (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+          )
+        )
+      ),
+      Float,
+      Float
+    ),
+    (Map(Int, Text), Set(Int), Set(Int), Map(Text, (Int, Int)))
+  ),
   next_id: Int,
   node_id: Int,
   x: Float,
   y: Float,
   avail_w: Float,
   is_positioned_root?: Bool
-) : SubLayout
-  st = Style.style_of(ctx.styles, node_id)
-  tag = Dom.tag_of(ctx.doc, node_id) or ""
+) : (List(LayoutBox), List(Int), List((Int, Int)), List(Int), List((Int, Float, Float)))
+  ((doc, lstyles, _, vh), (_, _, open_details, _)) = ctx
+  lst = lay_style_of(lstyles, node_id)
+  (
+    (disp, pos, bs, _),
+    (mar, pad, brd, mla?, mra?),
+    ((_, h_len), _, (min_h, max_h), (top_l, right_l, bottom_l, left_l)),
+    ((fs, lh, _, _), _, _),
+    (_, (bc_opt, _)),
+    _
+  ) =
+  lst
+  tag = Dom.tag_of(doc, node_id) or ""
 
   if tag == "hr"
-    w = compute_block_content_width(st, avail_w)
-    var brd = st.border_width
-    if brd.top == 0.0
-      brd.top = 1.0
+    w = compute_block_content_width(lst, avail_w)
+    var hbrd = brd
+    if hbrd.top == 0.0
+      hbrd.top = 1.0
     end
-    cx = x + st.margin.left + brd.left + st.padding.left
-    cy = y + st.margin.top + brd.top + st.padding.top
-    lb = make_box(
+    cx = x + mar.left + hbrd.left + pad.left
+    cy = y + mar.top + hbrd.top + pad.top
+    lb = make_box(next_id, node_id, BoxHr, Rect(x: cx, y: cy, w: w, h: 0.0), pad, hbrd, mar)
+    rel = rel_shift_for_node(
+      pos,
+      top_l,
+      right_l,
+      bottom_l,
+      left_l,
+      fs,
+      avail_w,
+      vh,
       next_id,
-      node_id,
-      BoxHr,
-      Rect(x: cx, y: cy, w: w, h: 0.0),
-      st.padding,
-      brd,
-      st.margin
+      is_positioned_root?
     )
-    var rel = []
-    if not is_positioned_root? and st.position == Css.PosRelative
-      rx = (
-        resolve_pos_offset(st.left, avail_w, st.font_size) or
-          -(resolve_pos_offset(st.right, avail_w, st.font_size) or 0.0)
-      )
-      ry = (
-        resolve_pos_offset(st.top, ctx.viewport_h, st.font_size) or
-          -(resolve_pos_offset(st.bottom, ctx.viewport_h, st.font_size) or 0.0)
-      )
-      if rx != 0.0 or ry != 0.0
-        rel = [(next_id, rx, ry)]
-      end
-    end
-    return SubLayout(
-      boxes: [lb],
-      direct_kids: [next_id],
-      pending_abs: [],
-      pending_fixed: [],
-      pending_rel_shifts: rel
-    )
+    return ([lb], [next_id], [], [], rel)
   end
 
   if form_or_img_tag?(tag)
-    (bk, w, h) = measure_button_or_input(ctx, node_id, tag, st, avail_w)
-    cx = x + st.margin.left + st.border_width.left + st.padding.left
-    cy = y + st.margin.top + st.border_width.top + st.padding.top
-    lb = make_box(
+    (bk, w, h) = measure_button_or_input(ctx, node_id, tag, lst, avail_w)
+    cx = x + mar.left + brd.left + pad.left
+    cy = y + mar.top + brd.top + pad.top
+    lb = make_box(next_id, node_id, bk, Rect(x: cx, y: cy, w: w, h: h), pad, brd, mar)
+    rel = rel_shift_for_node(
+      pos,
+      top_l,
+      right_l,
+      bottom_l,
+      left_l,
+      fs,
+      avail_w,
+      vh,
       next_id,
-      node_id,
-      bk,
-      Rect(x: cx, y: cy, w: w, h: h),
-      st.padding,
-      st.border_width,
-      st.margin
+      is_positioned_root?
     )
-    var rel = []
-    if not is_positioned_root? and st.position == Css.PosRelative
-      rx = (
-        resolve_pos_offset(st.left, avail_w, st.font_size) or
-          -(resolve_pos_offset(st.right, avail_w, st.font_size) or 0.0)
-      )
-      ry = (
-        resolve_pos_offset(st.top, ctx.viewport_h, st.font_size) or
-          -(resolve_pos_offset(st.bottom, ctx.viewport_h, st.font_size) or 0.0)
-      )
-      if rx != 0.0 or ry != 0.0
-        rel = [(next_id, rx, ry)]
-      end
-    end
-    return SubLayout(
-      boxes: [lb],
-      direct_kids: [next_id],
-      pending_abs: [],
-      pending_fixed: [],
-      pending_rel_shifts: rel
-    )
+    return ([lb], [next_id], [], [], rel)
   end
 
-  content_w = compute_block_content_width(st, avail_w)
-  h_chrome = st.padding.left + st.padding.right + st.border_width.left + st.border_width.right
+  content_w = compute_block_content_width(lst, avail_w)
+  h_chrome = pad.left + pad.right + brd.left + brd.right
   full_border_w = content_w + h_chrome
-  auto_left_shift = if st.margin_left_auto? and st.margin_right_auto?
+  auto_left_shift = if mla? and mra?
     max_f((avail_w - full_border_w) / 2.0, 0.0)
-  else if st.margin_left_auto?
-    max_f(avail_w - full_border_w - st.margin.right, 0.0)
+  else if mla?
+    max_f(avail_w - full_border_w - mar.right, 0.0)
   else
-    st.margin.left
+    mar.left
   end
-  content_x = x + auto_left_shift + st.border_width.left + st.padding.left
-  content_y = y + st.margin.top + st.border_width.top + st.padding.top
+  content_x = x + auto_left_shift + brd.left + pad.left
+  content_y = y + mar.top + brd.top + pad.top
 
-  box_kind = case st.display
+  box_kind = case disp
     Style.DisplayFlex: BoxFlex
     Style.DisplayGrid | Style.DisplayInlineGrid: BoxGrid
     Style.DisplayTable: BoxTable
@@ -1817,18 +2500,40 @@ fn layout_node_inner(
   end
 
   my_id = next_id
-  is_li? = st.display == Style.DisplayListItem
+  is_li? = disp == Style.DisplayListItem
   child_next = next_id + (if is_li?: 2 else: 1)
-  children_ids = case ctx.doc.nodes.get(node_id)
+  raw_children_ids = case doc.nodes.get(node_id)
     Some(n): n.children
     None: []
   end
+  children_ids = if tag == "details" and not open_details.has?(node_id)
+    case Dom.details_summary_id(doc, node_id)
+      Some(sid): [sid]
+      None: []
+    end
+  else
+    raw_children_ids
+  end
+  var before_ov = bc_opt
+  if tag == "summary"
+    if doc.nodes.get(node_id) is Some(sn)
+      if sn.parent is Some(pid) and Dom.tag_of(doc, pid) == Some("details")
+        ind = if open_details.has?(pid): "▼ " else: "▶ "
+        before_ov = Some(
+          case bc_opt
+            Some(bt): "#{ind}#{bt}"
+            None: ind
+          end
+        )
+      end
+    end
+  end
 
-  (child_sub, end_y) = if st.display == Style.DisplayFlex
-    layout_flex_box(ctx, child_next, my_id, st, children_ids, content_x, content_y, content_w)
-  else if st.display == Style.DisplayGrid or st.display == Style.DisplayInlineGrid
-    layout_grid_box(ctx, child_next, my_id, st, children_ids, content_x, content_y, content_w)
-  else if st.display == Style.DisplayTable
+  (child_sub, end_y) = if disp == Style.DisplayFlex
+    layout_flex_box(ctx, child_next, my_id, lst, children_ids, content_x, content_y, content_w)
+  else if disp == Style.DisplayGrid or disp == Style.DisplayInlineGrid
+    layout_grid_box(ctx, child_next, my_id, lst, children_ids, content_x, content_y, content_w)
+  else if disp == Style.DisplayTable
     layout_table_box(ctx, child_next, node_id, content_x, content_y, content_w)
   else
     layout_flow_children(
@@ -1836,7 +2541,8 @@ fn layout_node_inner(
       child_next,
       my_id,
       node_id,
-      st,
+      lst,
+      before_ov,
       children_ids,
       content_x,
       content_y,
@@ -1844,36 +2550,37 @@ fn layout_node_inner(
     )
   end
 
+  (cs_boxes, cs_kids, cs_abs, cs_fix, cs_rel) = child_sub
   intrinsic_h = max_f(end_y - content_y, 0.0)
-  v_chrome = st.padding.top + st.padding.bottom + st.border_width.top + st.border_width.bottom
-  var final_h = case resolve_length(st.height, ctx.viewport_h, st.font_size)
+  v_chrome = pad.top + pad.bottom + brd.top + brd.bottom
+  var final_h = case resolve_length(h_len, vh, fs)
     Some(eh):
-      if st.box_sizing == Style.BorderBox
+      if bs == Style.BorderBox
         max_f(eh - v_chrome, intrinsic_h)
       else
         max_f(eh, intrinsic_h)
       end
     None: intrinsic_h
   end
-  if st.min_height is Some(min_len)
-    if resolve_length(min_len, ctx.viewport_h, st.font_size) is Some(mh)
-      floor_h = if st.box_sizing == Style.BorderBox: max_f(mh - v_chrome, 0.0) else: max_f(mh, 0.0)
+  if min_h is Some(min_len)
+    if resolve_length(min_len, vh, fs) is Some(mh)
+      floor_h = if bs == Style.BorderBox: max_f(mh - v_chrome, 0.0) else: max_f(mh, 0.0)
       final_h = max_f(final_h, floor_h)
     end
   end
-  if st.max_height is Some(max_len)
-    if resolve_length(max_len, ctx.viewport_h, st.font_size) is Some(xh)
-      cap_h = if st.box_sizing == Style.BorderBox: max_f(xh - v_chrome, 0.0) else: max_f(xh, 0.0)
+  if max_h is Some(max_len)
+    if resolve_length(max_len, vh, fs) is Some(xh)
+      cap_h = if bs == Style.BorderBox: max_f(xh - v_chrome, 0.0) else: max_f(xh, 0.0)
       final_h = min_f(final_h, cap_h)
     end
   end
 
   final_content = Rect(x: content_x, y: content_y, w: content_w, h: final_h)
-  (pb, bb, mb) = make_boxes(final_content, st.padding, st.border_width, st.margin)
+  (pb, bb, mb) = make_boxes(final_content, pad, brd, mar)
   cb_rect = pb
   var my_boxes = if is_li?
     mid = my_id + 1
-    mr = Rect(x: content_x - 14.0, y: content_y, w: 12.0, h: st.font_size * st.line_height)
+    mr = Rect(x: content_x - 14.0, y: content_y, w: 12.0, h: fs * lh)
     [
       LayoutBox(
         id: my_id,
@@ -1883,7 +2590,7 @@ fn layout_node_inner(
         padding_box: pb,
         border_box: bb,
         margin_box: mb,
-        children: [mid].concat(child_sub.direct_kids)
+        children: [mid].concat(cs_kids)
       ),
       LayoutBox(
         id: mid,
@@ -1906,103 +2613,219 @@ fn layout_node_inner(
         padding_box: pb,
         border_box: bb,
         margin_box: mb,
-        children: child_sub.direct_kids
+        children: cs_kids
       )
     ]
   end
 
-  my_boxes = append_boxes(my_boxes, child_sub.boxes)
+  my_boxes = append_boxes(my_boxes, cs_boxes)
 
-  var out_fix = child_sub.pending_fixed
-  var out_rel = child_sub.pending_rel_shifts
-  is_cb? = st.position != Css.PosStatic
+  var out_fix = cs_fix
+  var out_rel = cs_rel
+  is_cb? = pos != Css.PosStatic
   var out_abs = []
 
   if is_cb?
-    for (abs_parent_bid, abs_nid) in child_sub.pending_abs
+    for (abs_parent_bid, abs_nid) in cs_abs
       pos_base = next_id + my_boxes.size
-      pos_sub = layout_positioned_node(ctx, pos_base, abs_nid, cb_rect)
+      (p_boxes, _, _, p_fix, p_rel) = layout_positioned_node(ctx, pos_base, abs_nid, cb_rect)
       if my_boxes.get(abs_parent_bid - next_id) is Some(pb_box)
         var upd = pb_box
         upd.children = upd.children.append(pos_base)
         my_boxes = my_boxes.set(abs_parent_bid - next_id, upd) or stop "layout set"
       end
-      my_boxes = append_boxes(my_boxes, pos_sub.boxes)
-      out_fix = append_ints(out_fix, pos_sub.pending_fixed)
-      out_rel = append_rel_shifts(out_rel, pos_sub.pending_rel_shifts)
+      my_boxes = append_boxes(my_boxes, p_boxes)
+      out_fix = append_ints(out_fix, p_fix)
+      out_rel = append_rel_shifts(out_rel, p_rel)
     end
   else
-    out_abs = child_sub.pending_abs
+    out_abs = cs_abs
   end
 
-  if not is_positioned_root? and st.position == Css.PosRelative
-    rx = (
-      resolve_pos_offset(st.left, avail_w, st.font_size) or
-        -(resolve_pos_offset(st.right, avail_w, st.font_size) or 0.0)
-    )
-    ry = (
-      resolve_pos_offset(st.top, ctx.viewport_h, st.font_size) or
-        -(resolve_pos_offset(st.bottom, ctx.viewport_h, st.font_size) or 0.0)
-    )
-    if rx != 0.0 or ry != 0.0
-      out_rel = out_rel.append((my_id, rx, ry))
-    end
-  end
-
-  SubLayout(
-    boxes: my_boxes,
-    direct_kids: [my_id],
-    pending_abs: out_abs,
-    pending_fixed: out_fix,
-    pending_rel_shifts: out_rel
+  rel_self = rel_shift_for_node(
+    pos,
+    top_l,
+    right_l,
+    bottom_l,
+    left_l,
+    fs,
+    avail_w,
+    vh,
+    my_id,
+    is_positioned_root?
   )
+  if not rel_self.empty?
+    out_rel = append_rel_shifts(out_rel, rel_self)
+  end
+
+  (my_boxes, [my_id], out_abs, out_fix, out_rel)
 end
 
-fn layout_node(ctx: LayoutCtx, next_id: Int, node_id: Int, x: Float, y: Float, avail_w: Float) : SubLayout
+fn layout_node(
+  ctx: (
+    (
+      Dom.Document,
+      List(
+        (
+          (Style.Display, Css.Position, Style.BoxSizing, Bool),
+          (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+          (
+            (Css.Length, Css.Length),
+            (Option(Css.Length), Option(Css.Length)),
+            (Option(Css.Length), Option(Css.Length)),
+            (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+          ),
+          (
+            (Float, Float, Bool, Bool),
+            (Style.TextAlign, Style.TextTransform, Bool, Bool),
+            (Bool, Bool)
+          ),
+          ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+          (
+            (
+              (Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool),
+              (Float, Float, Float, Float)
+            ),
+            (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+          )
+        )
+      ),
+      Float,
+      Float
+    ),
+    (Map(Int, Text), Set(Int), Set(Int), Map(Text, (Int, Int)))
+  ),
+  next_id: Int,
+  node_id: Int,
+  x: Float,
+  y: Float,
+  avail_w: Float
+) : (List(LayoutBox), List(Int), List((Int, Int)), List(Int), List((Int, Float, Float)))
   layout_node_inner(ctx, next_id, node_id, x, y, avail_w, false)
 end
 
-fn layout_positioned_node(ctx: LayoutCtx, next_id: Int, node_id: Int, cb: Rect) : SubLayout
-  st = Style.style_of(ctx.styles, node_id)
-  left_px = resolve_pos_offset(st.left, cb.w, st.font_size)
-  right_px = resolve_pos_offset(st.right, cb.w, st.font_size)
-  top_px = resolve_pos_offset(st.top, cb.h, st.font_size)
-  bottom_px = resolve_pos_offset(st.bottom, cb.h, st.font_size)
+fn layout_positioned_node(
+  ctx: (
+    (
+      Dom.Document,
+      List(
+        (
+          (Style.Display, Css.Position, Style.BoxSizing, Bool),
+          (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+          (
+            (Css.Length, Css.Length),
+            (Option(Css.Length), Option(Css.Length)),
+            (Option(Css.Length), Option(Css.Length)),
+            (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+          ),
+          (
+            (Float, Float, Bool, Bool),
+            (Style.TextAlign, Style.TextTransform, Bool, Bool),
+            (Bool, Bool)
+          ),
+          ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+          (
+            (
+              (Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool),
+              (Float, Float, Float, Float)
+            ),
+            (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+          )
+        )
+      ),
+      Float,
+      Float
+    ),
+    (Map(Int, Text), Set(Int), Set(Int), Map(Text, (Int, Int)))
+  ),
+  next_id: Int,
+  node_id: Int,
+  cb: Rect
+) : (List(LayoutBox), List(Int), List((Int, Int)), List(Int), List((Int, Float, Float)))
+  ((_, lstyles, _, _), _) = ctx
+  lst = lay_style_of(lstyles, node_id)
+  (
+    (_, _, bs, _),
+    (mar, pad, brd, _, _),
+    ((w_len, h_len), _, _, (top_l, right_l, bottom_l, left_l)),
+    ((fs, _, _, _), _, _),
+    _,
+    _
+  ) =
+  lst
+  (cb_x, cb_y, cb_w, cb_h) = case cb
+    Rect(x: rx, y: ry, w: rw, h: rh): (rx, ry, rw, rh)
+  end
+  left_px = resolve_pos_offset(left_l, cb_w, fs)
+  right_px = resolve_pos_offset(right_l, cb_w, fs)
+  top_px = resolve_pos_offset(top_l, cb_h, fs)
+  bottom_px = resolve_pos_offset(bottom_l, cb_h, fs)
 
-  h_pad = st.padding.left + st.padding.right + st.border_width.left + st.border_width.right
-  pos_avail_w = case resolve_length(st.width, cb.w, st.font_size)
+  h_pad = pad.left + pad.right + brd.left + brd.right
+  pos_avail_w = case resolve_length(w_len, cb_w, fs)
     Some(ew):
-      content_plus = if st.box_sizing == Style.BorderBox: max_f(ew, h_pad) else: ew + h_pad
-      content_plus + st.margin.left + st.margin.right
+      content_plus = if bs == Style.BorderBox: max_f(ew, h_pad) else: ew + h_pad
+      content_plus + mar.left + mar.right
     None:
       case (left_px, right_px)
-        (Some(l), Some(r)): max_f(cb.w - l - r, 0.0)
+        (Some(l), Some(r)): max_f(cb_w - l - r, 0.0)
         (_, _):
-          intrinsic_w = measure_min_max_width(ctx, node_id, max_f(cb.w, 120.0))
-          min_f(max_f(intrinsic_w, 1.0), max_f(cb.w, 1.0))
+          intrinsic_w = measure_min_max_width(ctx, node_id, max_f(cb_w, 120.0))
+          min_f(max_f(intrinsic_w, 1.0), max_f(cb_w, 1.0))
       end
   end
 
-  sub = layout_node_inner(ctx, next_id, node_id, cb.x, cb.y, pos_avail_w, true)
-  var pboxes = sub.boxes
+  (sub_boxes, sub_kids, sub_abs, sub_fix, sub_rel) = layout_node_inner(
+    ctx,
+    next_id,
+    node_id,
+    cb_x,
+    cb_y,
+    pos_avail_w,
+    true
+  )
+  var pboxes = sub_boxes
 
-  if st.height == Css.LenAuto
+  if h_len == Css.LenAuto
     case (top_px, bottom_px)
       (Some(t), Some(b)):
-        target_border_h = max_f(cb.h - t - b - st.margin.top - st.margin.bottom, 0.0)
+        target_border_h = max_f(cb_h - t - b - mar.top - mar.bottom, 0.0)
         if pboxes.get(0) is Some(cur_b)
-          if target_border_h > cur_b.border_box.h
-            v_chrome = st.padding.top +
-              st.padding.bottom +
-              st.border_width.top +
-              st.border_width.bottom
-            var upd = cur_b
-            upd.content.h = max_f(target_border_h - v_chrome, upd.content.h)
-            (pb, bb, mb) = make_boxes(upd.content, st.padding, st.border_width, st.margin)
-            upd.padding_box = pb
-            upd.border_box = bb
-            upd.margin_box = mb
-            pboxes = pboxes.set(0, upd) or stop "layout set"
+          (cur_id, cur_nid, cur_kind, cur_c, cur_bb_h, cur_kids) = case cur_b
+            LayoutBox(
+              id: a,
+              node_id: c,
+              kind: d,
+              content: e,
+              padding_box: _,
+              border_box: bb,
+              margin_box: _,
+              children: g
+            ): (a, c, d, e, bb.h, g)
+          end
+          if target_border_h > cur_bb_h
+            v_chrome = pad.top + pad.bottom + brd.top + brd.bottom
+            upd_c = Rect(
+              x: cur_c.x,
+              y: cur_c.y,
+              w: cur_c.w,
+              h: max_f(target_border_h - v_chrome, cur_c.h)
+            )
+            (pb, bb, mb) = make_boxes(upd_c, pad, brd, mar)
+            pboxes = pboxes.set(
+              0,
+              LayoutBox(
+                id: cur_id,
+                node_id: cur_nid,
+                kind: cur_kind,
+                content: upd_c,
+                padding_box: pb,
+                border_box: bb,
+                margin_box: mb,
+                children: cur_kids
+              )
+            ) or
+              stop "layout set"
           end
         end
       (_, _): Unit
@@ -2010,83 +2833,135 @@ fn layout_positioned_node(ctx: LayoutCtx, next_id: Int, node_id: Int, cb: Rect) 
   end
 
   if pboxes.get(0) is Some(lb)
-    mb = lb.margin_box
+    mb = case lb
+      LayoutBox(
+        id: _,
+        node_id: _,
+        kind: _,
+        content: _,
+        padding_box: _,
+        border_box: _,
+        margin_box: m,
+        children: _
+      ): m
+    end
     dx = case left_px
-      Some(l): (cb.x + l) - mb.x
+      Some(l): (cb_x + l) - mb.x
       None:
         case right_px
-          Some(r): (cb.x + cb.w - r - mb.w) - mb.x
+          Some(r): (cb_x + cb_w - r - mb.w) - mb.x
           None: 0.0
         end
     end
     dy = case top_px
-      Some(t): (cb.y + t) - mb.y
+      Some(t): (cb_y + t) - mb.y
       None:
         case bottom_px
-          Some(b): (cb.y + cb.h - b - mb.h) - mb.y
+          Some(b): (cb_y + cb_h - b - mb.h) - mb.y
           None: 0.0
         end
     end
-    pboxes = shift_subtree_offset(pboxes, ctx.styles, next_id, next_id, dx, dy, true)
+    pboxes = shift_subtree_offset(pboxes, lstyles, next_id, next_id, dx, dy, true)
   end
 
-  SubLayout(
-    boxes: pboxes,
-    direct_kids: sub.direct_kids,
-    pending_abs: sub.pending_abs,
-    pending_fixed: sub.pending_fixed,
-    pending_rel_shifts: sub.pending_rel_shifts
-  )
+  (pboxes, sub_kids, sub_abs, sub_fix, sub_rel)
 end
 
 fn layout_grid_box(
-  ctx: LayoutCtx,
+  ctx: (
+    (
+      Dom.Document,
+      List(
+        (
+          (Style.Display, Css.Position, Style.BoxSizing, Bool),
+          (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+          (
+            (Css.Length, Css.Length),
+            (Option(Css.Length), Option(Css.Length)),
+            (Option(Css.Length), Option(Css.Length)),
+            (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+          ),
+          (
+            (Float, Float, Bool, Bool),
+            (Style.TextAlign, Style.TextTransform, Bool, Bool),
+            (Bool, Bool)
+          ),
+          ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+          (
+            (
+              (Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool),
+              (Float, Float, Float, Float)
+            ),
+            (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+          )
+        )
+      ),
+      Float,
+      Float
+    ),
+    (Map(Int, Text), Set(Int), Set(Int), Map(Text, (Int, Int)))
+  ),
   next_id: Int,
   parent_box_id: Int,
-  st: Style.ComputedStyle,
+  lst: (
+    (Style.Display, Css.Position, Style.BoxSizing, Bool),
+    (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+    (
+      (Css.Length, Css.Length),
+      (Option(Css.Length), Option(Css.Length)),
+      (Option(Css.Length), Option(Css.Length)),
+      (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+    ),
+    ((Float, Float, Bool, Bool), (Style.TextAlign, Style.TextTransform, Bool, Bool), (Bool, Bool)),
+    ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+    (
+      ((Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool), (Float, Float, Float, Float)),
+      (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+    )
+  ),
   children_ids: List(Int),
   content_x: Float,
   content_y: Float,
   content_w: Float
-) : (SubLayout, Float)
+) : ((List(LayoutBox), List(Int), List((Int, Int)), List(Int), List((Int, Float, Float))), Float)
+  ((doc, lstyles, _, vh), _) = ctx
+  (
+    (disp, _, _, _),
+    _,
+    _,
+    ((fs, _, _, _), (ta, _, _, _), _),
+    _,
+    ((_, (row_gap, col_gap, _, _)), (gtc, gtr, _, _))
+  ) =
+  lst
   var grid_children = []
   var p_abs = []
   var p_fix = []
   for cid in children_ids
-    continue if hidden_node?(ctx.doc, ctx.styles, cid)
-    continue if grid_child_is_whitespace?(ctx.doc, cid)
-    if out_of_flow?(ctx.styles, cid)
-      pos = Style.style_of(ctx.styles, cid).position
-      if pos == Css.PosFixed
-        p_fix = p_fix.append(cid)
-      else
-        p_abs = p_abs.append((parent_box_id, cid))
-      end
+    continue if hidden_node?(doc, lstyles, cid)
+    continue if grid_child_is_whitespace?(doc, cid)
+    pos = (lay_style_of(lstyles, cid).0).1
+    if pos == Css.PosFixed
+      p_fix = p_fix.append(cid)
+      continue
+    else if pos == Css.PosAbsolute
+      p_abs = p_abs.append((parent_box_id, cid))
       continue
     end
     grid_children = grid_children.append(cid)
   end
   if grid_children.empty?
-    return (
-      SubLayout(
-        boxes: [],
-        direct_kids: [],
-        pending_abs: p_abs,
-        pending_fixed: p_fix,
-        pending_rel_shifts: []
-      ),
-      content_y
-    )
+    return (([], [], p_abs, p_fix, []), content_y)
   end
 
-  explicit_cols = max_i(st.grid_template_columns.size, 1)
-  explicit_rows = max_i(st.grid_template_rows.size, 1)
+  explicit_cols = max_i(gtc.size, 1)
+  explicit_rows = max_i(gtr.size, 1)
   var num_cols = explicit_cols
   var specs = []
   for cid in grid_children
-    cst = Style.style_of(ctx.styles, cid)
-    (c_opt, c_span) = resolve_grid_axis(cst.grid_column, explicit_cols)
-    (r_opt, r_span) = resolve_grid_axis(cst.grid_row, explicit_rows)
+    (_, _, _, _, _, (_, (_, _, gcol, grow))) = lay_style_of(lstyles, cid)
+    (c_opt, c_span) = resolve_grid_axis(gcol, explicit_cols)
+    (r_opt, r_span) = resolve_grid_axis(grow, explicit_rows)
     needed_c = case c_opt
       Some(c0): c0 + c_span
       None: c_span
@@ -2187,9 +3062,7 @@ fn layout_grid_box(
     end
   end
 
-  col_gap = st.column_gap
-  row_gap = st.row_gap
-  col_widths = size_grid_columns(ctx, st, placed, num_cols, content_w, col_gap)
+  col_widths = size_grid_columns(ctx, disp, fs, gtc, placed, num_cols, content_w, col_gap)
 
   var col_xs = []
   var cx = content_x
@@ -2200,35 +3073,23 @@ fn layout_grid_box(
     cidx += 1
   end
 
-  var num_rows = st.grid_template_rows.size
+  var num_rows = gtr.size
   for p in placed
     if p.row + p.row_span > num_rows
       num_rows = p.row + p.row_span
     end
   end
   if num_rows == 0
-    return (
-      SubLayout(
-        boxes: [],
-        direct_kids: [],
-        pending_abs: p_abs,
-        pending_fixed: p_fix,
-        pending_rel_shifts: []
-      ),
-      content_y
-    )
+    return (([], [], p_abs, p_fix, []), content_y)
   end
 
   var row_heights = []
   var ri = 0
   while ri < num_rows
-    base_rh = case st.grid_template_rows.get(ri)
-      Some(Css.TrackLength(len)): max_f(
-        resolve_length(len, ctx.viewport_h, st.font_size) or 0.0,
-        0.0
-      )
+    base_rh = case gtr.get(ri)
+      Some(Css.TrackLength(len)): max_f(resolve_length(len, vh, fs) or 0.0, 0.0)
       Some(Css.TrackMinMax(min_bound: mb, max_bound: _)): max_f(
-        resolve_grid_bound_px(mb, ctx.viewport_h, st.font_size, 0.0),
+        resolve_grid_bound_px(mb, vh, fs, 0.0),
         0.0
       )
       Some(Css.TrackFr(_)) | Some(Css.TrackAuto) | None: 0.0
@@ -2259,19 +3120,26 @@ fn layout_grid_box(
         sc += 1
       end
       var ih = 0.0
-      if Dom.tag_of(ctx.doc, p.node_id) is Some(_)
-        sub = layout_node(ctx, cur_next, p.node_id, ix, cur_y, span_w)
-        cur_next += sub.boxes.size
-        if sub.boxes.first is Some(cb)
+      if Dom.tag_of(doc, p.node_id) is Some(_)
+        (s_boxes, s_kids, s_abs, s_fix, s_rel) = layout_node(
+          ctx,
+          cur_next,
+          p.node_id,
+          ix,
+          cur_y,
+          span_w
+        )
+        cur_next += s_boxes.size
+        if s_boxes.first is Some(cb)
           ih = cb.margin_box.h
         end
-        boxes = append_boxes(boxes, sub.boxes)
-        direct_kids = append_ints(direct_kids, sub.direct_kids)
-        p_abs = append_pairs(p_abs, sub.pending_abs)
-        p_fix = append_ints(p_fix, sub.pending_fixed)
-        p_rel = append_rel_shifts(p_rel, sub.pending_rel_shifts)
+        boxes = append_boxes(boxes, s_boxes)
+        direct_kids = append_ints(direct_kids, s_kids)
+        p_abs = append_pairs(p_abs, s_abs)
+        p_fix = append_ints(p_fix, s_fix)
+        p_rel = append_rel_shifts(p_rel, s_rel)
       else
-        (sub, end_iy) = layout_inline_run(
+        ((s_boxes, s_kids, s_abs, s_fix, _), end_iy) = layout_inline_run(
           ctx,
           cur_next,
           parent_box_id,
@@ -2279,14 +3147,14 @@ fn layout_grid_box(
           ix,
           cur_y,
           span_w,
-          st.text_align
+          ta
         )
-        cur_next += sub.boxes.size
+        cur_next += s_boxes.size
         ih = max_f(end_iy - cur_y, 0.0)
-        boxes = append_boxes(boxes, sub.boxes)
-        direct_kids = append_ints(direct_kids, sub.direct_kids)
-        p_abs = append_pairs(p_abs, sub.pending_abs)
-        p_fix = append_ints(p_fix, sub.pending_fixed)
+        boxes = append_boxes(boxes, s_boxes)
+        direct_kids = append_ints(direct_kids, s_kids)
+        p_abs = append_pairs(p_abs, s_abs)
+        p_fix = append_ints(p_fix, s_fix)
       end
       if p.row_span == 1
         if ih > rh
@@ -2320,16 +3188,7 @@ fn layout_grid_box(
     r += 1
   end
 
-  (
-    SubLayout(
-      boxes: boxes,
-      direct_kids: direct_kids,
-      pending_abs: p_abs,
-      pending_fixed: p_fix,
-      pending_rel_shifts: p_rel
-    ),
-    cur_y
-  )
+  ((boxes, direct_kids, p_abs, p_fix, p_rel), cur_y)
 end
 
 fn clear_floats_y(
@@ -2387,16 +3246,67 @@ fn next_float_drop_y(lefts: List((Float, Float)), rights: List((Float, Float)), 
 end
 
 fn layout_flow_children(
-  ctx: LayoutCtx,
+  ctx: (
+    (
+      Dom.Document,
+      List(
+        (
+          (Style.Display, Css.Position, Style.BoxSizing, Bool),
+          (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+          (
+            (Css.Length, Css.Length),
+            (Option(Css.Length), Option(Css.Length)),
+            (Option(Css.Length), Option(Css.Length)),
+            (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+          ),
+          (
+            (Float, Float, Bool, Bool),
+            (Style.TextAlign, Style.TextTransform, Bool, Bool),
+            (Bool, Bool)
+          ),
+          ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+          (
+            (
+              (Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool),
+              (Float, Float, Float, Float)
+            ),
+            (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+          )
+        )
+      ),
+      Float,
+      Float
+    ),
+    (Map(Int, Text), Set(Int), Set(Int), Map(Text, (Int, Int)))
+  ),
   next_id: Int,
   parent_box_id: Int,
   container_node_id: Int,
-  st: Style.ComputedStyle,
+  lst: (
+    (Style.Display, Css.Position, Style.BoxSizing, Bool),
+    (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+    (
+      (Css.Length, Css.Length),
+      (Option(Css.Length), Option(Css.Length)),
+      (Option(Css.Length), Option(Css.Length)),
+      (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+    ),
+    ((Float, Float, Bool, Bool), (Style.TextAlign, Style.TextTransform, Bool, Bool), (Bool, Bool)),
+    ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+    (
+      ((Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool), (Float, Float, Float, Float)),
+      (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+    )
+  ),
+  before_ov: Option(Text),
   children_ids: List(Int),
   content_x: Float,
   content_y: Float,
   content_w: Float
-) : (SubLayout, Float)
+) : ((List(LayoutBox), List(Int), List((Int, Int)), List(Int), List((Int, Float, Float))), Float)
+  ((doc, lstyles, _, _), _) = ctx
+  (_, _, _, (_, (ta, _, _, nowrap?), (ov_hid?, ell_f?)), (_, (_, ac_opt)), _) = lst
+  ellipsis? = ov_hid? and ell_f?
   var boxes = []
   var direct_kids = []
   var p_abs = []
@@ -2408,25 +3318,32 @@ fn layout_flow_children(
   var left_floats = []
   var right_floats = []
   var has_floats? = false
-  nowrap? = st.white_space_nowrap?
-  ellipsis? = st.overflow_hidden? and st.text_overflow_ellipsis?
-  var extra_before_opt = st.before_content
+  var extra_before_opt = before_ov
 
   for cid in children_ids
-    cn = case ctx.doc.nodes.get(cid)
-      Some(v): v
+    cn_kind = case doc.nodes.get(cid)
+      Some(Dom.Node(id: _, kind: nk, parent: _, children: _)): nk
       None: continue
     end
-    cst = Style.style_of(ctx.styles, cid)
-    continue if cst.display == Style.DisplayNone
-    if cst.position == Css.PosFixed
+    clst = lay_style_of(lstyles, cid)
+    (
+      (c_disp, c_pos, c_bs, _),
+      (c_mar, c_pad, c_brd, _, _),
+      ((c_w_len, _), _, _, _),
+      ((c_fs, _, _, _), _, _),
+      ((c_fm, c_cm), _),
+      _
+    ) =
+    clst
+    continue if c_disp == Style.DisplayNone
+    if c_pos == Css.PosFixed
       p_fix = p_fix.append(cid)
       continue
-    else if cst.position == Css.PosAbsolute
+    else if c_pos == Css.PosAbsolute
       p_abs = p_abs.append((parent_box_id, cid))
       continue
     end
-    if cst.float_mode != Style.FloatNone and cn.kind is Dom.NodeElement(tag: _, attrs: _)
+    if c_fm != Style.FloatNone and cn_kind is Dom.NodeElement(tag: _, attrs: _)
       if not inline_run.empty? or extra_before_opt is Some(_)
         (run_items0, r_abs, r_fix) = collect_inline_items_run(
           ctx,
@@ -2435,12 +3352,12 @@ fn layout_flow_children(
           content_w
         )
         run_items = case extra_before_opt
-          Some(bt): emit_inline_text_items(container_node_id, st, bt, false, []).concat(run_items0)
+          Some(bt): emit_inline_text_items(container_node_id, lst, bt, false, []).concat(run_items0)
           None: run_items0
         end
         extra_before_opt = None
-        (sub_in, next_y) = layout_inline_items_band(
-          ctx,
+        ((ib, ik, ia, ifx, _), next_y) = layout_inline_items_band(
+          lstyles,
           cur_next,
           run_items,
           r_abs,
@@ -2448,33 +3365,28 @@ fn layout_flow_children(
           content_x,
           cursor_y,
           content_w,
-          st.text_align,
+          ta,
           nowrap?,
           ellipsis?,
           left_floats,
           right_floats
         )
-        cur_next += sub_in.boxes.size
-        boxes = append_boxes(boxes, sub_in.boxes)
-        direct_kids = append_ints(direct_kids, sub_in.direct_kids)
-        p_abs = append_pairs(p_abs, sub_in.pending_abs)
-        p_fix = append_ints(p_fix, sub_in.pending_fixed)
+        cur_next += ib.size
+        boxes = append_boxes(boxes, ib)
+        direct_kids = append_ints(direct_kids, ik)
+        p_abs = append_pairs(p_abs, ia)
+        p_fix = append_ints(p_fix, ifx)
         cursor_y = next_y
         inline_run = []
       end
-      if cst.clear_mode != Style.ClearNone and has_floats?
-        cursor_y = clear_floats_y(left_floats, right_floats, cursor_y, cst.clear_mode)
+      if c_cm != Style.ClearNone and has_floats?
+        cursor_y = clear_floats_y(left_floats, right_floats, cursor_y, c_cm)
       end
-      f_chrome = cst.padding.left +
-        cst.padding.right +
-        cst.border_width.left +
-        cst.border_width.right +
-        cst.margin.left +
-        cst.margin.right
-      raw_fw = case resolve_length(cst.width, content_w, cst.font_size)
+      f_chrome = c_pad.left + c_pad.right + c_brd.left + c_brd.right + c_mar.left + c_mar.right
+      raw_fw = case resolve_length(c_w_len, content_w, c_fs)
         Some(ew):
-          if cst.box_sizing == Style.BorderBox
-            ew + cst.margin.left + cst.margin.right
+          if c_bs == Style.BorderBox
+            ew + c_mar.left + c_mar.right
           else
             ew + f_chrome
           end
@@ -2496,30 +3408,30 @@ fn layout_flow_children(
         0.0,
         0.0
       )
-      fx = if cst.float_mode == Style.FloatLeft
+      fx = if c_fm == Style.FloatLeft
         content_x + fl_li
       else
         max_f(content_x + content_w - fl_ri - fw, content_x + fl_li)
       end
-      sub_f = layout_node(ctx, cur_next, cid, fx, fy, fw)
-      cur_next += sub_f.boxes.size
-      if sub_f.boxes.first is Some(fb)
+      (fb_boxes, fb_kids, fb_abs, fb_fix, fb_rel) = layout_node(ctx, cur_next, cid, fx, fy, fw)
+      cur_next += fb_boxes.size
+      if fb_boxes.first is Some(fb)
         mb = fb.margin_box
-        if cst.float_mode == Style.FloatLeft
+        if c_fm == Style.FloatLeft
           left_floats = left_floats.append((mb.y + mb.h, fl_li + mb.w))
         else
           right_floats = right_floats.append((mb.y + mb.h, fl_ri + mb.w))
         end
         has_floats? = true
       end
-      boxes = append_boxes(boxes, sub_f.boxes)
-      direct_kids = append_ints(direct_kids, sub_f.direct_kids)
-      p_abs = append_pairs(p_abs, sub_f.pending_abs)
-      p_fix = append_ints(p_fix, sub_f.pending_fixed)
-      p_rel = append_rel_shifts(p_rel, sub_f.pending_rel_shifts)
+      boxes = append_boxes(boxes, fb_boxes)
+      direct_kids = append_ints(direct_kids, fb_kids)
+      p_abs = append_pairs(p_abs, fb_abs)
+      p_fix = append_ints(p_fix, fb_fix)
+      p_rel = append_rel_shifts(p_rel, fb_rel)
       continue
     end
-    is_in? = case cn.kind
+    is_in? = case cn_kind
       Dom.NodeText(text: _): true
       Dom.NodeComment(text: _) | Dom.NodeDocument: continue
       Dom.NodeElement(tag: ctag, attrs: cattrs):
@@ -2533,7 +3445,7 @@ fn layout_flow_children(
           end
           continue if hidden_inp?
         end
-        cst.display == Style.DisplayInline or cst.display == Style.DisplayInlineBlock
+        c_disp == Style.DisplayInline or c_disp == Style.DisplayInlineBlock
     end
     if is_in?
       inline_run = inline_run.append(cid)
@@ -2546,12 +3458,12 @@ fn layout_flow_children(
           content_w
         )
         run_items = case extra_before_opt
-          Some(bt): emit_inline_text_items(container_node_id, st, bt, false, []).concat(run_items0)
+          Some(bt): emit_inline_text_items(container_node_id, lst, bt, false, []).concat(run_items0)
           None: run_items0
         end
         extra_before_opt = None
-        (sub_in, next_y) = layout_inline_items_band(
-          ctx,
+        ((ib, ik, ia, ifx, _), next_y) = layout_inline_items_band(
+          lstyles,
           cur_next,
           run_items,
           r_abs,
@@ -2559,27 +3471,27 @@ fn layout_flow_children(
           content_x,
           cursor_y,
           content_w,
-          st.text_align,
+          ta,
           nowrap?,
           ellipsis?,
           left_floats,
           right_floats
         )
-        cur_next += sub_in.boxes.size
-        boxes = append_boxes(boxes, sub_in.boxes)
-        direct_kids = append_ints(direct_kids, sub_in.direct_kids)
-        p_abs = append_pairs(p_abs, sub_in.pending_abs)
-        p_fix = append_ints(p_fix, sub_in.pending_fixed)
+        cur_next += ib.size
+        boxes = append_boxes(boxes, ib)
+        direct_kids = append_ints(direct_kids, ik)
+        p_abs = append_pairs(p_abs, ia)
+        p_fix = append_ints(p_fix, ifx)
         cursor_y = next_y
         inline_run = []
       end
-      if cst.clear_mode != Style.ClearNone and has_floats?
-        cursor_y = clear_floats_y(left_floats, right_floats, cursor_y, cst.clear_mode)
+      if c_cm != Style.ClearNone and has_floats?
+        cursor_y = clear_floats_y(left_floats, right_floats, cursor_y, c_cm)
       end
       (blk_x, blk_w) = if has_floats?
         (bli, bri) = float_insets_at(left_floats, right_floats, cursor_y)
         rem_w = content_w - bli - bri
-        req_w = resolve_length(cst.width, content_w, cst.font_size) or 0.0
+        req_w = resolve_length(c_w_len, content_w, c_fs) or 0.0
         if (bli > 0.0 or bri > 0.0) and (rem_w < 60.0 or (req_w > 0.0 and req_w > rem_w + 0.5))
           cursor_y = clear_floats_y(left_floats, right_floats, cursor_y, Style.ClearBoth)
           (content_x, content_w)
@@ -2589,29 +3501,36 @@ fn layout_flow_children(
       else
         (content_x, content_w)
       end
-      sub_blk = layout_node(ctx, cur_next, cid, blk_x, cursor_y, blk_w)
-      cur_next += sub_blk.boxes.size
-      if sub_blk.boxes.first is Some(cb)
+      (bb_boxes, bb_kids, bb_abs, bb_fix, bb_rel) = layout_node(
+        ctx,
+        cur_next,
+        cid,
+        blk_x,
+        cursor_y,
+        blk_w
+      )
+      cur_next += bb_boxes.size
+      if bb_boxes.first is Some(cb)
         cursor_y = max_f(cb.margin_box.y + cb.margin_box.h, cursor_y)
       end
-      boxes = append_boxes(boxes, sub_blk.boxes)
-      direct_kids = append_ints(direct_kids, sub_blk.direct_kids)
-      p_abs = append_pairs(p_abs, sub_blk.pending_abs)
-      p_fix = append_ints(p_fix, sub_blk.pending_fixed)
-      p_rel = append_rel_shifts(p_rel, sub_blk.pending_rel_shifts)
+      boxes = append_boxes(boxes, bb_boxes)
+      direct_kids = append_ints(direct_kids, bb_kids)
+      p_abs = append_pairs(p_abs, bb_abs)
+      p_fix = append_ints(p_fix, bb_fix)
+      p_rel = append_rel_shifts(p_rel, bb_rel)
     end
   end
-  if not inline_run.empty? or extra_before_opt is Some(_) or st.after_content is Some(_)
+  if not inline_run.empty? or extra_before_opt is Some(_) or ac_opt is Some(_)
     (run_items0, r_abs, r_fix) = collect_inline_items_run(ctx, parent_box_id, inline_run, content_w)
     var run_items = case extra_before_opt
-      Some(bt): emit_inline_text_items(container_node_id, st, bt, false, []).concat(run_items0)
+      Some(bt): emit_inline_text_items(container_node_id, lst, bt, false, []).concat(run_items0)
       None: run_items0
     end
-    if st.after_content is Some(at)
-      run_items = emit_inline_text_items(container_node_id, st, at, false, run_items)
+    if ac_opt is Some(at)
+      run_items = emit_inline_text_items(container_node_id, lst, at, false, run_items)
     end
-    (sub_in, next_y) = layout_inline_items_band(
-      ctx,
+    ((ib, ik, ia, ifx, _), next_y) = layout_inline_items_band(
+      lstyles,
       cur_next,
       run_items,
       r_abs,
@@ -2619,131 +3538,163 @@ fn layout_flow_children(
       content_x,
       cursor_y,
       content_w,
-      st.text_align,
+      ta,
       nowrap?,
       ellipsis?,
       left_floats,
       right_floats
     )
-    boxes = append_boxes(boxes, sub_in.boxes)
-    direct_kids = append_ints(direct_kids, sub_in.direct_kids)
-    p_abs = append_pairs(p_abs, sub_in.pending_abs)
-    p_fix = append_ints(p_fix, sub_in.pending_fixed)
+    boxes = append_boxes(boxes, ib)
+    direct_kids = append_ints(direct_kids, ik)
+    p_abs = append_pairs(p_abs, ia)
+    p_fix = append_ints(p_fix, ifx)
     cursor_y = next_y
   end
   if has_floats?
     cursor_y = clear_floats_y(left_floats, right_floats, cursor_y, Style.ClearBoth)
   end
-  (
-    SubLayout(
-      boxes: boxes,
-      direct_kids: direct_kids,
-      pending_abs: p_abs,
-      pending_fixed: p_fix,
-      pending_rel_shifts: p_rel
-    ),
-    cursor_y
-  )
+  ((boxes, direct_kids, p_abs, p_fix, p_rel), cursor_y)
 end
 
 fn layout_flex_box(
-  ctx: LayoutCtx,
+  ctx: (
+    (
+      Dom.Document,
+      List(
+        (
+          (Style.Display, Css.Position, Style.BoxSizing, Bool),
+          (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+          (
+            (Css.Length, Css.Length),
+            (Option(Css.Length), Option(Css.Length)),
+            (Option(Css.Length), Option(Css.Length)),
+            (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+          ),
+          (
+            (Float, Float, Bool, Bool),
+            (Style.TextAlign, Style.TextTransform, Bool, Bool),
+            (Bool, Bool)
+          ),
+          ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+          (
+            (
+              (Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool),
+              (Float, Float, Float, Float)
+            ),
+            (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+          )
+        )
+      ),
+      Float,
+      Float
+    ),
+    (Map(Int, Text), Set(Int), Set(Int), Map(Text, (Int, Int)))
+  ),
   next_id: Int,
   parent_box_id: Int,
-  st: Style.ComputedStyle,
+  lst: (
+    (Style.Display, Css.Position, Style.BoxSizing, Bool),
+    (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+    (
+      (Css.Length, Css.Length),
+      (Option(Css.Length), Option(Css.Length)),
+      (Option(Css.Length), Option(Css.Length)),
+      (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+    ),
+    ((Float, Float, Bool, Bool), (Style.TextAlign, Style.TextTransform, Bool, Bool), (Bool, Bool)),
+    ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+    (
+      ((Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool), (Float, Float, Float, Float)),
+      (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+    )
+  ),
   children_ids: List(Int),
   content_x: Float,
   content_y: Float,
   content_w: Float
-) : (SubLayout, Float)
+) : ((List(LayoutBox), List(Int), List((Int, Int)), List(Int), List((Int, Float, Float))), Float)
+  ((doc, lstyles, _, _), _) = ctx
+  (_, _, _, _, _, (((f_dir, j_cont, a_items, f_wrap?), (row_gap, col_gap, _, _)), _)) = lst
   var visible_children = []
   var p_abs = []
   var p_fix = []
   for cid in children_ids
-    continue if hidden_node?(ctx.doc, ctx.styles, cid)
-    continue if grid_child_is_whitespace?(ctx.doc, cid)
-    if out_of_flow?(ctx.styles, cid)
-      pos = Style.style_of(ctx.styles, cid).position
-      if pos == Css.PosFixed
-        p_fix = p_fix.append(cid)
-      else
-        p_abs = p_abs.append((parent_box_id, cid))
-      end
+    continue if hidden_node?(doc, lstyles, cid)
+    continue if grid_child_is_whitespace?(doc, cid)
+    pos = (lay_style_of(lstyles, cid).0).1
+    if pos == Css.PosFixed
+      p_fix = p_fix.append(cid)
+      continue
+    else if pos == Css.PosAbsolute
+      p_abs = p_abs.append((parent_box_id, cid))
       continue
     end
     visible_children = visible_children.append(cid)
   end
   if visible_children.empty?
-    return (
-      SubLayout(
-        boxes: [],
-        direct_kids: [],
-        pending_abs: p_abs,
-        pending_fixed: p_fix,
-        pending_rel_shifts: []
-      ),
-      content_y
-    )
+    return (([], [], p_abs, p_fix, []), content_y)
   end
 
-  if st.flex_dir == Style.FlexColumn
+  if f_dir == Style.FlexColumn
     var boxes = []
     var direct_kids = []
     var p_rel = []
     var cur_next = next_id
     var cy = content_y
     for (idx, cid) in visible_children.enumerate
-      sub = layout_node(ctx, cur_next, cid, content_x, cy, content_w)
-      cur_next += sub.boxes.size
-      if sub.boxes.first is Some(cb)
+      (sb, sk, sa, sf, sr) = layout_node(ctx, cur_next, cid, content_x, cy, content_w)
+      cur_next += sb.size
+      if sb.first is Some(cb)
         cy = max_f(cb.margin_box.y + cb.margin_box.h, cy)
       end
       if idx + 1 < visible_children.size
-        cy += st.row_gap
+        cy += row_gap
       end
-      boxes = append_boxes(boxes, sub.boxes)
-      direct_kids = append_ints(direct_kids, sub.direct_kids)
-      p_abs = append_pairs(p_abs, sub.pending_abs)
-      p_fix = append_ints(p_fix, sub.pending_fixed)
-      p_rel = append_rel_shifts(p_rel, sub.pending_rel_shifts)
+      boxes = append_boxes(boxes, sb)
+      direct_kids = append_ints(direct_kids, sk)
+      p_abs = append_pairs(p_abs, sa)
+      p_fix = append_ints(p_fix, sf)
+      p_rel = append_rel_shifts(p_rel, sr)
     end
-    return (
-      SubLayout(
-        boxes: boxes,
-        direct_kids: direct_kids,
-        pending_abs: p_abs,
-        pending_fixed: p_fix,
-        pending_rel_shifts: p_rel
-      ),
-      cy
-    )
+    return ((boxes, direct_kids, p_abs, p_fix, p_rel), cy)
   end
 
-  col_gap = st.column_gap
   n_items = visible_children.size
-  var raw_widths = []
-  var grows = []
-  var shrinks = []
+  var flex_specs = []
   for cid in visible_children
-    cst = Style.style_of(ctx.styles, cid)
-    bw = case resolve_length(cst.width, content_w, cst.font_size)
-      Some(explicit): explicit + cst.margin.left + cst.margin.right
-      None: measure_min_max_width(ctx, cid, content_w)
+    (
+      _,
+      (cmar, _, _, _, _),
+      ((cw_len, _), _, _, _),
+      ((cfs, _, _, _), _, _),
+      _,
+      ((_, (_, _, cfgrow, cfshrink)), _)
+    ) =
+    lay_style_of(lstyles, cid)
+    w_res_opt = resolve_length(cw_len, content_w, cfs)
+    explicit_w? = w_res_opt is Some(_)
+    bw = case w_res_opt
+      Some(explicit): explicit + cmar.left + cmar.right
+      None:
+        if not f_wrap? and
+          n_items == 1 and
+          cw_len == Css.LenAuto and
+          cfgrow > 0.0 and
+          cfshrink > 0.0
+          content_w
+        else
+          measure_min_max_width(ctx, cid, content_w)
+        end
     end
-    raw_widths = raw_widths.append(bw)
-    grows = grows.append(cst.flex_grow)
-    shrinks = shrinks.append(cst.flex_shrink)
+    flex_specs = flex_specs.append((cid, bw, cfgrow, cfshrink, explicit_w?))
   end
 
   # Partition into wrapped lines when flex-wrap: wrap is enabled, otherwise one line
   var lines = []
-  if st.flex_wrap?
+  if f_wrap?
     var cur_line = []
     var cur_w = 0.0
-    for (idx, cid) in visible_children.enumerate
-      bw = raw_widths.get(idx) or 0.0
-      g = grows.get(idx) or 0.0
-      s = shrinks.get(idx) or 1.0
+    for (cid, bw, g, s, _) in flex_specs
       needed = if cur_line.empty?: bw else: col_gap + bw
       if not cur_line.empty? and cur_w + needed > content_w + 0.5
         lines = lines.append(cur_line)
@@ -2759,19 +3710,8 @@ fn layout_flex_box(
     end
   else
     var one_line = []
-    for (idx, cid) in visible_children.enumerate
-      bw0 = raw_widths.get(idx) or 0.0
-      g0 = grows.get(idx) or 0.0
-      s0 = shrinks.get(idx) or 1.0
-      bw = if g0 > 0.0 and
-        not (
-          resolve_length(
-            Style.style_of(ctx.styles, cid).width,
-            content_w,
-            Style.style_of(ctx.styles, cid).font_size
-          ) is
-            Some(_)
-        )
+    for (cid, bw0, g0, s0, explicit_w?) in flex_specs
+      bw = if g0 > 0.0 and not explicit_w?
         min_f(
           bw0,
           max_f(content_w - col_gap * (if n_items > 1: n_items - 1 else: 0).to_float, 0.0) /
@@ -2823,7 +3763,7 @@ fn layout_flex_box(
 
     used_sum = item_widths.sum + ln_total_gap
     free_space = max_f(content_w - used_sum, 0.0)
-    (lead_x, between_gap) = case st.justify_content
+    (lead_x, between_gap) = case j_cont
       Style.JustifyStart: (0.0, col_gap)
       Style.JustifyCenter: (free_space / 2.0, col_gap)
       Style.JustifyEnd: (free_space, col_gap)
@@ -2843,8 +3783,8 @@ fn layout_flex_box(
       iw = item_widths.get(idx) or 80.0
       item_base = cur_next
       sub = layout_node(ctx, item_base, cid, cx, cur_y, iw)
-      cur_next += sub.boxes.size
-      ih = case sub.boxes.first
+      cur_next += sub.0.size
+      ih = case sub.0.first
         Some(cb): cb.margin_box.h
         None: 0.0
       end
@@ -2856,52 +3796,77 @@ fn layout_flex_box(
     end
 
     for (item_base, sub, ih) in item_entries
-      dy = case st.align_items
+      (sb, sk, sa, sf, sr) = sub
+      dy = case a_items
         Style.AlignCenter: (max_h - ih) / 2.0
         Style.AlignEnd: max_h - ih
         Style.AlignStart | Style.AlignStretch: 0.0
       end
       ibs = if dy > 0.0
-        shift_subtree_offset(sub.boxes, ctx.styles, item_base, item_base, 0.0, dy, false)
+        shift_subtree_offset(sb, lstyles, item_base, item_base, 0.0, dy, false)
       else
-        sub.boxes
+        sb
       end
       boxes = append_boxes(boxes, ibs)
-      direct_kids = append_ints(direct_kids, sub.direct_kids)
-      p_abs = append_pairs(p_abs, sub.pending_abs)
-      p_fix = append_ints(p_fix, sub.pending_fixed)
-      p_rel = append_rel_shifts(p_rel, sub.pending_rel_shifts)
+      direct_kids = append_ints(direct_kids, sk)
+      p_abs = append_pairs(p_abs, sa)
+      p_fix = append_ints(p_fix, sf)
+      p_rel = append_rel_shifts(p_rel, sr)
     end
-    cur_y += max_h + (if line_idx + 1 < lines.size: st.row_gap else: 0.0)
+    cur_y += max_h + (if line_idx + 1 < lines.size: row_gap else: 0.0)
   end
 
-  (
-    SubLayout(
-      boxes: boxes,
-      direct_kids: direct_kids,
-      pending_abs: p_abs,
-      pending_fixed: p_fix,
-      pending_rel_shifts: p_rel
-    ),
-    cur_y
-  )
+  ((boxes, direct_kids, p_abs, p_fix, p_rel), cur_y)
 end
 
 fn layout_table_box(
-  ctx: LayoutCtx,
+  ctx: (
+    (
+      Dom.Document,
+      List(
+        (
+          (Style.Display, Css.Position, Style.BoxSizing, Bool),
+          (Style.Edges, Style.Edges, Style.Edges, Bool, Bool),
+          (
+            (Css.Length, Css.Length),
+            (Option(Css.Length), Option(Css.Length)),
+            (Option(Css.Length), Option(Css.Length)),
+            (Option(Css.Length), Option(Css.Length), Option(Css.Length), Option(Css.Length))
+          ),
+          (
+            (Float, Float, Bool, Bool),
+            (Style.TextAlign, Style.TextTransform, Bool, Bool),
+            (Bool, Bool)
+          ),
+          ((Style.FloatMode, Style.ClearMode), (Option(Text), Option(Text))),
+          (
+            (
+              (Style.FlexDir, Style.JustifyContent, Style.AlignItems, Bool),
+              (Float, Float, Float, Float)
+            ),
+            (List(Css.GridTrack), List(Css.GridTrack), Css.GridPlacement, Css.GridPlacement)
+          )
+        )
+      ),
+      Float,
+      Float
+    ),
+    (Map(Int, Text), Set(Int), Set(Int), Map(Text, (Int, Int)))
+  ),
   next_id: Int,
   table_node_id: Int,
   content_x: Float,
   content_y: Float,
   content_w: Float
-) : (SubLayout, Float)
-  rows = collect_table_rows(ctx.doc, ctx.styles, table_node_id)
+) : ((List(LayoutBox), List(Int), List((Int, Int)), List(Int), List((Int, Float, Float))), Float)
+  ((doc, lstyles, _, _), _) = ctx
+  rows = collect_table_rows(doc, lstyles, table_node_id)
   return (empty_sublayout(), content_y) if rows.empty?
 
   var all_row_cells = []
   var max_cols = 0
   for rid in rows
-    cells = collect_row_cells(ctx.doc, ctx.styles, rid)
+    cells = collect_row_cells(doc, lstyles, rid)
     all_row_cells = all_row_cells.append(cells)
     if cells.size > max_cols
       max_cols = cells.size
@@ -2915,6 +3880,11 @@ fn layout_table_box(
     var col_widths = []
     for cells in all_row_cells
       for (ci, cid) in cells.enumerate
+        if ci < col_widths.size and
+          (col_widths.get(ci) or 0.0) >= content_w and
+          ((lay_style_of(lstyles, cid).2).0).0 == Css.LenAuto
+          continue
+        end
         cw = max_f(measure_min_max_width(ctx, cid, content_w), 20.0)
         if ci >= col_widths.size
           col_widths = col_widths.append(cw)
@@ -2931,8 +3901,8 @@ fn layout_table_box(
       scale = content_w / total_w
       col_widths.map(fn(w) max_f(w * scale, 12.0) end)
     else if total_w < content_w and total_w > 0.0
-      tbl_st = Style.style_of(ctx.styles, table_node_id)
-      if tbl_st.width != Css.LenAuto
+      tbl_w_len = ((lay_style_of(lstyles, table_node_id).2).0).0
+      if tbl_w_len != Css.LenAuto
         scale = content_w / total_w
         col_widths.map(fn(w) w * scale end)
       else
@@ -2952,7 +3922,7 @@ fn layout_table_box(
   var cy = content_y
   row_w = final_cols.sum
   for (ri, rid) in rows.enumerate
-    rst = Style.style_of(ctx.styles, rid)
+    (_, (rmar, rpad, rbrd, _, _), _, _, _, _) = lay_style_of(lstyles, rid)
     row_box_id = cur_next
     row_start_idx = boxes.size
     boxes = boxes.append(
@@ -2961,9 +3931,9 @@ fn layout_table_box(
         rid,
         BoxTableRow,
         Rect(x: content_x, y: cy, w: row_w, h: 0.0),
-        rst.padding,
-        rst.border_width,
-        rst.margin
+        rpad,
+        rbrd,
+        rmar
       )
     )
     direct_kids = direct_kids.append(row_box_id)
@@ -2975,22 +3945,22 @@ fn layout_table_box(
     var row_cell_kids = []
     for (ci, cid) in cells.enumerate
       cw = final_cols.get(ci) or 40.0
-      sub = layout_node(ctx, cur_next, cid, cx, cy, cw)
-      cur_next += sub.boxes.size
-      if sub.boxes.first is Some(cb)
+      (sb, sk, sa, sf, sr) = layout_node(ctx, cur_next, cid, cx, cy, cw)
+      cur_next += sb.size
+      if sb.first is Some(cb)
         if cb.margin_box.h > row_h
           row_h = cb.margin_box.h
         end
       end
-      boxes = append_boxes(boxes, sub.boxes)
-      row_cell_kids = append_ints(row_cell_kids, sub.direct_kids)
-      p_abs = append_pairs(p_abs, sub.pending_abs)
-      p_fix = append_ints(p_fix, sub.pending_fixed)
-      p_rel = append_rel_shifts(p_rel, sub.pending_rel_shifts)
+      boxes = append_boxes(boxes, sb)
+      row_cell_kids = append_ints(row_cell_kids, sk)
+      p_abs = append_pairs(p_abs, sa)
+      p_fix = append_ints(p_fix, sf)
+      p_rel = append_rel_shifts(p_rel, sr)
       cx += cw
     end
     r_content = Rect(x: content_x, y: cy, w: row_w, h: row_h)
-    (pb, bb, mb) = make_boxes(r_content, rst.padding, rst.border_width, rst.margin)
+    (pb, bb, mb) = make_boxes(r_content, rpad, rbrd, rmar)
     boxes = boxes.set(
       row_start_idx,
       LayoutBox(
@@ -3007,16 +3977,7 @@ fn layout_table_box(
       stop "layout set"
     cy += row_h
   end
-  (
-    SubLayout(
-      boxes: boxes,
-      direct_kids: direct_kids,
-      pending_abs: p_abs,
-      pending_fixed: p_fix,
-      pending_rel_shifts: p_rel
-    ),
-    cy
-  )
+  ((boxes, direct_kids, p_abs, p_fix, p_rel), cy)
 end
 
 ## Computes the full `LayoutTree` for `doc` and `styles` at `viewport_w` x `viewport_h`.
@@ -3046,17 +4007,39 @@ fn compute_layout_with_assets(
   checked_boxes: Set(Int),
   image_dims: Map(Text, (Int, Int))
 ) : LayoutTree
+  compute_layout_with_state(
+    doc,
+    styles,
+    viewport_w,
+    viewport_h,
+    form_values,
+    checked_boxes,
+    Dom.initial_open_details(doc).to_set,
+    image_dims
+  )
+end
+
+## Computes full layout with live form values, checkboxes, open `<details>` state, and image dimensions.
+fn compute_layout_with_state(
+  doc: Dom.Document,
+  styles: Style.StyleTree,
+  viewport_w: Float,
+  viewport_h: Float,
+  form_values: Map(Int, Text),
+  checked_boxes: Set(Int),
+  open_details: Set(Int),
+  image_dims: Map(Text, (Int, Int))
+) : LayoutTree
   vw = max_f(viewport_w, 120.0)
   vh = max_f(viewport_h, 120.0)
-  ctx = LayoutCtx(
-    doc: doc,
-    styles: styles,
-    viewport_w: vw,
-    viewport_h: vh,
-    form_values: form_values,
-    checked_boxes: checked_boxes,
-    image_dims: image_dims
-  )
+  raw_styles = case styles
+    Style.StyleTree(styles: sl, rule_count: _): sl
+  end
+  var lstyles = []
+  for st in raw_styles
+    lstyles = lstyles.append(unpack_style(st))
+  end
+  ctx = ((doc, lstyles, vw, vh), (form_values, checked_boxes, open_details, image_dims))
   root_box_id = 0
   var all_boxes = [
     make_box(
@@ -3081,26 +4064,25 @@ fn compute_layout_with_assets(
     None: []
   end
   for cid in root_children
-    continue if hidden_node?(doc, styles, cid)
-    if out_of_flow?(styles, cid)
-      pos = Style.style_of(styles, cid).position
-      if pos == Css.PosFixed
-        rem_fixed = rem_fixed.append(cid)
-      else
-        rem_abs = rem_abs.append((root_box_id, cid))
-      end
+    continue if hidden_node?(doc, lstyles, cid)
+    pos = (lay_style_of(lstyles, cid).0).1
+    if pos == Css.PosFixed
+      rem_fixed = rem_fixed.append(cid)
+      continue
+    else if pos == Css.PosAbsolute
+      rem_abs = rem_abs.append((root_box_id, cid))
       continue
     end
-    sub = layout_node(ctx, cur_next, cid, 0.0, cy, vw)
-    cur_next += sub.boxes.size
-    if sub.boxes.first is Some(cb)
+    (sb, sk, sa, sf, sr) = layout_node(ctx, cur_next, cid, 0.0, cy, vw)
+    cur_next += sb.size
+    if sb.first is Some(cb)
       cy = max_f(cb.margin_box.y + cb.margin_box.h, cy)
     end
-    all_boxes = append_boxes(all_boxes, sub.boxes)
-    root_kids = append_ints(root_kids, sub.direct_kids)
-    rem_abs = append_pairs(rem_abs, sub.pending_abs)
-    rem_fixed = append_ints(rem_fixed, sub.pending_fixed)
-    rem_rel = append_rel_shifts(rem_rel, sub.pending_rel_shifts)
+    all_boxes = append_boxes(all_boxes, sb)
+    root_kids = append_ints(root_kids, sk)
+    rem_abs = append_pairs(rem_abs, sa)
+    rem_fixed = append_ints(rem_fixed, sf)
+    rem_rel = append_rel_shifts(rem_rel, sr)
   end
 
   if all_boxes.get(0) is Some(rb0)
@@ -3114,27 +4096,27 @@ fn compute_layout_with_assets(
 
   for (abs_parent_bid, abs_nid) in rem_abs
     pos_base = all_boxes.size
-    pos_sub = layout_positioned_node(ctx, pos_base, abs_nid, icb)
+    (pb_boxes, _, _, pb_fix, pb_rel) = layout_positioned_node(ctx, pos_base, abs_nid, icb)
     if all_boxes.get(abs_parent_bid) is Some(pb)
       var upd = pb
       upd.children = upd.children.append(pos_base)
       all_boxes = all_boxes.set(abs_parent_bid, upd) or stop "layout set"
     end
-    all_boxes = append_boxes(all_boxes, pos_sub.boxes)
-    rem_fixed = append_ints(rem_fixed, pos_sub.pending_fixed)
-    rem_rel = append_rel_shifts(rem_rel, pos_sub.pending_rel_shifts)
+    all_boxes = append_boxes(all_boxes, pb_boxes)
+    rem_fixed = append_ints(rem_fixed, pb_fix)
+    rem_rel = append_rel_shifts(rem_rel, pb_rel)
   end
 
   for fixed_nid in rem_fixed
     pos_base = all_boxes.size
-    pos_sub = layout_positioned_node(ctx, pos_base, fixed_nid, icb)
+    (fx_boxes, _, _, _, fx_rel) = layout_positioned_node(ctx, pos_base, fixed_nid, icb)
     if all_boxes.get(0) is Some(rb)
       var upd = rb
       upd.children = upd.children.append(pos_base)
       all_boxes = all_boxes.set(0, upd) or stop "layout set"
     end
-    all_boxes = append_boxes(all_boxes, pos_sub.boxes)
-    rem_rel = append_rel_shifts(rem_rel, pos_sub.pending_rel_shifts)
+    all_boxes = append_boxes(all_boxes, fx_boxes)
+    rem_rel = append_rel_shifts(rem_rel, fx_rel)
   end
 
   for (rel_bid, rdx, rdy) in rem_rel
@@ -3144,15 +4126,31 @@ fn compute_layout_with_assets(
       (cur_id, root_s?) = shift_stack.last or (rel_bid, false)
       shift_stack = shift_stack.take(shift_stack.size - 1)
       if all_boxes.get(cur_id) is Some(lb)
-        if not root_s? and Style.style_of(styles, lb.node_id).position == Css.PosFixed
+        (lb_nid, lb_kind, lb_c, lb_p, lb_b, lb_m, kids) = case lb
+          LayoutBox(
+            id: _,
+            node_id: a,
+            kind: b,
+            content: c,
+            padding_box: d,
+            border_box: e,
+            margin_box: f,
+            children: g
+          ): (a, b, c, d, e, f, g)
+        end
+        if not root_s? and (lay_style_of(lstyles, lb_nid).0).1 == Css.PosFixed
           continue
         end
-        kids = lb.children
-        var updated = lb
-        updated.content = rect_shift(lb.content, rdx, rdy)
-        updated.padding_box = rect_shift(lb.padding_box, rdx, rdy)
-        updated.border_box = rect_shift(lb.border_box, rdx, rdy)
-        updated.margin_box = rect_shift(lb.margin_box, rdx, rdy)
+        updated = LayoutBox(
+          id: cur_id,
+          node_id: lb_nid,
+          kind: lb_kind,
+          content: rect_shift(lb_c, rdx, rdy),
+          padding_box: rect_shift(lb_p, rdx, rdy),
+          border_box: rect_shift(lb_b, rdx, rdy),
+          margin_box: rect_shift(lb_m, rdx, rdy),
+          children: kids
+        )
         all_boxes = all_boxes.set(cur_id, updated) or stop "layout set"
         for cid in kids
           shift_stack = shift_stack.append((cid, false))
@@ -3172,7 +4170,19 @@ fn compute_layout_with_assets(
 
   var node_to_box = {}
   for lb in all_boxes
-    case lb.kind
+    (lb_id, lb_nid, lb_kind) = case lb
+      LayoutBox(
+        id: a,
+        node_id: b,
+        kind: c,
+        content: _,
+        padding_box: _,
+        border_box: _,
+        margin_box: _,
+        children: _
+      ): (a, b, c)
+    end
+    case lb_kind
       BoxListMarker(marker: _): Unit
       BoxBlock | BoxInline | BoxFlex | BoxGrid | BoxTable | BoxTableRow | BoxTableCell | BoxHr | BoxText(
         text: _
@@ -3182,17 +4192,17 @@ fn compute_layout_with_assets(
         name: _,
         value: _
       ) | BoxImage(alt: _, src: _) | BoxSvg(node_id: _):
-        if not node_to_box.has?(lb.node_id)
-          node_to_box = node_to_box.set(lb.node_id, lb.id)
+        if not node_to_box.has?(lb_nid)
+          node_to_box = node_to_box.set(lb_nid, lb_id)
         end
-        var cur_p = case doc.nodes.get(lb.node_id)
+        var cur_p = case doc.nodes.get(lb_nid)
           Some(n): n.parent
           None: None
         end
         while cur_p is Some(pid)
           break if node_to_box.has?(pid)
-          break if not inline_node?(doc, styles, pid)
-          node_to_box = node_to_box.set(pid, lb.id)
+          break if not inline_node?(doc, lstyles, pid)
+          node_to_box = node_to_box.set(pid, lb_id)
           cur_p = case doc.nodes.get(pid)
             Some(pn): pn.parent
             None: None
@@ -3221,8 +4231,71 @@ end
 fn visible?(doc: Dom.Document, styles: Style.StyleTree, tree: LayoutTree, node_id: Int) : Bool
   var cur = Some(node_id)
   while cur is Some(id)
-    st = Style.style_of(styles, id)
-    return false if st.display == Style.DisplayNone or st.visibility_hidden? or st.opacity <= 0.0
+    (disp, vh?, op) = case Style.style_of(styles, id)
+      Style.ComputedStyle(
+        display: a,
+        color: _,
+        bg_color: _,
+        bg_gradient: _,
+        bg_image_url: _,
+        border_color: _,
+        border_width: _,
+        border_radius: _,
+        margin: _,
+        margin_left_auto?: _,
+        margin_right_auto?: _,
+        padding: _,
+        width: _,
+        height: _,
+        min_width: _,
+        max_width: _,
+        min_height: _,
+        max_height: _,
+        overflow_hidden?: _,
+        font_size: _,
+        line_height: _,
+        bold?: _,
+        italic?: _,
+        underline?: _,
+        monospace?: _,
+        text_align: _,
+        box_sizing: _,
+        flex_dir: _,
+        justify_content: _,
+        align_items: _,
+        flex_wrap?: _,
+        gap: _,
+        row_gap: _,
+        column_gap: _,
+        flex_grow: _,
+        flex_shrink: _,
+        box_shadow: _,
+        grid_template_columns: _,
+        grid_template_rows: _,
+        grid_column: _,
+        grid_row: _,
+        position: _,
+        top: _,
+        right: _,
+        bottom: _,
+        left: _,
+        z_index: _,
+        opacity: b,
+        white_space_pre?: _,
+        white_space_nowrap?: _,
+        text_transform: _,
+        text_overflow_ellipsis?: _,
+        float_mode: _,
+        clear_mode: _,
+        before_content: _,
+        after_content: _,
+        visibility_hidden?: c,
+        custom_props: _
+      ): (a, c, b)
+    end
+    if disp == Style.DisplayNone or vh? or op <= 0.0
+      return false
+    end
     cur = case doc.nodes.get(id)
       Some(n): n.parent
       None: None
@@ -3238,10 +4311,21 @@ end
 fn overflows_viewport_x(tree: LayoutTree) : List((Int, Rect))
   var out = []
   for lb in tree.boxes
-    continue if lb.node_id == 0
-    bb = lb.border_box
+    (nid, bb) = case lb
+      LayoutBox(
+        id: _,
+        node_id: a,
+        kind: _,
+        content: _,
+        padding_box: _,
+        border_box: b,
+        margin_box: _,
+        children: _
+      ): (a, b)
+    end
+    continue if nid == 0
     if bb.x + bb.w > tree.viewport_w + 1.0 or bb.x < -1.0
-      out = out.append((lb.node_id, bb))
+      out = out.append((nid, bb))
     end
   end
   out
@@ -3483,4 +4567,56 @@ test "layout handles inline box chrome, floats/clear, ::before/::after content, 
   has_hash = tree.boxes.any?(fn(lb) lb.kind is BoxText(text: t) and t == "#" end)
   has_bang = tree.boxes.any?(fn(lb) lb.kind is BoxText(text: t) and t == "!" end)
   assert has_hash and has_bang
+end
+
+test "layout resolves srcset img, <select> value from form_values, and <details> open/closed visibility"
+  d0 = Dom.empty()
+  (d1, html_id) = Dom.add_element(d0, d0.root, "html", [])
+  (d2, body_id) = Dom.add_element(d1, html_id, "body", [])
+  (d3, pic_img) = Dom.add_element(
+    d2,
+    body_id,
+    "img",
+    [("src", "/skip.webp"), ("srcset", "/chosen.png 1x, /huge.png 2x"), ("alt", "Pic")]
+  )
+  (d4, sel_id) = Dom.add_element(d3, body_id, "select", [("name", "theme")])
+  (d5, o1) = Dom.add_element(d4, sel_id, "option", [("value", "light")])
+  (d6, _) = Dom.add_text(d5, o1, "Light Theme")
+  (d7, o2) = Dom.add_element(d6, sel_id, "option", [("value", "dark")])
+  (d8, _) = Dom.add_text(d7, o2, "Dark Theme")
+  (d9, det_id) = Dom.add_element(d8, body_id, "details", [])
+  (d10, sum_id) = Dom.add_element(d9, det_id, "summary", [])
+  (d11, _) = Dom.add_text(d10, sum_id, "FAQ")
+  (d12, body_p) = Dom.add_element(d11, det_id, "p", [])
+  (d13, _) = Dom.add_text(d12, body_p, "Hidden Answer")
+  _ = html_id
+
+  st = Style.compute_styles(d13, [])
+  closed_tree = compute_layout_with_state(
+    d13,
+    st,
+    800.0,
+    600.0,
+    {sel_id: "dark"},
+    Set.empty,
+    Set.empty,
+    {"/chosen.png": (40, 20)}
+  )
+  assert (box_for_node(closed_tree, pic_img) or stop "img").kind ==
+    BoxImage(alt: "Pic", src: "/chosen.png")
+  assert (box_for_node(closed_tree, sel_id) or stop "sel").kind ==
+    BoxInput(
+      input_type: "select",
+      name: "theme",
+      value: "Dark Theme",
+      placeholder: "",
+      checked?: false
+    )
+  assert box_for_node(closed_tree, sum_id) is Some(_)
+  assert box_for_node(closed_tree, body_p) is None
+  assert closed_tree.boxes.any?(fn(lb) lb.kind is BoxText(text: t) and t.contains?("▶") end)
+
+  open_tree = compute_layout_with_state(d13, st, 800.0, 600.0, {}, Set.empty, [det_id].to_set, {})
+  assert box_for_node(open_tree, body_p) is Some(_)
+  assert open_tree.boxes.any?(fn(lb) lb.kind is BoxText(text: t) and t.contains?("▼") end)
 end

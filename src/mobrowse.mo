@@ -10,11 +10,12 @@ use Mobrowse.Selector
 use Mobrowse.Session
 
 ## MoBrowse engine version string.
-version = "0.4.0"
+version = "0.5.0"
 
 ## Renders raw HTML and CSS into a full `Session.PageView` without network access.
 fn render_html(html: Text, css: Text, viewport_w: Float, viewport_h: Float) : Session.PageView
   sheets = if css.trim.empty?: [] else: [("inline.css", css)]
+  doc = Html.parse(html)
   st = Session.TabState(
     url: "about:blank",
     status: 200,
@@ -29,11 +30,12 @@ fn render_html(html: Text, css: Text, viewport_w: Float, viewport_h: Float) : Se
     forward_stack: [],
     form_values: {},
     checked_boxes: [],
+    open_details: Dom.initial_open_details(doc),
     viewport_w: viewport_w,
     viewport_h: viewport_h,
     scroll_y: 0.0
   )
-  Session.render_state(st)
+  Session.render_with_doc(st, doc)
 end
 
 ## Renders HTML + CSS to a standalone SVG string.

@@ -93,7 +93,7 @@ fn default_config() : FetchConfig
     max_total_image_bytes: 262144,
     max_image_pixels: 131072,
     max_image_out_dim: 160,
-    user_agent: "MoBrowse/0.4 (Pure-Mo Browser Engine)"
+    user_agent: "MoBrowse/0.5 (Pure-Mo Browser Engine)"
   )
 end
 
@@ -444,7 +444,7 @@ fn fetch_one_stylesheet_conditional(
       too_big? = hint > cap_bytes
     end
   end
-  return (Error(final_s), next_jar, crc_tbl) if too_big?
+  return (Error("too_large:#{final_s}"), next_jar, crc_tbl) if too_big?
   case Gzip.decompress_http_with_crc_table(ce, resp.body, cap_bytes, crc_tbl)
     Error(_): (Error(final_s), next_jar, crc_tbl)
     Ok((decoded, next_tbl)):
@@ -505,7 +505,12 @@ fn fetch_stylesheets_with_crc_table(
         loaded = loaded.append((fc.url, fc.css))
       Error(bad):
         if bad != "skip non-HTTP stylesheet"
-          broken = broken.append(bad)
+          clean_bad = if bad.starts_with?("too_large:")
+            bad.bytes.slice(10, bad.bytes.size).decode_utf8 or bad
+          else
+            bad
+          end
+          broken = broken.append(clean_bad)
         end
     end
   end

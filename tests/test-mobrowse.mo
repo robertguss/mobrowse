@@ -3,6 +3,7 @@ module TestMobrowse
 use Http
 use Mobrowse
 use Mobrowse.Cookie
+use Mobrowse.Css
 use Mobrowse.Dom
 use Mobrowse.Gzip
 use Mobrowse.Layout
@@ -310,7 +311,7 @@ test "v0.2 Pillar 1: transparent HTTP gzip HTML, deflate external CSS, Accept-En
 end
 
 test "v0.2 Pillar 2 & 3: @layer, @supports, var(), calc(), CSS Grid, position, z-index, and version"
-  assert Mobrowse.version == "0.4.0"
+  assert Mobrowse.version == "0.5.0"
 
   html = """
     <html>
@@ -471,37 +472,38 @@ test "v0.3: pure-Mo PNG & SVG rendering, overflow clipping, flex-wrap/shrink, mi
         monospace?: _,
         underline?: _
       ): t.contains?("Clipped Card") and col == "#0f172a"
-      Paint.FillRect(x: _, y: _, w: _, h: _, color: _, radius: _) | Paint.StrokeRect(
-        x: _,
-        y: _,
-        w: _,
-        h: _,
-        color: _,
-        line_width: _,
-        radius: _
-      ) | Paint.DrawLine(x1: _, y1: _, x2: _, y2: _, color: _, line_width: _) | Paint.PushClip(
-        x: _,
-        y: _,
-        w: _,
-        h: _,
-        radius: _
-      ) | Paint.PopClip | Paint.PushOpacity(alpha: _) | Paint.PopOpacity | Paint.BoxShadow(
+      Paint.FillRect(x: _, y: _, w: _, h: _, color: _, radius: _) | Paint.FillLinearGradient(
         x: _,
         y: _,
         w: _,
         h: _,
         radius: _,
-        dx: _,
-        dy: _,
-        blur: _,
-        color: _
-      ) | Paint.FillCircle(cx: _, cy: _, r: _, color: _) | Paint.StrokeCircle(
-        cx: _,
-        cy: _,
-        r: _,
-        color: _,
-        line_width: _
-      ) | Paint.DrawPolyline(points: _, fill_color: _, stroke_color: _, line_width: _, closed?: _) | Paint
+        angle_deg: _,
+        stops: _
+      ) | Paint.StrokeRect(x: _, y: _, w: _, h: _, color: _, line_width: _, radius: _) | Paint
+        .DrawLine(x1: _, y1: _, x2: _, y2: _, color: _, line_width: _) | Paint.PushClip(
+          x: _,
+          y: _,
+          w: _,
+          h: _,
+          radius: _
+        ) | Paint.PopClip | Paint.PushOpacity(alpha: _) | Paint.PopOpacity | Paint.BoxShadow(
+          x: _,
+          y: _,
+          w: _,
+          h: _,
+          radius: _,
+          dx: _,
+          dy: _,
+          blur: _,
+          color: _
+        ) | Paint.FillCircle(cx: _, cy: _, r: _, color: _) | Paint.StrokeCircle(
+          cx: _,
+          cy: _,
+          r: _,
+          color: _,
+          line_width: _
+        ) | Paint.DrawPolyline(points: _, fill_color: _, stroke_color: _, line_width: _, closed?: _) | Paint
         .DrawImage(x: _, y: _, w: _, h: _, img_w: _, img_h: _, rgba_b64: _, alt: _): false
     end
   end)
@@ -540,31 +542,32 @@ test "v0.3: pure-Mo PNG & SVG rendering, overflow clipping, flex-wrap/shrink, mi
         if c == "#0ea5e9"
           saw_circle? = true
         end
-      Paint.FillRect(x: _, y: _, w: _, h: _, color: _, radius: _) | Paint.StrokeRect(
+      Paint.FillRect(x: _, y: _, w: _, h: _, color: _, radius: _) | Paint.FillLinearGradient(
         x: _,
         y: _,
         w: _,
         h: _,
-        color: _,
-        line_width: _,
-        radius: _
-      ) | Paint.DrawText(
-        x: _,
-        y: _,
-        text: _,
-        color: _,
-        font_size: _,
-        bold?: _,
-        italic?: _,
-        monospace?: _,
-        underline?: _
-      ) | Paint.DrawLine(x1: _, y1: _, x2: _, y2: _, color: _, line_width: _) | Paint.StrokeCircle(
-        cx: _,
-        cy: _,
-        r: _,
-        color: _,
-        line_width: _
-      ) | Paint.DrawPolyline(points: _, fill_color: _, stroke_color: _, line_width: _, closed?: _): Unit
+        radius: _,
+        angle_deg: _,
+        stops: _
+      ) | Paint.StrokeRect(x: _, y: _, w: _, h: _, color: _, line_width: _, radius: _) | Paint
+        .DrawText(
+          x: _,
+          y: _,
+          text: _,
+          color: _,
+          font_size: _,
+          bold?: _,
+          italic?: _,
+          monospace?: _,
+          underline?: _
+        ) | Paint.DrawLine(x1: _, y1: _, x2: _, y2: _, color: _, line_width: _) | Paint.StrokeCircle(
+          cx: _,
+          cy: _,
+          r: _,
+          color: _,
+          line_width: _
+        ) | Paint.DrawPolyline(points: _, fill_color: _, stroke_color: _, line_width: _, closed?: _): Unit
     end
   end
   assert pushes == 1 and pops == 1
@@ -653,37 +656,38 @@ test "v0.4: baseline JPEG, inline chrome, float/clear, opacity, ::before/::after
         monospace?: _,
         underline?: _
       ): t.contains?("TRUNCATE") and t.ends_with?("…")
-      Paint.FillRect(x: _, y: _, w: _, h: _, color: _, radius: _) | Paint.StrokeRect(
-        x: _,
-        y: _,
-        w: _,
-        h: _,
-        color: _,
-        line_width: _,
-        radius: _
-      ) | Paint.DrawLine(x1: _, y1: _, x2: _, y2: _, color: _, line_width: _) | Paint.PushClip(
-        x: _,
-        y: _,
-        w: _,
-        h: _,
-        radius: _
-      ) | Paint.PopClip | Paint.PushOpacity(alpha: _) | Paint.PopOpacity | Paint.BoxShadow(
+      Paint.FillRect(x: _, y: _, w: _, h: _, color: _, radius: _) | Paint.FillLinearGradient(
         x: _,
         y: _,
         w: _,
         h: _,
         radius: _,
-        dx: _,
-        dy: _,
-        blur: _,
-        color: _
-      ) | Paint.FillCircle(cx: _, cy: _, r: _, color: _) | Paint.StrokeCircle(
-        cx: _,
-        cy: _,
-        r: _,
-        color: _,
-        line_width: _
-      ) | Paint.DrawPolyline(points: _, fill_color: _, stroke_color: _, line_width: _, closed?: _) | Paint
+        angle_deg: _,
+        stops: _
+      ) | Paint.StrokeRect(x: _, y: _, w: _, h: _, color: _, line_width: _, radius: _) | Paint
+        .DrawLine(x1: _, y1: _, x2: _, y2: _, color: _, line_width: _) | Paint.PushClip(
+          x: _,
+          y: _,
+          w: _,
+          h: _,
+          radius: _
+        ) | Paint.PopClip | Paint.PushOpacity(alpha: _) | Paint.PopOpacity | Paint.BoxShadow(
+          x: _,
+          y: _,
+          w: _,
+          h: _,
+          radius: _,
+          dx: _,
+          dy: _,
+          blur: _,
+          color: _
+        ) | Paint.FillCircle(cx: _, cy: _, r: _, color: _) | Paint.StrokeCircle(
+          cx: _,
+          cy: _,
+          r: _,
+          color: _,
+          line_width: _
+        ) | Paint.DrawPolyline(points: _, fill_color: _, stroke_color: _, line_width: _, closed?: _) | Paint
         .DrawImage(x: _, y: _, w: _, h: _, img_w: _, img_h: _, rgba_b64: _, alt: _): false
     end
   end)
@@ -692,4 +696,85 @@ test "v0.4: baseline JPEG, inline chrome, float/clear, opacity, ::before/::after
   snap = Session.agent_snapshot(v1)
   assert snap.refs.any?(fn(r) r.label == "Continue" end)
   assert Paint.diff_display_lists(v0.display_list, v1.display_list).added_count > 0
+end
+
+test "v0.5: progressive SOF2 JPEG, picture/srcset, linear-gradient, background-image url(), CSS compaction, select & details"
+  prog_jpg = Bytes.from_hex(
+    "ffd8ffe000104a46494600010100000000000000ffdb0043000503040404030504040405050506070c08070707070f0b0b090c110f1212110f111113161c1713141a1511111821181a1d1d1f1f1f13172224221e241c1e1f1effdb0043010505050706070e08080e1e1411141e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1effc20011080010001003012200021101031101ffc400160001010100000000000000000000000000060708ffc40014010100000000000000000000000000000000ffda000c030100021003100000013aa67fa58fffc40014100100000000000000000000000000000020ffda00080101000105021fffc4001f1100000309000000000000000000000000001112040513152131516171ffda0008010301013f017f34cfa1d1083ddcb981ffc4001d110001020700000000000000000000000011000506121423416171ffda0008010201013f017886a964b849c736bfffc40014100100000000000000000000000000000020ffda0008010100063f021fffc40014100100000000000000000000000000000020ffda0008010100013f211fffda000c0301000200030000001093ffc4001911010002030000000000000000000000001121417181b1ffda0008010301013f10ee04f50325a27fffc40018110002030000000000000000000000000000315171c1ffda0008010201013f10c48ab24fffc40014100100000000000000000000000000000020ffda0008010100013f101fffd9"
+  ) or
+    stop "prog jpg"
+  bg_png = Png.encode_rgba_png(
+    2,
+    2,
+    Bytes.from_hex("00aa00ff00aa00ff00aa00ff00aa00ff") or stop "bg"
+  )
+  net = Network.fake_scripted([
+    (
+      "GET",
+      "/v05",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "text/html")],
+            body: "<html><head><title>v0.5 Test</title><style>.grad { background-image: linear-gradient(135deg, #0f172a, #0284c7); width: 200px; height: 40px; } .tile { background-image: url('/bg.png'); width: 40px; height: 40px; }</style></head><body><div class=\"grad\">Grad</div><div class=\"tile\">Tile</div><picture><source type=\"image/webp\" srcset=\"/hero.webp 1x\"/><source srcset=\"/prog.jpg 1x, /hi.jpg 2x\"/><img src=\"/fallback.png\" alt=\"Prog\" width=\"16\" height=\"16\"/></picture><select name=\"plan\"><option value=\"free\" selected>Free Tier</option><option value=\"pro\">Pro Plan</option></select><details><summary>Release Notes</summary><p>Hidden notes body</p></details></body></html>"
+              .bytes
+          )
+        )
+      ]
+    ),
+    (
+      "GET",
+      "/prog.jpg",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "image/jpeg")],
+            body: prog_jpg
+          )
+        )
+      ]
+    ),
+    (
+      "GET",
+      "/bg.png",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "image/png")],
+            body: bg_png
+          )
+        )
+      ]
+    )
+  ])
+
+  v0 = Session.default_tab(800.0, 600.0)
+  assert Session.navigate(net, v0.state, "http://example.org/v05") is Ok(v1)
+  assert v1.state.broken_assets.empty?
+  assert v1.display_list.commands.any?(fn(c)
+    c is Paint.FillLinearGradient(x: _, y: _, w: _, h: _, radius: _, angle_deg: 135.0, stops: _)
+  end)
+  assert v1.display_list.commands.any?(fn(c)
+    c is Paint.DrawImage(x: _, y: _, w: _, h: _, img_w: 16, img_h: 16, rgba_b64: _, alt: "Prog")
+  end)
+  assert v1.display_list.commands.any?(fn(c)
+    c is Paint.DrawImage(x: _, y: _, w: _, h: _, img_w: 2, img_h: 2, rgba_b64: _, alt: "")
+  end)
+
+  snap = Session.agent_snapshot(v1)
+  sel_r = snap.refs.find(fn(r) r.role == "select" end) or stop "sel"
+  assert sel_r.value == Some("Free Tier")
+  sum_r = snap.refs.find(fn(r) r.role == "summary" end) or stop "sum"
+  assert not snap.text.contains?("Hidden notes body")
+  assert Session.click_at(net, v1, sum_r.x + 4.0, sum_r.y + 4.0) is Ok((v2, "toggled_details"))
+  assert Session.agent_snapshot(v2).text.contains?("Hidden notes body")
+
+  comp = Css.compact_stylesheet(
+    "/* c */ @media print { .a { color: red; } } @keyframes spin { 0% { opacity: 0; } } a:hover { color: red; } .b { animation: spin 1s; color: #0284c7; }",
+    1280.0
+  )
+  assert comp == ".b{color:#0284c7}"
 end

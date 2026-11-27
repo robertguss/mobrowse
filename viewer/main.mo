@@ -48,6 +48,16 @@ struct TabIdInput
   id: Text
 end
 
+struct ActInput
+  action: Text
+  ref_id: Option(Int)
+  text: Option(Text)
+  value: Option(Text)
+  url: Option(Text)
+  scroll_y: Option(Float)
+  delta_y: Option(Float)
+end
+
 struct TabSummary
   id: Text
   title: Text
@@ -73,6 +83,7 @@ struct ViewerFrame
   box_count: Int
   overflow_count: Int
   network_stats: Session.NetworkStats
+  pending_stylesheets: Int
   pending_images: Int
   display_list: Paint.DisplayList
 end
@@ -136,8 +147,11 @@ api
   post "/api/back" post_back
   post "/api/forward" post_forward
   post "/api/reload" post_reload
+  post "/api/load_stylesheets" post_load_stylesheets
   post "/api/load_images" post_load_images
   post "/api/resize" post_resize
+  get "/api/snapshot" get_snapshot
+  post "/api/act" post_act
   get "/api/inspect" get_inspect
   post "/api/inspect_at" post_inspect_at
   get "/api/svg" get_svg
@@ -160,8 +174,16 @@ fn viewer_fetch_config() : Net.FetchConfig
     max_total_image_bytes: 131072,
     max_image_pixels: 32768,
     max_image_out_dim: 128,
-    user_agent: "MoBrowse/0.4 (Pure-Mo Browser Engine)"
+    user_agent: "MoBrowse/0.5 (Pure-Mo Browser Engine)"
   )
+end
+
+fn viewer_stylesheet_config() : Net.FetchConfig
+  var c = viewer_fetch_config()
+  c.max_decompressed_bytes = 524288
+  c.max_stylesheet_bytes = 524288
+  c.max_total_stylesheet_bytes = 1048576
+  c
 end
 
 fn viewer_image_config() : Net.FetchConfig
@@ -173,12 +195,12 @@ fn viewer_image_config() : Net.FetchConfig
     max_stylesheet_bytes: 65536,
     max_total_stylesheet_bytes: 98304,
     max_stylesheets: 6,
-    max_images: 4,
-    max_image_bytes: 65536,
-    max_total_image_bytes: 98304,
+    max_images: 8,
+    max_image_bytes: 131072,
+    max_total_image_bytes: 262144,
     max_image_pixels: 65536,
     max_image_out_dim: 96,
-    user_agent: "MoBrowse/0.4 (Pure-Mo Browser Engine)"
+    user_agent: "MoBrowse/0.5 (Pure-Mo Browser Engine)"
   )
 end
 
@@ -189,46 +211,6 @@ fn unsupported_ext?(path: Text) : Bool
     low.ends_with?(".avif") or
     low.ends_with?(".ico") or
     low.ends_with?(".bmp")
-end
-
-fn collect_pending_image_srcs(doc: Dom.Document, st: Session.TabState) : List(Text)
-  return [] if not st.url.starts_with?("http")
-  return [] if not st.html.contains?("<img") and not st.html.contains?("<IMG")
-  base_url = case Url.parse(st.url)
-    Ok(u): u
-    Error(_): return []
-  end
-  var skip_map = {}
-  for ci in st.images
-    skip_map = skip_map.set(ci.src, true)
-  end
-  for b in st.broken_assets
-    skip_map = skip_map.set(b, true)
-  end
-  var rasters = []
-  var svgs = []
-  for raw_src in Dom.image_srcs(doc)
-    src = raw_src.trim
-    continue if src.empty? or skip_map.has?(src)
-    low = src.ascii_lowercase
-    continue if low.starts_with?("data:")
-    if Url.resolve(base_url, src) is Ok(target)
-      continue if target.scheme != "http" and target.scheme != "https"
-      continue if unsupported_ext?(target.path)
-      skip_map = skip_map.set(src, true)
-      if target.path.ascii_lowercase.ends_with?(".svg")
-        svgs = svgs.append(src)
-      else
-        rasters = rasters.append(src)
-      end
-    end
-  end
-  rasters.concat(svgs)
-end
-
-fn count_pending_images(doc: Dom.Document, st: Session.TabState) : Int
-  cnt = collect_pending_image_srcs(doc, st).size
-  if cnt > 4: 4 else: cnt
 end
 
 fn ensure_schema(db: Sqlite.Database) : Result(Unit, ViewerError)
@@ -321,7 +303,7 @@ fn cache_put(
   last_modified: Text,
   body_text: Text
 ) : Result(Unit, ViewerError)
-  return Ok(Unit) if body_text.byte_count > 131072
+  return Ok(Unit) if body_text.byte_count > 262144
   cur_s = (try get_meta(db, "cache_seq")) or "1"
   seq = case cur_s.to_int
     Some(n) if n > 0: n
@@ -345,8 +327,115 @@ fn cache_put(
   end
   if kind == "img"
     try set_meta(db, "has_img_cache", "1")
+  else if kind == "img_skip"
+    try set_meta(db, "has_img_skip", "1")
   end
   Ok(Unit)
+end
+
+fn collect_pending_stylesheet_urls(doc: Dom.Document, st: Session.TabState, cfg: Net.FetchConfig) : List(
+  Text
+)
+  return [] if not st.url.starts_with?("http")
+  base_url = case Url.parse(st.url)
+    Ok(u): u
+    Error(_): return []
+  end
+  var loaded_urls = {}
+  for (u, _) in st.stylesheets
+    loaded_urls = loaded_urls.set(u, true)
+  end
+  for b in st.broken_assets
+    loaded_urls = loaded_urls.set(b, true)
+  end
+  var seen = {}
+  var out = []
+  var total = 0
+  for href in Dom.stylesheet_hrefs(doc)
+    break if total >= cfg.max_stylesheets
+    if Url.resolve(base_url, href) is Ok(css_u)
+      continue if css_u.scheme != "http" and css_u.scheme != "https"
+      abs = Url.to_text(css_u)
+      continue if seen.has?(abs)
+      seen = seen.set(abs, true)
+      total += 1
+      if not loaded_urls.has?(abs)
+        out = out.append(abs)
+      end
+    end
+  end
+  out
+end
+
+fn count_pending_stylesheets(doc: Dom.Document, st: Session.TabState, cfg: Net.FetchConfig) : Int
+  collect_pending_stylesheet_urls(doc, st, cfg).size
+end
+
+fn collect_pending_image_srcs(
+  db: Sqlite.Database,
+  doc: Dom.Document,
+  bg_urls: List(Text),
+  st: Session.TabState
+) : Result(List(Text), ViewerError)
+  return Ok([]) if not st.url.starts_with?("http") or st.images.size >= 8
+  base_url = case Url.parse(st.url)
+    Ok(u): u
+    Error(_): return Ok([])
+  end
+  var skip_map = {}
+  for ci in st.images
+    skip_map = skip_map.set(ci.src, true)
+  end
+  for b in st.broken_assets
+    skip_map = skip_map.set(b, true)
+  end
+  has_skip? = (try get_meta(db, "has_img_skip")) == Some("1")
+  var raw_list = if st.html.contains?("<img") or st.html.contains?("<IMG")
+    Dom.image_srcs(doc)
+  else
+    []
+  end
+  for bg in bg_urls
+    raw_list = raw_list.append(bg)
+  end
+  var rasters = []
+  var svgs = []
+  for raw_src in raw_list
+    src = raw_src.trim
+    continue if src.empty? or skip_map.has?(src)
+    low = src.ascii_lowercase
+    continue if low.starts_with?("data:")
+    continue if not Dom.supported_image_url?(src)
+    if Url.resolve(base_url, src) is Ok(target)
+      continue if target.scheme != "http" and target.scheme != "https"
+      continue if unsupported_ext?(target.path)
+      skip_map = skip_map.set(src, true)
+      abs_url = Url.to_text(target)
+      if has_skip?
+        if (try cache_get(db, abs_url, "img_skip")) is Some(_)
+          continue
+        end
+      end
+      if target.path.ascii_lowercase.ends_with?(".svg")
+        svgs = svgs.append(src)
+      else
+        rasters = rasters.append(src)
+      end
+    end
+  end
+  Ok(rasters.concat(svgs))
+end
+
+fn count_pending_images(
+  db: Sqlite.Database,
+  doc: Dom.Document,
+  styles: Style.StyleTree,
+  st: Session.TabState
+) : Result(Int, ViewerError)
+  rem = 8 - st.images.size
+  return Ok(0) if rem <= 0
+  srcs = try collect_pending_image_srcs(db, doc, Style.collect_bg_image_urls(styles), st)
+  Ok(if srcs.size > rem: rem else: srcs.size)
 end
 
 fn list_tab_summaries(db: Sqlite.Database, active_id: Text) : Result(List(TabSummary), ViewerError)
@@ -370,7 +459,13 @@ fn make_tabs_sig(active_id: Text, tabs: List(TabSummary)) : Text
   "#{active_id}##{tab_parts}"
 end
 
-fn to_frame(active_id: Text, tabs: List(TabSummary), view: Session.PageView, pending_images: Int) : ViewerFrame
+fn to_frame(
+  active_id: Text,
+  tabs: List(TabSummary),
+  view: Session.PageView,
+  pending_stylesheets: Int,
+  pending_images: Int
+) : ViewerFrame
   ovs = Layout.overflows_viewport_x(view.layout)
   ViewerFrame(
     active_tab_id: active_id,
@@ -390,6 +485,7 @@ fn to_frame(active_id: Text, tabs: List(TabSummary), view: Session.PageView, pen
     box_count: view.layout.boxes.size,
     overflow_count: ovs.size,
     network_stats: view.state.network_stats,
+    pending_stylesheets: pending_stylesheets,
     pending_images: pending_images,
     display_list: view.display_list
   )
@@ -427,6 +523,13 @@ fn encode_paint_cmd_json(cmd: Paint.PaintCmd) : Text
     Paint.FillRect(x: x, y: y, w: w, h: h, color: c, radius: r): "{\"fill_rect\":{\"x\":#{x},\"y\":#{y},\"w\":#{w},\"h\":#{h},\"color\":#{jq(
       c
     )},\"radius\":#{r}}}"
+    Paint.FillLinearGradient(x: x, y: y, w: w, h: h, radius: r, angle_deg: ang, stops: stops):
+      var st_j = []
+      for (pos, col) in stops
+        st_j = st_j.append("[#{pos},#{jq(col)}]")
+      end
+      "{\"fill_linear_gradient\":{\"x\":#{x},\"y\":#{y},\"w\":#{w},\"h\":#{h},\"radius\":#{r},\"angle_deg\":#{ang},\"stops\":[#{st_j
+        .join(",")}]}}"
     Paint.StrokeRect(x: x, y: y, w: w, h: h, color: c, line_width: lw, radius: r): "{\"stroke_rect\":{\"x\":#{x},\"y\":#{y},\"w\":#{w},\"h\":#{h},\"color\":#{jq(
       c
     )},\"line_width\":#{lw},\"radius\":#{r}}}"
@@ -482,6 +585,9 @@ fn encode_hit_region_json(hr: Paint.HitRegion) : Text
     Paint.HitCheckbox(name: n, value: v, checked?: ch): "{\"hit_checkbox\":{\"name\":#{jq(n)},\"value\":#{jq(
       v
     )},\"checked?\":#{jb(ch)}}}"
+    Paint.HitToggleDetails(details_node_id: did, open?: op): "{\"hit_toggle_details\":{\"details_node_id\":#{did},\"open?\":#{jb(
+      op
+    )}}}"
     Paint.HitSubmit(form_node_id: fid, name: n, value: v): "{\"hit_submit\":{\"form_node_id\":#{fid},\"name\":#{jq(
       n
     )},\"value\":#{jq(v)}}}"
@@ -523,8 +629,8 @@ fn encode_frame_json(f: ViewerFrame) : Text
   )},\"status\":#{f.status},\"can_back?\":#{jb(f.can_back?)},\"can_forward?\":#{jb(f.can_forward?)},\"viewport_w\":#{f
     .viewport_w},\"viewport_h\":#{f.viewport_h},\"content_height\":#{f.content_height},\"scroll_y\":#{f
     .scroll_y},\"broken_assets\":[#{bs.join(",")}],\"node_count\":#{f.node_count},\"rule_count\":#{f
-    .rule_count},\"box_count\":#{f.box_count},\"overflow_count\":#{f.overflow_count},\"network_stats\":#{ns_j},\"pending_images\":#{f
-    .pending_images},\"display_list\":#{dl_j}}"
+    .rule_count},\"box_count\":#{f.box_count},\"overflow_count\":#{f.overflow_count},\"network_stats\":#{ns_j},\"pending_stylesheets\":#{f
+    .pending_stylesheets},\"pending_images\":#{f.pending_images},\"display_list\":#{dl_j}}"
 end
 
 fn json_ok(raw: Text) : Result(Api.Response, ViewerError)
@@ -549,7 +655,7 @@ fn ensure_active_tab(db: Sqlite.Database) : Result(Text, ViewerError)
   v0 = Session.default_tab(1100.0, 800.0)
   ttl = if v0.doc.title.empty?: v0.state.url else: v0.doc.title
   tabs_now = [TabSummary(id: tab_id, title: ttl, url: v0.state.url, active?: true)]
-  frame = to_frame(tab_id, tabs_now, v0, 0)
+  frame = to_frame(tab_id, tabs_now, v0, 0, 0)
   state_json = Json.encode(v0.state)
   frame_json = encode_frame_json(frame)
   _ = try db.run(
@@ -609,8 +715,17 @@ fn save_tab_view_for(
   end
   try set_meta(db, "active_tab_id", tab_id)
   tabs = try list_tab_summaries(db, tab_id)
-  pend = if allow_hydrate?: count_pending_images(view.doc, view.state) else: 0
-  frame = to_frame(tab_id, tabs, view, pend)
+  pend_css = if allow_hydrate?
+    count_pending_stylesheets(view.doc, view.state, viewer_fetch_config())
+  else
+    0
+  end
+  pend_img = if allow_hydrate?
+    try count_pending_images(db, view.doc, view.styles, view.state)
+  else
+    0
+  end
+  frame = to_frame(tab_id, tabs, view, pend_css, pend_img)
   frame_json = encode_frame_json(frame)
   sig = make_tabs_sig(tab_id, tabs)
   _ = try db.run(
@@ -731,6 +846,7 @@ fn empty_tab_state(viewport_w: Float, viewport_h: Float) : Session.TabState
     forward_stack: [],
     form_values: {},
     checked_boxes: [],
+    open_details: [],
     viewport_w: viewport_w,
     viewport_h: viewport_h,
     scroll_y: 0.0
@@ -841,54 +957,56 @@ fn viewer_navigate(
   var css_count = 0
   var cache_hits = 0
 
-  for href in Dom.stylesheet_hrefs(doc)
-    break if css_count >= cfg.max_stylesheets
-    rem = cfg.max_total_stylesheet_bytes - total_css_bytes
-    break if rem <= 0
-    case Url.resolve(final_u, href)
-      Error(_): broken_css = broken_css.append(href)
-      Ok(css_u):
-        continue if css_u.scheme != "http" and css_u.scheme != "https"
-        css_count += 1
-        abs_css = Url.to_text(css_u)
-        cached_opt = try cache_get(db, abs_css, "css")
-        served_direct? = case cached_opt
-          Some(_) if not revalidate?: true
-          Some(_) | None: false
-        end
-        if served_direct?
-          ce = cached_opt or Net.CachedHttpAsset(etag: "", last_modified: "", body: "")
-          total_css_bytes += ce.body.byte_count
-          sheets = sheets.append((abs_css, ce.body))
-          cache_hits += 1
-        else
-          cap = if cfg.max_stylesheet_bytes < rem: cfg.max_stylesheet_bytes else: rem
-          (f_res, nj, ntbl) = Net.fetch_one_stylesheet_conditional(
-            network,
-            cur_jar,
-            final_u,
-            href,
-            cached_opt,
-            cap,
-            cfg,
-            cur_tbl
-          )
-          cur_jar = nj
-          cur_tbl = ntbl
-          case f_res
-            Ok(fc):
-              total_css_bytes += fc.css.byte_count
-              sheets = sheets.append((fc.url, fc.css))
-              if fc.from_cache?
-                cache_hits += 1
-              end
-              _ = try cache_put(db, abs_css, "css", fc.etag, fc.last_modified, fc.css)
-            Error(bad):
-              if bad != "skip non-HTTP stylesheet"
-                broken_css = broken_css.append(bad)
-              end
+  if page_html.byte_count <= 49152
+    for href in Dom.stylesheet_hrefs(doc)
+      break if css_count >= cfg.max_stylesheets
+      rem = cfg.max_total_stylesheet_bytes - total_css_bytes
+      break if rem <= 0
+      case Url.resolve(final_u, href)
+        Error(_): broken_css = broken_css.append(href)
+        Ok(css_u):
+          continue if css_u.scheme != "http" and css_u.scheme != "https"
+          css_count += 1
+          abs_css = Url.to_text(css_u)
+          cached_opt = try cache_get(db, abs_css, "css")
+          served_direct? = case cached_opt
+            Some(_) if not revalidate?: true
+            Some(_) | None: false
           end
-        end
+          if served_direct?
+            ce = cached_opt or Net.CachedHttpAsset(etag: "", last_modified: "", body: "")
+            total_css_bytes += ce.body.byte_count
+            sheets = sheets.append((abs_css, ce.body))
+            cache_hits += 1
+          else
+            cap = if cfg.max_stylesheet_bytes < rem: cfg.max_stylesheet_bytes else: rem
+            (f_res, nj, ntbl) = Net.fetch_one_stylesheet_conditional(
+              network,
+              cur_jar,
+              final_u,
+              href,
+              cached_opt,
+              cap,
+              cfg,
+              cur_tbl
+            )
+            cur_jar = nj
+            cur_tbl = ntbl
+            case f_res
+              Ok(fc):
+                total_css_bytes += fc.css.byte_count
+                sheets = sheets.append((fc.url, fc.css))
+                if fc.from_cache?
+                  cache_hits += 1
+                end
+                _ = try cache_put(db, abs_css, "css", fc.etag, fc.last_modified, fc.css)
+              Error(bad):
+                if bad != "skip non-HTTP stylesheet" and not bad.starts_with?("too_large:")
+                  broken_css = broken_css.append(abs_css)
+                end
+            end
+          end
+      end
     end
   end
 
@@ -899,11 +1017,12 @@ fn viewer_navigate(
   if is_html and has_img_cache?
     var probed = 0
     for raw_src in Dom.image_srcs(doc)
-      break if cached_imgs.size >= 4 or probed >= 12
+      break if cached_imgs.size >= 8 or probed >= 16
       src = raw_src.trim
       continue if src.empty? or seen_img_srcs.has?(src)
       low_s = src.ascii_lowercase
       continue if low_s.starts_with?("data:")
+      continue if not Dom.supported_image_url?(src)
       if Url.resolve(final_u, src) is Ok(img_u)
         continue if img_u.scheme != "http" and img_u.scheme != "https"
         continue if unsupported_ext?(img_u.path)
@@ -942,6 +1061,7 @@ fn viewer_navigate(
     forward_stack: next_fwd,
     form_values: {},
     checked_boxes: [],
+    open_details: Dom.initial_open_details(doc),
     viewport_w: base_state.viewport_w,
     viewport_h: base_state.viewport_h,
     scroll_y: 0.0
@@ -1023,7 +1143,7 @@ fn post_navigate(db: Sqlite.Database, network: Network, input: NavInput) : Resul
   save_tab_view_for(db, active_id, view, true)
 end
 
-## Hit-tests `(x, y)` on the active tab display list and navigates, toggles checkboxes, or submits forms.
+## Hit-tests `(x, y)` on the active tab display list and navigates, toggles checkboxes/details, or submits forms.
 fn post_click(db: Sqlite.Database, network: Network, input: ClickInput) : Result(
   Api.Response,
   ViewerError
@@ -1041,11 +1161,10 @@ fn post_click(db: Sqlite.Database, network: Network, input: ClickInput) : Result
               next_view = try viewer_navigate(db, network, st, href, true, false)
               return save_tab_view_for(db, active_id, next_view, true)
             Paint.HitInput(name: _, input_type: _, value: _, placeholder: _): return get_state(db)
-            Paint.HitCheckbox(name: _, value: _, checked?: _) | Paint.HitSubmit(
-              form_node_id: _,
-              name: _,
-              value: _
-            ): Unit
+            Paint.HitCheckbox(name: _, value: _, checked?: _) | Paint.HitToggleDetails(
+              details_node_id: _,
+              open?: _
+            ) | Paint.HitSubmit(form_node_id: _, name: _, value: _): Unit
           end
       end
     end
@@ -1119,7 +1238,148 @@ fn post_reload(db: Sqlite.Database, network: Network) : Result(Api.Response, Vie
   save_tab_view_for(db, active_id, next_view, true)
 end
 
-## Hydrates deferred external PNG/JPEG/SVG images for the active tab using SQLite HTTP cache & conditional fetch.
+## Hydrates deferred external CSS stylesheets with compaction & SQLite caching, splitting large cold fetches across calls.
+fn post_load_stylesheets(db: Sqlite.Database, network: Network) : Result(Api.Response, ViewerError)
+  try ensure_schema(db)
+  active_id = try ensure_active_tab(db)
+  st = try load_tab_state_for(db, active_id)
+  if not st.url.starts_with?("http")
+    return get_state(db)
+  end
+  base_url = try Url.parse(st.url).map_error(fn(e) BadAction(reason: e) end)
+  doc = Html.parse(st.html)
+  css_cfg = viewer_stylesheet_config()
+  pending_urls = collect_pending_stylesheet_urls(doc, st, css_cfg)
+  if pending_urls.empty?
+    return get_state(db)
+  end
+
+  var new_sheets = []
+  var broken_css = []
+  var cur_jar = st.cookies
+  var cur_tbl = None
+  var total_css_bytes = 0
+  for (_, existing_css) in st.stylesheets
+    total_css_bytes += existing_css.byte_count
+  end
+  var new_cache_hits = 0
+  var cold_cached = 0
+  var cold_raw_bytes = 0
+
+  for abs_css in pending_urls
+    cached_opt = try cache_get(db, abs_css, "css")
+    if cached_opt is Some(ca)
+      new_sheets = new_sheets.append((abs_css, ca.body))
+      total_css_bytes += ca.body.byte_count
+      new_cache_hits += 1
+      continue
+    end
+    rem = css_cfg.max_total_stylesheet_bytes - total_css_bytes
+    break if rem <= 0
+    cap = if css_cfg.max_stylesheet_bytes < rem: css_cfg.max_stylesheet_bytes else: rem
+    (f_res, nj, ntbl) = Net.fetch_one_stylesheet_conditional(
+      network,
+      cur_jar,
+      base_url,
+      abs_css,
+      None,
+      cap,
+      css_cfg,
+      cur_tbl
+    )
+    cur_jar = nj
+    cur_tbl = ntbl
+    case f_res
+      Ok(fc):
+        raw_len = fc.css.byte_count
+        comp = Css.compact_stylesheet(fc.css, st.viewport_w)
+        total_css_bytes += comp.byte_count
+        _ = try cache_put(db, abs_css, "css", fc.etag, fc.last_modified, comp)
+        if comp.byte_count <= 262144
+          cold_cached += 1
+          cold_raw_bytes += raw_len
+        end
+        if st.html.byte_count > 49152 and cold_raw_bytes > 49152
+          return get_state(db)
+        end
+        new_sheets = new_sheets.append((abs_css, comp))
+      Error(bad):
+        if bad != "skip non-HTTP stylesheet"
+          broken_css = broken_css.append(abs_css)
+        end
+    end
+  end
+
+  if st.html.byte_count > 49152 and cold_cached > 0
+    return get_state(db)
+  end
+
+  all_sheets = st.stylesheets.concat(new_sheets)
+  all_broken = st.broken_assets.concat(broken_css)
+  var next_st = st
+  next_st.stylesheets = all_sheets
+  next_st.broken_assets = all_broken
+  next_st.cookies = cur_jar
+  next_st.network_stats = Session.NetworkStats(
+    wire_bytes: st.network_stats.wire_bytes,
+    decoded_bytes: st.network_stats.decoded_bytes,
+    content_encoding: st.network_stats.content_encoding,
+    stylesheet_count: all_sheets.size,
+    image_count: st.network_stats.image_count,
+    cache_hits: st.network_stats.cache_hits + new_cache_hits
+  )
+  next_view = Session.render_with_doc(next_st, doc)
+  save_tab_view_for(db, active_id, next_view, true)
+end
+
+fn css_has_non_data_url?(raw: Text) : Bool
+  return false if not raw.contains?("url(") and not raw.contains?("URL(")
+  for seg in raw.ascii_lowercase.split("url(").drop(1)
+    t = seg.trim_start
+    s = if t.starts_with?("\"") or t.starts_with?("'")
+      bs = t.bytes
+      (bs.slice(1, bs.size).decode_utf8 or "").trim_start
+    else
+      t
+    end
+    if not s.starts_with?("data:") and not s.starts_with?(")")
+      return true
+    end
+  end
+  false
+end
+
+fn collect_bg_urls_if_needed(doc: Dom.Document, st: Session.TabState) : List(Text)
+  dom_count = if st.html.contains?("<img") or st.html.contains?("<IMG")
+    Dom.image_srcs(doc).size
+  else
+    0
+  end
+  return [] if dom_count >= 8
+  has_url? = css_has_non_data_url?(st.html) or
+    st.stylesheets.any?(fn(s) css_has_non_data_url?(s.1) end)
+  return [] if not has_url?
+  summary = Style.analyze_doc(doc)
+  ptags = summary.present_tags
+  pclasses = summary.present_classes
+  pids = summary.present_ids
+  pattrs = summary.present_attrs
+  var author_sheets = []
+  for (_, css_text) in st.stylesheets
+    author_sheets = author_sheets.append(
+      Css.parse_stylesheet_for_doc(css_text, st.viewport_w, ptags, pclasses, pids, pattrs)
+    )
+  end
+  for inline_css in Dom.style_texts(doc)
+    author_sheets = author_sheets.append(
+      Css.parse_stylesheet_for_doc(inline_css, st.viewport_w, ptags, pclasses, pids, pattrs)
+    )
+  end
+  styles = Style.compute_styles_with_summary(doc, summary, author_sheets)
+  Style.collect_bg_image_urls(styles)
+end
+
+## Hydrates deferred external PNG/JPEG/SVG images for the active tab using SQLite HTTP cache & multi-batch conditional fetch.
 fn post_load_images(db: Sqlite.Database, network: Network) : Result(Api.Response, ViewerError)
   try ensure_schema(db)
   active_id = try ensure_active_tab(db)
@@ -1129,12 +1389,15 @@ fn post_load_images(db: Sqlite.Database, network: Network) : Result(Api.Response
   end
   base_url = try Url.parse(st.url).map_error(fn(e) BadAction(reason: e) end)
   doc = Html.parse(st.html)
-  pending_srcs = collect_pending_image_srcs(doc, st)
+  bg_urls = collect_bg_urls_if_needed(doc, st)
+  pending_srcs = try collect_pending_image_srcs(db, doc, bg_urls, st)
   if pending_srcs.empty?
-    return save_tab_view_for(db, active_id, Session.render_with_doc(st, doc), false)
+    return save_tab_view_for(db, active_id, Session.render_with_doc(st, doc), true)
   end
 
   cfg = viewer_image_config()
+  batch_limit = if st.html.byte_count > 49152: 2 else: 3
+  rem_slots = 8 - st.images.size
   var new_imgs = []
   var broken_imgs = []
   var cur_jar = st.cookies
@@ -1143,12 +1406,16 @@ fn post_load_images(db: Sqlite.Database, network: Network) : Result(Api.Response
   var heavy_raster = 0
   var total_dec = 0
   var new_cache_hits = 0
+  var cold_cached = 0
 
   for raw_src in pending_srcs
-    break if new_imgs.size >= cfg.max_images
+    break if new_imgs.size >= rem_slots
     src = raw_src.trim
     if Url.resolve(base_url, src) is Ok(img_u)
       abs_img = Url.to_text(img_u)
+      if (try cache_get(db, abs_img, "img_skip")) is Some(_)
+        continue
+      end
       cached_opt = try cache_get(db, abs_img, "img")
       if cached_opt is Some(ca)
         if Json.decode[Paint.LoadedImage](ca.body) is Ok(asset)
@@ -1157,7 +1424,7 @@ fn post_load_images(db: Sqlite.Database, network: Network) : Result(Api.Response
           continue
         end
       end
-      break if fetched_cnt >= cfg.max_images or
+      break if fetched_cnt >= batch_limit or
         heavy_raster >= 1 or (fetched_cnt >= 1 and total_dec >= 12000)
       rem = cfg.max_total_image_bytes - total_dec
       break if rem <= 0
@@ -1186,16 +1453,49 @@ fn post_load_images(db: Sqlite.Database, network: Network) : Result(Api.Response
             Paint.ImgSvg(xml: _): Unit
           end
           new_imgs = new_imgs.append(Session.CachedImage(src: src, asset: fi.asset))
-          _ = try cache_put(db, abs_img, "img", fi.etag, fi.last_modified, Json.encode(fi.asset))
+          enc_asset = Json.encode(fi.asset)
+          _ = try cache_put(db, abs_img, "img", fi.etag, fi.last_modified, enc_asset)
+          if enc_asset.byte_count <= 262144
+            cold_cached += 1
+          end
         Error(bad):
           if not bad.starts_with?("skip ") and bad != "image body too large"
             broken_imgs = broken_imgs.append(src)
+            if st.html.byte_count > 49152
+              break
+            end
           else
+            _ = try cache_put(db, abs_img, "img_skip", "", "", "SKIP")
             fetched_cnt += 1
+            cold_cached += 1
           end
       end
     else
       broken_imgs = broken_imgs.append(src)
+      if st.html.byte_count > 49152
+        break
+      end
+    end
+  end
+
+  if st.html.byte_count > 49152 and cold_cached > 0
+    return get_state(db)
+  end
+
+  if new_imgs.empty? and broken_imgs.empty?
+    rem_srcs = try collect_pending_image_srcs(db, doc, bg_urls, st)
+    rem_cap = 8 - st.images.size
+    rem_pend = if rem_srcs.size > rem_cap: rem_cap else: rem_srcs.size
+    if try load_cached_frame(db, active_id) is Some(cf)
+      var upd_f = cf
+      upd_f.pending_stylesheets = count_pending_stylesheets(doc, st, viewer_fetch_config())
+      upd_f.pending_images = rem_pend
+      upd_json = encode_frame_json(upd_f)
+      _ = try db.run(
+        "UPDATE browser_tab_cache SET frame_json = ? WHERE id = ?",
+        [Sqlite.String(upd_json), Sqlite.String(active_id)]
+      ).map_error(fn(e) ServerError(reason: "#{e}") end)
+      return json_ok(upd_json)
     end
   end
 
@@ -1214,7 +1514,7 @@ fn post_load_images(db: Sqlite.Database, network: Network) : Result(Api.Response
     cache_hits: st.network_stats.cache_hits + new_cache_hits
   )
   next_view = Session.render_with_doc(next_st, doc)
-  save_tab_view_for(db, active_id, next_view, false)
+  save_tab_view_for(db, active_id, next_view, true)
 end
 
 ## Resizes the virtual viewport of the active tab and re-runs media queries + layout without network access.
@@ -1225,6 +1525,116 @@ fn post_resize(db: Sqlite.Database, input: ResizeInput) : Result(Api.Response, V
   h = if input.height > 120.0: input.height else: 120.0
   next_view = Session.resize(st, w, h)
   save_tab_view_for(db, active_id, next_view, false)
+end
+
+## Returns the active (or `?tab=`) tab's interactive `Session.AgentSnapshot` as JSON or `?format=text`.
+fn get_snapshot(req: Api.Request, db: Sqlite.Database) : Result(Api.Response, ViewerError)
+  tab_id = case req.query_param("tab")
+    Some(tid) if not tid.trim.empty?: tid.trim
+    Some(_) | None: try ensure_active_tab(db)
+  end
+  st = try load_tab_state_for(db, tab_id)
+  snap = Session.agent_snapshot(Session.render_state(st))
+  fmt = (req.query_param("format") or "").ascii_lowercase
+  if fmt == "text"
+    Ok(
+      Api.response(
+        200,
+        [("Content-Type", "text/plain; charset=utf-8")],
+        Session.format_agent_snapshot(snap).bytes
+      )
+    )
+  else
+    json_ok(Json.encode(snap))
+  end
+end
+
+## Executes an agent ref action (`click_ref`, `type_ref`, `select_ref`, `scroll`, `back`, `forward`, `reload`, `navigate`).
+fn post_act(db: Sqlite.Database, network: Network, input: ActInput) : Result(
+  Api.Response,
+  ViewerError
+)
+  act = input.action.trim.ascii_lowercase
+  if act == "back"
+    return post_back(db, network)
+  else if act == "forward"
+    return post_forward(db, network)
+  else if act == "reload"
+    return post_reload(db, network)
+  else if act == "navigate"
+    raw_u = try input.url.or_fail(BadAction(reason: "missing url"))
+    return post_navigate(db, network, NavInput(url: raw_u))
+  end
+
+  active_id = try ensure_active_tab(db)
+  st = try load_tab_state_for(db, active_id)
+  view = Session.render_state(st)
+
+  if act == "scroll"
+    next_y = case input.scroll_y
+      Some(y): if y > 0.0: y else: 0.0
+      None:
+        cand = st.scroll_y + (input.delta_y or 0.0)
+        if cand > 0.0: cand else: 0.0
+    end
+    var upd_st = st
+    upd_st.scroll_y = next_y
+    return save_tab_view_for(db, active_id, Session.render_with_doc(upd_st, view.doc), true)
+  end
+
+  want_ref = try input.ref_id.or_fail(BadAction(reason: "missing ref_id for '#{input.action}'"))
+  snap = Session.agent_snapshot(view)
+  r = try snap.refs.find(fn(item) item.ref_id == want_ref end).or_fail(
+    BadAction(reason: "unknown ref_id #{want_ref}")
+  )
+
+  if act == "click_ref"
+    if r.role == "link"
+      if r.href is Some(href)
+        next_view = try viewer_navigate(db, network, st, href, true, false)
+        return save_tab_view_for(db, active_id, next_view, true)
+      end
+    end
+    cx = r.x + r.w / 2.0
+    cy = r.y + r.h / 2.0
+    (next_view, _) = try Session.click_at_with_config(network, view, cx, cy, viewer_fetch_config())
+      .map_error(fn(e) BadAction(reason: e) end)
+    return save_tab_view_for(db, active_id, next_view, true)
+  else if act == "type_ref"
+    val = input.text or (input.value or "")
+    next_view = Session.set_input_value(view, r.node_id, val)
+    return save_tab_view_for(db, active_id, next_view, false)
+  else if act == "select_ref"
+    val_opt = case input.value
+      Some(v): Some(v)
+      None: input.text
+    end
+    val_or_lbl = try val_opt.or_fail(BadAction(reason: "missing value"))
+    if Dom.tag_of(view.doc, r.node_id) != Some("select")
+      return Error(BadAction(reason: "ref #{want_ref} is not a <select>"))
+    end
+    opts = Dom.select_options(view.doc, r.node_id)
+    q_low = val_or_lbl.trim.ascii_lowercase
+    var chosen = None
+    for (ov, _, _) in opts
+      if ov == val_or_lbl
+        chosen = Some(ov)
+        break
+      end
+    end
+    if chosen is None
+      for (ov, olbl, _) in opts
+        if olbl.trim.ascii_lowercase == q_low
+          chosen = Some(ov)
+          break
+        end
+      end
+    end
+    sel_v = try chosen.or_fail(BadAction(reason: "no option matching '#{val_or_lbl}'"))
+    next_view = Session.set_input_value(view, r.node_id, sel_v)
+    return save_tab_view_for(db, active_id, next_view, false)
+  end
+  Error(BadAction(reason: "unknown action '#{input.action}'"))
 end
 
 ## Returns DOM outline, layout box outline, links, and forms for the DevTools Inspector.
@@ -1244,7 +1654,7 @@ fn get_inspect(db: Sqlite.Database) : Result(Api.Response, ViewerError)
       [Sqlite.String(inspect_json), Sqlite.String(active_id)]
     ).map_error(fn(e) ServerError(reason: "#{e}") end)
   else
-    frame_json = encode_frame_json(to_frame(active_id, tabs, view, 0))
+    frame_json = encode_frame_json(to_frame(active_id, tabs, view, 0, 0))
     _ = try db.run(
       "INSERT INTO browser_tab_cache (id, tabs_sig, frame_json, inspect_json) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET tabs_sig = excluded.tabs_sig, frame_json = excluded.frame_json, inspect_json = excluded.inspect_json",
       [
@@ -1567,37 +1977,38 @@ test "canvas viewer API supports multi-tab navigation, inspect_at, clicks, resiz
         monospace?: _,
         underline?: _
       ): txt.contains?("Hello World")
-      Paint.FillRect(x: _, y: _, w: _, h: _, color: _, radius: _) | Paint.StrokeRect(
-        x: _,
-        y: _,
-        w: _,
-        h: _,
-        color: _,
-        line_width: _,
-        radius: _
-      ) | Paint.DrawLine(x1: _, y1: _, x2: _, y2: _, color: _, line_width: _) | Paint.PushClip(
-        x: _,
-        y: _,
-        w: _,
-        h: _,
-        radius: _
-      ) | Paint.PopClip | Paint.PushOpacity(alpha: _) | Paint.PopOpacity | Paint.BoxShadow(
+      Paint.FillRect(x: _, y: _, w: _, h: _, color: _, radius: _) | Paint.FillLinearGradient(
         x: _,
         y: _,
         w: _,
         h: _,
         radius: _,
-        dx: _,
-        dy: _,
-        blur: _,
-        color: _
-      ) | Paint.FillCircle(cx: _, cy: _, r: _, color: _) | Paint.StrokeCircle(
-        cx: _,
-        cy: _,
-        r: _,
-        color: _,
-        line_width: _
-      ) | Paint.DrawPolyline(points: _, fill_color: _, stroke_color: _, line_width: _, closed?: _) | Paint
+        angle_deg: _,
+        stops: _
+      ) | Paint.StrokeRect(x: _, y: _, w: _, h: _, color: _, line_width: _, radius: _) | Paint
+        .DrawLine(x1: _, y1: _, x2: _, y2: _, color: _, line_width: _) | Paint.PushClip(
+          x: _,
+          y: _,
+          w: _,
+          h: _,
+          radius: _
+        ) | Paint.PopClip | Paint.PushOpacity(alpha: _) | Paint.PopOpacity | Paint.BoxShadow(
+          x: _,
+          y: _,
+          w: _,
+          h: _,
+          radius: _,
+          dx: _,
+          dy: _,
+          blur: _,
+          color: _
+        ) | Paint.FillCircle(cx: _, cy: _, r: _, color: _) | Paint.StrokeCircle(
+          cx: _,
+          cy: _,
+          r: _,
+          color: _,
+          line_width: _
+        ) | Paint.DrawPolyline(points: _, fill_color: _, stroke_color: _, line_width: _, closed?: _) | Paint
         .DrawImage(x: _, y: _, w: _, h: _, img_w: _, img_h: _, rgba_b64: _, alt: _): false
     end
   end)
@@ -1669,4 +2080,151 @@ test "canvas viewer API supports multi-tab navigation, inspect_at, clicks, resiz
   svg_res = app.send(Api.get("/api/svg"))
   assert svg_res.status == 200
   assert svg_res.text.starts_with?("<svg ") and svg_res.text.contains?("data:image/png;base64,")
+
+  # Live Viewer Agent API: GET /api/snapshot (JSON + ?format=text) and POST /api/act
+  snap_nav = app.send(
+    Api.post("/api/act").with_json(
+      ActInput(
+        action: "navigate",
+        ref_id: None,
+        text: None,
+        value: None,
+        url: Some("about:showcase"),
+        scroll_y: None,
+        delta_y: None
+      )
+    )
+  )
+  assert snap_nav.status == 200
+  assert Json.decode[ViewerFrame](snap_nav.text) is Ok(f_show)
+  assert f_show.url == "about:showcase"
+  assert f_show.display_list.commands.any?(fn(c)
+    c is Paint.FillLinearGradient(x: _, y: _, w: _, h: _, radius: _, angle_deg: _, stops: _)
+  end)
+
+  snap_json_res = app.send(Api.get("/api/snapshot"))
+  assert snap_json_res.status == 200
+  assert Json.decode[Session.AgentSnapshot](snap_json_res.text) is Ok(live_snap)
+  assert live_snap.url == "about:showcase"
+  q_ref = live_snap.refs.find(fn(r) r.name == Some("query") end) or stop "q_ref"
+  sel_ref = live_snap.refs.find(fn(r) r.role == "select" end) or stop "sel_ref"
+  sum_ref = live_snap.refs.find(fn(r) r.role == "summary" end) or stop "sum_ref"
+  assert not live_snap.text.contains?("without external browser engines")
+
+  snap_txt_res = app.send(Api.get("/api/snapshot?format=text"))
+  assert snap_txt_res.status == 200
+  assert snap_txt_res.text.contains?("summary [closed]")
+
+  # type_ref, select_ref, click_ref (<details>), scroll
+  assert app.send(
+    Api.post("/api/act").with_json(
+      ActInput(
+        action: "type_ref",
+        ref_id: Some(q_ref.ref_id),
+        text: Some("agent query"),
+        value: None,
+        url: None,
+        scroll_y: None,
+        delta_y: None
+      )
+    )
+  ).status ==
+    200
+  assert app.send(
+    Api.post("/api/act").with_json(
+      ActInput(
+        action: "select_ref",
+        ref_id: Some(sel_ref.ref_id),
+        text: None,
+        value: Some("svg"),
+        url: None,
+        scroll_y: None,
+        delta_y: None
+      )
+    )
+  ).status ==
+    200
+  assert app.send(
+    Api.post("/api/act").with_json(
+      ActInput(
+        action: "click_ref",
+        ref_id: Some(sum_ref.ref_id),
+        text: None,
+        value: None,
+        url: None,
+        scroll_y: None,
+        delta_y: None
+      )
+    )
+  ).status ==
+    200
+  scr_res = app.send(
+    Api.post("/api/act").with_json(
+      ActInput(
+        action: "scroll",
+        ref_id: None,
+        text: None,
+        value: None,
+        url: None,
+        scroll_y: Some(125.0),
+        delta_y: None
+      )
+    )
+  )
+  assert scr_res.status == 200
+  assert Json.decode[ViewerFrame](scr_res.text) is Ok(f_scr)
+  assert f_scr.scroll_y == 125.0
+
+  snap_after = app.send(Api.get("/api/snapshot?format=text"))
+  assert snap_after.status == 200
+  assert snap_after.text.contains?("without external browser engines")
+  assert snap_after.text.contains?("summary [open]")
+  assert snap_after.text.contains?("Vector SVG Export")
+
+  # Deferred large HTML stylesheet hydration + compaction + 2-call SQLite split
+  big_html = "<html><head><title>Large</title><link rel=\"stylesheet\" href=\"/big.css\"></head><body><p class=\"lead\">Hi</p>#{"<span>x</span>"
+    .repeat(3600)}</body></html>"
+  big_css = "/* comment */ @media print { .nope { color: red; } } .unused { margin: 99px; } #{".lead { color: #0284c7; } "
+    .repeat(2800)}"
+  big_net = Network.fake_scripted([
+    (
+      "GET",
+      "/big",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "text/html")],
+            body: big_html.bytes
+          )
+        )
+      ]
+    ),
+    (
+      "GET",
+      "/big.css",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "text/css"), ("ETag", "\"big-1\"")],
+            body: big_css.bytes
+          )
+        )
+      ]
+    )
+  ])
+  big_app = ApiTest.start(Main, Sqlite.in_memory(), big_net)
+  b_nav = big_app.send(Api.post("/api/navigate").with_json(NavInput(url: "http://example.org/big")))
+  assert b_nav.status == 200
+  assert Json.decode[ViewerFrame](b_nav.text) is Ok(fb0)
+  assert fb0.pending_stylesheets == 1 and fb0.rule_count == 65
+
+  # Call 1 fetches + compacts + caches in SQLite; Call 2 hits SQLite cache & renders compacted CSS
+  b_css1 = big_app.send(Api.post("/api/load_stylesheets"))
+  assert b_css1.status == 200
+  b_css2 = big_app.send(Api.post("/api/load_stylesheets"))
+  assert b_css2.status == 200
+  assert Json.decode[ViewerFrame](b_css2.text) is Ok(fb2)
+  assert fb2.pending_stylesheets == 0 and fb2.rule_count > 65
 end

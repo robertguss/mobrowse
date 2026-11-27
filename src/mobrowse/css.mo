@@ -2,6 +2,8 @@
 module Mobrowse.Css
 expose Color(..),
 BoxShadow(..),
+GradientStop(..),
+LinearGradient(..),
 Length(..),
 CalcOp(..),
 CalcExpr(..),
@@ -23,6 +25,9 @@ color_to_css,
 parse_color,
 parse_length,
 parse_box_shadow,
+parse_linear_gradient,
+parse_css_url,
+compact_stylesheet,
 parse_calc,
 eval_calc,
 parse_position,
@@ -54,6 +59,18 @@ struct BoxShadow
   blur: Float
   spread: Float
   color: Color
+end
+
+## One stop inside a CSS `linear-gradient(...)` with normalized offset in `0.0..1.0`.
+struct GradientStop
+  pos: Float
+  color: Color
+end
+
+## Parsed CSS `linear-gradient(...)` expression.
+struct LinearGradient
+  angle_deg: Float
+  stops: List(GradientStop)
 end
 
 ## Arithmetic operator inside CSS `calc(...)`.
@@ -1035,6 +1052,141 @@ fn parse_z_index(raw: Text) : Option(Option(Int))
   end
 end
 
+fn parse_gradient_angle(raw: Text) : Option(Float)
+  t = raw.trim.ascii_lowercase.words.join(" ")
+  case t
+    "to top": Some(0.0)
+    "to right": Some(90.0)
+    "to bottom": Some(180.0)
+    "to left": Some(270.0)
+    "to top right" | "to right top": Some(45.0)
+    "to bottom right" | "to right bottom": Some(135.0)
+    "to bottom left" | "to left bottom": Some(225.0)
+    "to top left" | "to left top": Some(315.0)
+    _:
+      if t.ends_with?("deg")
+        parse_float_lenient(slice_text(t.bytes, 0, t.bytes.size - 3))
+      else if t.ends_with?("turn")
+        v = try parse_float_lenient(slice_text(t.bytes, 0, t.bytes.size - 4))
+        Some(v * 360.0)
+      else if t.ends_with?("rad")
+        v = try parse_float_lenient(slice_text(t.bytes, 0, t.bytes.size - 3))
+        Some(v * 57.2957795)
+      else
+        None
+      end
+  end
+end
+
+fn clamp01(v: Float) : Float
+  if v < 0.0: 0.0 else if v > 1.0: 1.0 else: v
+end
+
+## Parses a CSS `linear-gradient(...)` expression into angle and normalized color stops.
+fn parse_linear_gradient(raw: Text) : Option(LinearGradient)
+  return None if not raw.contains?("(")
+  t = raw.trim
+  low = t.ascii_lowercase
+  return None if not low.starts_with?("linear-gradient(") or not t.ends_with?(")")
+  inner = slice_text(t.bytes, 16, t.bytes.size - 1).trim
+  return None if inner.empty?
+  args = split_top_level(inner, 44).map(fn(a) a.trim end).filter(fn(a) not a.empty? end)
+  return None if args.size < 2
+
+  first_arg = args.first or ""
+  (angle, stop_args) = case parse_gradient_angle(first_arg)
+    Some(ang): (ang, args.drop(1))
+    None: (180.0, args)
+  end
+  return None if stop_args.size < 2
+
+  var parsed_raw = []
+  for sa in stop_args
+    toks = split_ws_top_level(sa)
+    return None if toks.empty?
+    col = try parse_color(toks.get(0) or "")
+    pos_opt = if toks.size >= 2
+      p_tok = (toks.get(1) or "").trim.ascii_lowercase
+      if p_tok.ends_with?("%")
+        p_num = try parse_float_lenient(slice_text(p_tok.bytes, 0, p_tok.bytes.size - 1))
+        Some(clamp01(p_num / 100.0))
+      else if p_tok == "0"
+        Some(0.0)
+      else
+        None
+      end
+    else
+      None
+    end
+    parsed_raw = parsed_raw.append((col, pos_opt))
+  end
+
+  n = parsed_raw.size
+  var positions = parsed_raw.map(fn(x) x.1 end)
+  if (positions.get(0) or None) is None
+    positions = positions.set(0, Some(0.0)) or stop "grad p0"
+  end
+  if (positions.get(n - 1) or None) is None
+    positions = positions.set(n - 1, Some(1.0)) or stop "grad pn"
+  end
+
+  var filled = []
+  var i = 0
+  while i < n
+    case positions.get(i) or None
+      Some(p):
+        filled = filled.append(p)
+        i += 1
+      None:
+        prev_p = filled.last or 0.0
+        var j = i + 1
+        while j < n and (positions.get(j) or None) is None
+          j += 1
+        end
+        next_p = case positions.get(j) or None
+          Some(np): np
+          None: 1.0
+        end
+        span = (j - i + 1).to_float
+        var k = 0
+        while i + k < j
+          frac = (k + 1).to_float / span
+          filled = filled.append(prev_p + (next_p - prev_p) * frac)
+          k += 1
+        end
+        i = j
+    end
+  end
+
+  var stops = []
+  var si = 0
+  while si < n
+    (col, _) = parsed_raw.get(si) or (rgb(0, 0, 0), None)
+    p = filled.get(si) or 0.0
+    stops = stops.append(GradientStop(pos: p, color: col))
+    si += 1
+  end
+  Some(LinearGradient(angle_deg: angle, stops: stops))
+end
+
+## Parses a CSS `url(...)` value into the unquoted inner URL string.
+fn parse_css_url(raw: Text) : Option(Text)
+  return None if not raw.contains?("(")
+  t = raw.trim
+  low = t.ascii_lowercase
+  return None if not low.starts_with?("url(") or not t.ends_with?(")")
+  var inner = slice_text(t.bytes, 4, t.bytes.size - 1).trim
+  return None if inner.empty?
+  if (inner.starts_with?("\"") and inner.ends_with?("\"")) or (
+    inner.starts_with?("'") and inner.ends_with?("'")
+  )
+    if inner.bytes.size >= 2
+      inner = slice_text(inner.bytes, 1, inner.bytes.size - 1).trim
+    end
+  end
+  if inner.empty? or inner.ascii_lowercase == "none": None else: Some(inner)
+end
+
 ## Returns default CSS Grid placement (`auto`, span 1).
 fn default_grid_placement() : GridPlacement
   GridPlacement(start: None, end_line: None, span: 1)
@@ -1349,13 +1501,27 @@ fn parse_grid_tracks(raw: Text) : List(GridTrack)
   out
 end
 
+simple_supported_pseudos = [
+  "root",
+  "first-child",
+  "last-child",
+  "only-child",
+  "empty",
+  "link",
+  "any-link",
+  "checked",
+  "disabled"
+]
+  .to_set
+
 fn supported_pseudo?(p: Text) : Bool
-  case p
-    "root" | "first-child" | "last-child" | "only-child" | "empty" | "link" | "any-link" | "checked" | "disabled": true
-    _: p.starts_with?("nth-child(") or
+  if p.contains?("(")
+    p.starts_with?("nth-child(") or
       p.starts_with?("not(") or
       p.starts_with?("is(") or
       p.starts_with?("where(")
+  else
+    simple_supported_pseudos.has?(p)
   end
 end
 
@@ -1372,57 +1538,148 @@ fn selector_possible_in_doc?(
 ) : Bool
   last_idx = sel.parts.size - 1
   for (idx, (_, s)) in sel.parts.enumerate
-    if s.pseudo_element?
-      return false if idx != last_idx
-      case s.pseudo_elem
-        Some(pe) if supported_pseudo_elem?(pe): Unit
-        Some(_) | None: return false
-      end
-    end
-    for p in s.pseudos
-      return false if not supported_pseudo?(p)
-    end
-    if s.id is Some(id_name)
-      return false if not present_ids.has?(id_name)
-    end
-    case s.tag
-      Some(t) if t != "*": return false if not present_tags.has?(t)
-      Some(_): Unit
-      None: Unit
-    end
-    for cls in s.classes
-      return false if not present_classes.has?(cls)
-    end
-    for a in s.attrs
-      return false if not present_attrs.has?(a.name)
+    case s
+      SimpleSelector(
+        tag: s_tag,
+        id: s_id,
+        classes: s_classes,
+        attrs: s_attrs,
+        pseudos: s_pseudos,
+        pseudo_element?: s_pe?,
+        pseudo_elem: s_pe_name
+      ):
+        if s_pe?
+          return false if idx != last_idx
+          case s_pe_name
+            Some(pe) if supported_pseudo_elem?(pe): Unit
+            Some(_) | None: return false
+          end
+        end
+        for p in s_pseudos
+          return false if not supported_pseudo?(p)
+        end
+        if s_id is Some(id_name)
+          return false if not present_ids.has?(id_name)
+        end
+        case s_tag
+          Some(t) if t != "*": return false if not present_tags.has?(t)
+          Some(_): Unit
+          None: Unit
+        end
+        for cls in s_classes
+          return false if not present_classes.has?(cls)
+        end
+        for a in s_attrs
+          return false if not present_attrs.has?(a.name)
+        end
     end
   end
   true
 end
 
-fn supported_box_prop?(prop: Text) : Bool
-  case prop
-    "display" | "color" | "background-color" | "background" | "box-sizing" | "width" | "height" | "min-width" | "max-width" | "min-height" | "max-height" | "overflow" | "overflow-x" | "overflow-y" | "box-shadow": true
-    "margin" | "margin-top" | "margin-right" | "margin-bottom" | "margin-left" | "margin-inline" | "margin-block" | "margin-block-start" | "margin-block-end" | "margin-inline-start" | "margin-inline-end": true
-    "padding" | "padding-top" | "padding-right" | "padding-bottom" | "padding-left" | "padding-inline" | "padding-block" | "padding-block-start" | "padding-block-end" | "padding-inline-start" | "padding-inline-end": true
-    "border" | "border-top" | "border-right" | "border-bottom" | "border-left" | "border-color" | "border-width" | "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width" | "border-radius": true
-    _: false
-  end
-end
+supported_non_content_props = [
+  "display",
+  "color",
+  "background-color",
+  "background",
+  "background-image",
+  "box-sizing",
+  "width",
+  "height",
+  "min-width",
+  "max-width",
+  "min-height",
+  "max-height",
+  "overflow",
+  "overflow-x",
+  "overflow-y",
+  "box-shadow",
+  "margin",
+  "margin-top",
+  "margin-right",
+  "margin-bottom",
+  "margin-left",
+  "margin-inline",
+  "margin-block",
+  "margin-block-start",
+  "margin-block-end",
+  "margin-inline-start",
+  "margin-inline-end",
+  "padding",
+  "padding-top",
+  "padding-right",
+  "padding-bottom",
+  "padding-left",
+  "padding-inline",
+  "padding-block",
+  "padding-block-start",
+  "padding-block-end",
+  "padding-inline-start",
+  "padding-inline-end",
+  "border",
+  "border-top",
+  "border-right",
+  "border-bottom",
+  "border-left",
+  "border-color",
+  "border-width",
+  "border-top-width",
+  "border-right-width",
+  "border-bottom-width",
+  "border-left-width",
+  "border-radius",
+  "font-size",
+  "line-height",
+  "font-weight",
+  "font-style",
+  "font-family",
+  "text-decoration",
+  "text-decoration-line",
+  "text-align",
+  "text-transform",
+  "text-overflow",
+  "flex-direction",
+  "justify-content",
+  "align-items",
+  "flex-grow",
+  "flex-shrink",
+  "flex",
+  "flex-wrap",
+  "opacity",
+  "white-space",
+  "visibility",
+  "float",
+  "clear",
+  "gap",
+  "grid-gap",
+  "row-gap",
+  "grid-row-gap",
+  "column-gap",
+  "grid-column-gap",
+  "grid-template-columns",
+  "grid-template-rows",
+  "grid-column",
+  "grid-column-start",
+  "grid-column-end",
+  "grid-row",
+  "grid-row-start",
+  "grid-row-end",
+  "position",
+  "top",
+  "right",
+  "bottom",
+  "left",
+  "inset",
+  "inset-inline",
+  "inset-block",
+  "z-index"
+]
+  .to_set
 
-fn supported_layout_text_prop?(prop: Text) : Bool
-  case prop
-    "font-size" | "line-height" | "font-weight" | "font-style" | "font-family" | "text-decoration" | "text-decoration-line" | "text-align" | "text-transform" | "text-overflow": true
-    "flex-direction" | "justify-content" | "align-items" | "flex-grow" | "flex-shrink" | "flex" | "flex-wrap" | "opacity" | "white-space" | "visibility": true
-    "float" | "clear" | "content": true
-    "gap" | "grid-gap" | "row-gap" | "grid-row-gap" | "column-gap" | "grid-column-gap" | "grid-template-columns" | "grid-template-rows" | "grid-column" | "grid-column-start" | "grid-column-end" | "grid-row" | "grid-row-start" | "grid-row-end": true
-    "position" | "top" | "right" | "bottom" | "left" | "inset" | "inset-inline" | "inset-block" | "z-index": true
-    _: false
-  end
-end
+supported_all_props = supported_non_content_props.add("content")
 
 fn supported_property?(prop: Text) : Bool
-  prop.starts_with?("--") or supported_box_prop?(prop) or supported_layout_text_prop?(prop)
+  prop.starts_with?("--") or supported_all_props.has?(prop)
 end
 
 fn find_decl_value_end(bs: Bytes, start: Int, to: Int, allow_braces?: Bool) : (Int, Int, Bool)
@@ -1852,37 +2109,48 @@ fn compute_specificity(parts: List((Option(Combinator), SimpleSelector))) : (Int
   var cls = 0
   var tags = 0
   for (_, s) in parts
-    if s.id is Some(_)
-      ids += 1
-    end
-    if s.pseudo_element?
-      tags += 1
-    end
-    cls += s.classes.size + s.attrs.size
-    for p in s.pseudos
-      if p.starts_with?("where(") and p.ends_with?(")")
-        Unit
-      else if (p.starts_with?("is(") or p.starts_with?("not(")) and p.ends_with?(")")
-        pbs = p.bytes
-        pref_len = if p.starts_with?("is("): 3 else: 4
-        inner = (pbs.slice(pref_len, pbs.size - 1).decode_utf8 or "").trim
-        var best = (0, 0, 0)
-        for isel in parse_selector_list_range(inner.bytes, 0, inner.bytes.size, None)
-          if isel.specificity > best
-            best = isel.specificity
+    case s
+      SimpleSelector(
+        tag: s_tag,
+        id: s_id,
+        classes: s_classes,
+        attrs: s_attrs,
+        pseudos: s_pseudos,
+        pseudo_element?: s_pe?,
+        pseudo_elem: _
+      ):
+        if s_id is Some(_)
+          ids += 1
+        end
+        if s_pe?
+          tags += 1
+        end
+        cls += s_classes.size + s_attrs.size
+        for p in s_pseudos
+          if p.starts_with?("where(") and p.ends_with?(")")
+            Unit
+          else if (p.starts_with?("is(") or p.starts_with?("not(")) and p.ends_with?(")")
+            pbs = p.bytes
+            pref_len = if p.starts_with?("is("): 3 else: 4
+            inner = (pbs.slice(pref_len, pbs.size - 1).decode_utf8 or "").trim
+            var best = (0, 0, 0)
+            for isel in parse_selector_list_range(inner.bytes, 0, inner.bytes.size, None)
+              if isel.specificity > best
+                best = isel.specificity
+              end
+            end
+            ids += best.0
+            cls += best.1
+            tags += best.2
+          else
+            cls += 1
           end
         end
-        ids += best.0
-        cls += best.1
-        tags += best.2
-      else
-        cls += 1
-      end
-    end
-    case s.tag
-      Some(t) if t != "*": tags += 1
-      Some(_): Unit
-      None: Unit
+        case s_tag
+          Some(t) if t != "*": tags += 1
+          Some(_): Unit
+          None: Unit
+        end
     end
   end
   (ids, cls, tags)
@@ -2097,22 +2365,26 @@ end
 
 fn keep_pruned_rule?(sels: List(ComplexSelector), decls: List(Declaration)) : Bool
   return false if decls.empty? or sels.empty?
-  all_pseudo? = sels.all?(fn(s)
+  var all_pseudo? = true
+  for s in sels
     case s.parts.last
-      Some((_, last_s)): last_s.pseudo_element?
-      None: false
+      Some((_, last_s)) if last_s.pseudo_element?: Unit
+      Some(_) | None:
+        all_pseudo? = false
+        break
     end
-  end)
+  end
   return true if not all_pseudo?
-  decls.any?(fn(d)
-    if d.property != "content"
-      false
-    else
+  for d in decls
+    if d.property == "content"
       v = d.value.trim
       low = v.ascii_lowercase
-      not v.empty? and v != "\"\"" and v != "''" and low != "normal" and low != "none"
+      if not v.empty? and v != "\"\"" and v != "''" and low != "normal" and low != "none"
+        return true
+      end
     end
-  end)
+  end
+  false
 end
 
 fn parse_rules_range(
@@ -2213,11 +2485,15 @@ fn parse_rules_range(
 end
 
 fn braces_plain?(css: Text) : Bool
-  return false if css.contains?("\\\"") or css.contains?("\\'")
   if not css.contains?("\"") and not css.contains?("'")
     return true
   end
-  dq = css.split("\"")
+  qclean = if css.contains?("\\")
+    css.replace("\\\\", "").replace("\\\"", "").replace("\\'", "")
+  else
+    css
+  end
+  dq = qclean.split("\"")
   last_dq = dq.size - 1
   var in_dq = false
   var in_sq = false
@@ -2295,17 +2571,13 @@ fn parse_selector_list_fast(
   for part in raw.split(",")
     s = part.trim
     continue if s.empty?
-    if doc_filter is Some((ptags, _, pids, _))
+    if doc_filter is Some((ptags, pcls, pids, _))
       if not s.contains?(" ") and
         not s.contains?(":") and
         not s.contains?(">") and
         not s.contains?("+") and
         not s.contains?("~")
         if s.starts_with?(".") and not s.contains?("#")
-          (_, pcls, _, _) = case doc_filter
-            Some(df): df
-            None: (Set.empty, Set.empty, Set.empty, Set.empty)
-          end
           cparts = s.split(".")
           if cparts.size == 2
             cls = cparts.get(1) or ""
@@ -2332,12 +2604,52 @@ fn parse_selector_list_fast(
               )
               continue
             end
+          else if cparts.size > 2
+            var miss? = false
+            for c in cparts.drop(1)
+              if not c.empty? and not pcls.has?(c)
+                miss? = true
+                break
+              end
+            end
+            continue if miss?
           end
         else if s.starts_with?("#") and not s.contains?(".")
           id_s = slice_text(s.bytes, 1, s.bytes.size)
           continue if not pids.has?(id_s)
-        else if not s.contains?(".") and not s.contains?("#") and s != "*"
-          continue if not ptags.has?(s.ascii_lowercase)
+        else if not s.contains?("#")
+          if s.contains?(".")
+            cparts = s.split(".")
+            t0 = (cparts.get(0) or "").ascii_lowercase
+            continue if not t0.empty? and t0 != "*" and not ptags.has?(t0)
+            var miss? = false
+            for c in cparts.drop(1)
+              if not c.empty? and not pcls.has?(c)
+                miss? = true
+                break
+              end
+            end
+            continue if miss?
+          else if s != "*"
+            continue if not ptags.has?(s.ascii_lowercase)
+          end
+        end
+      else if not s.contains?(":") and
+        not s.contains?(">") and
+        not s.contains?("+") and
+        not s.contains?("~") and
+        not s.contains?("#") and
+        s.starts_with?(".")
+        first_tok = s.words.first or ""
+        if first_tok.starts_with?(".")
+          var cls_miss? = false
+          for c in first_tok.split(".").drop(1)
+            if not c.empty? and not pcls.has?(c)
+              cls_miss? = true
+              break
+            end
+          end
+          continue if cls_miss?
         end
       end
     end
@@ -2350,7 +2662,7 @@ fn parse_selector_list_fast(
 end
 
 fn parse_declarations_fast(raw: Text, filter_supported?: Bool) : List(Declaration)
-  if raw.contains?("{") or raw.contains?("(") or raw.contains?("\"") or raw.contains?("'")
+  if raw.contains?("{") or raw.contains?("\"") or raw.contains?("'")
     bs = raw.bytes
     return parse_declarations_range(bs, 0, bs.size, filter_supported?)
   end
@@ -2459,6 +2771,401 @@ fn parse_rules_fast(
     end
   end
   rules
+end
+
+fn sel_has_unsupported_dynamic_pseudo?(sel_raw: Text) : Bool
+  low = sel_raw.ascii_lowercase
+  return false if not low.contains?(":")
+  low.contains?(":hover") or
+    low.contains?(":focus") or
+    low.contains?(":active") or
+    low.contains?(":visited") or
+    low.contains?("::placeholder") or
+    low.contains?("::selection") or
+    low.contains?("::-webkit-") or
+    low.contains?("::-moz-")
+end
+
+fn compact_decls_range(bs: Bytes, from: Int, to: Int, keep_content?: Bool) : List(Text)
+  var out = []
+  var i = from
+  while i < to
+    while i < to
+      b = (bs.get(i) or 0).to_int
+      break if not (ws_byte?(b) or b == 59)
+      i += 1
+    end
+    break if i >= to
+
+    prop_start = i
+    var colon_idx = -1
+    var hit_brace = false
+    var hit_semi = false
+    var quote = 0
+    while i < to
+      b = (bs.get(i) or 0).to_int
+      if quote != 0
+        if b == 92 and i + 1 < to
+          i += 2
+          continue
+        end
+        if b == quote
+          quote = 0
+        end
+      else if b == 34 or b == 39
+        quote = b
+      else if b == 123
+        close_idx = find_matching_brace(bs, i, to)
+        i = if close_idx < to: close_idx + 1 else: to
+        hit_brace = true
+        break
+      else if b == 59
+        hit_semi = true
+        i += 1
+        break
+      else if b == 58 and colon_idx < 0
+        colon_idx = i
+      end
+      i += 1
+    end
+    continue if hit_brace
+    if colon_idx < 0
+      if not hit_semi
+        break
+      end
+      continue
+    end
+    raw_prop = slice_text(bs, prop_start, colon_idx).trim
+    continue if raw_prop.empty?
+    is_custom? = raw_prop.starts_with?("--")
+    prop = if is_custom?: raw_prop else: raw_prop.ascii_lowercase
+    keep? = if is_custom?
+      true
+    else if prop == "content"
+      keep_content?
+    else
+      supported_non_content_props.has?(prop)
+    end
+    continue if not keep?
+
+    val_end = if hit_semi: i - 1 else: to
+    val = slice_text(bs, colon_idx + 1, val_end).trim
+    if not val.empty?
+      out = out.append("#{prop}:#{val}")
+    end
+  end
+  out
+end
+
+fn decl_has_useful_content?(decls: List(Text)) : Bool
+  for d in decls
+    if d.starts_with?("content:")
+      bs = d.bytes
+      v = slice_text(bs, 8, bs.size).trim
+      low = v.ascii_lowercase
+      if not v.empty? and v != "\"\"" and v != "''" and low != "none" and low != "normal"
+        return true
+      end
+    end
+  end
+  false
+end
+
+fn compact_rules_range(bs: Bytes, from: Int, to: Int, acc: List(Text)) : List(Text)
+  var out = acc
+  var i = from
+  while i < to
+    while i < to
+      wb = (bs.get(i) or 0).to_int
+      if ws_byte?(wb) or wb == 125
+        i += 1
+      else
+        break
+      end
+    end
+    break if i >= to
+    start = i
+    var quote = 0
+    var hit_brace = false
+    var hit_semi = false
+    while i < to
+      b = (bs.get(i) or 0).to_int
+      if quote != 0
+        if b == 92 and i + 1 < to
+          i += 2
+          continue
+        end
+        if b == quote
+          quote = 0
+        end
+      else if b == 34 or b == 39
+        quote = b
+      else if b == 123
+        hit_brace = true
+        break
+      else if b == 59
+        hit_semi = true
+        break
+      end
+      i += 1
+    end
+    if hit_semi
+      i += 1
+      continue
+    end
+    break if not hit_brace
+    var ps = start
+    var pe = i
+    while ps < pe and ws_byte?((bs.get(ps) or 0).to_int)
+      ps += 1
+    end
+    while pe > ps and ws_byte?((bs.get(pe - 1) or 0).to_int)
+      pe -= 1
+    end
+
+    close_idx = find_matching_brace(bs, i, to)
+    body_start = i + 1
+    body_end = close_idx
+    i = if close_idx < to: close_idx + 1 else: to
+
+    continue if ps >= pe
+    if (bs.get(ps) or 0).to_int == 64
+      prelude = slice_text(bs, ps, pe).trim
+      low_p = prelude.ascii_lowercase
+      if low_p.starts_with?("@media")
+        if not (
+          low_p.contains?("print") and not low_p.contains?("screen") and not low_p.contains?("all")
+        ) and
+          not (
+            low_p.contains?("prefers-color-scheme") and
+              low_p.contains?("dark") and
+              not low_p.contains?("light")
+          )
+          inner_parts = compact_rules_range(bs, body_start, body_end, [])
+          if not inner_parts.empty?
+            out = out.append("#{prelude}{#{inner_parts.join("")}}")
+          end
+        end
+      else if low_p.starts_with?("@layer") or low_p.starts_with?("@supports")
+        out = compact_rules_range(bs, body_start, body_end, out)
+      end
+      continue
+    end
+
+    sel_raw = slice_text(bs, ps, pe)
+    var kept_sels = []
+    var keep_content? = false
+    var all_pseudo? = true
+    for s in split_top_level(sel_raw, 44)
+      ts = s.trim
+      continue if ts.empty?
+      continue if sel_has_unsupported_dynamic_pseudo?(ts)
+      low_s = ts.ascii_lowercase
+      if low_s.contains?(":before") or low_s.contains?(":after")
+        keep_content? = true
+      else
+        all_pseudo? = false
+      end
+      kept_sels = kept_sels.append(ts)
+    end
+    continue if kept_sels.empty?
+    kept_decls = compact_decls_range(bs, body_start, body_end, keep_content?)
+    if not kept_decls.empty? and (not all_pseudo? or decl_has_useful_content?(kept_decls))
+      out = out.append("#{kept_sels.join(",")}{#{kept_decls.join(";")}}")
+    end
+  end
+  out
+end
+
+fn compact_decls_fast(raw: Text, keep_content?: Bool) : List(Text)
+  if raw.contains?("{") or raw.contains?("\"") or raw.contains?("'")
+    bs = raw.bytes
+    return compact_decls_range(bs, 0, bs.size, keep_content?)
+  end
+  var out = []
+  for item in raw.split(";")
+    t = item.trim
+    continue if t.empty? or not t.contains?(":")
+    parts = t.split(":")
+    raw_prop = (parts.first or "").trim
+    continue if raw_prop.empty?
+    is_custom? = raw_prop.starts_with?("--")
+    prop = if is_custom?: raw_prop else: raw_prop.ascii_lowercase
+    keep? = if is_custom?
+      true
+    else if prop == "content"
+      keep_content?
+    else
+      supported_non_content_props.has?(prop)
+    end
+    continue if not keep?
+    val = if parts.size == 2
+      (parts.get(1) or "").trim
+    else
+      parts.drop(1).join(":").trim
+    end
+    if not val.empty?
+      out = out.append("#{prop}:#{val}")
+    end
+  end
+  out
+end
+
+fn compact_sel_list(sel_raw: Text) : (List(Text), Bool, Bool)
+  var kept_sels = []
+  var keep_content? = false
+  var all_pseudo? = true
+  raw_list = if sel_raw.contains?("(") or
+    sel_raw.contains?("[") or
+    sel_raw.contains?("\"") or
+    sel_raw.contains?("'")
+    split_top_level(sel_raw, 44)
+  else
+    sel_raw.split(",")
+  end
+  for s in raw_list
+    ts = s.trim
+    continue if ts.empty?
+    continue if sel_has_unsupported_dynamic_pseudo?(ts)
+    if ts.contains?(":")
+      low_s = ts.ascii_lowercase
+      if low_s.contains?(":before") or low_s.contains?(":after")
+        keep_content? = true
+      else
+        all_pseudo? = false
+      end
+    else
+      all_pseudo? = false
+    end
+    kept_sels = kept_sels.append(ts)
+  end
+  (kept_sels, keep_content?, all_pseudo? and not kept_sels.empty?)
+end
+
+fn compact_rules_fast(clean: Text) : Text
+  var out = []
+  var stack = []
+  var cur_sels = ""
+  var cur_keep_c? = false
+  var cur_all_pseudo? = false
+  var cur_decls = []
+  open_parts = clean.split("{")
+  last_open_idx = open_parts.size - 1
+  for (oidx, part) in open_parts.enumerate
+    segs = part.split("}")
+    last_seg_idx = segs.size - 1
+    for (sidx, seg) in segs.enumerate
+      if sidx < last_seg_idx
+        if not stack.empty?
+          top = stack.last or 0
+          stack = stack.take(stack.size - 1)
+          if top == 2
+            if not seg.trim.empty?
+              cur_decls = cur_decls.concat(compact_decls_fast(seg, cur_keep_c?))
+            end
+            if not cur_decls.empty? and
+              not cur_sels.empty? and (not cur_all_pseudo? or decl_has_useful_content?(cur_decls))
+              out = out.append("#{cur_sels}{#{cur_decls.join(";")}}")
+            end
+            cur_sels = ""
+            cur_keep_c? = false
+            cur_all_pseudo? = false
+            cur_decls = []
+          else if top == 4
+            out = out.append("}")
+          end
+        end
+      else if oidx < last_open_idx
+        top = if stack.empty?: 1 else: (stack.last or 0)
+        if top == 1
+          prelude = strip_prelude_semis(seg)
+          if prelude.starts_with?("@")
+            low_p = prelude.ascii_lowercase
+            if low_p.starts_with?("@media")
+              if not (
+                low_p.contains?("print") and
+                  not low_p.contains?("screen") and
+                  not low_p.contains?("all")
+              ) and
+                not (
+                  low_p.contains?("prefers-color-scheme") and
+                    low_p.contains?("dark") and
+                    not low_p.contains?("light")
+                )
+                out = out.append("#{prelude}{")
+                stack = stack.append(4)
+              else
+                stack = stack.append(0)
+              end
+            else if low_p.starts_with?("@layer") or low_p.starts_with?("@supports")
+              stack = stack.append(1)
+            else
+              stack = stack.append(0)
+            end
+          else if prelude.empty?
+            stack = stack.append(3)
+          else
+            (ks, kc?, ap?) = compact_sel_list(prelude)
+            if ks.empty?
+              stack = stack.append(3)
+            else
+              cur_sels = ks.join(",")
+              cur_keep_c? = kc?
+              cur_all_pseudo? = ap?
+              cur_decls = []
+              stack = stack.append(2)
+            end
+          end
+        else if top == 4
+          prelude = strip_prelude_semis(seg)
+          if prelude.starts_with?("@")
+            low_p = prelude.ascii_lowercase
+            if low_p.starts_with?("@layer") or low_p.starts_with?("@supports")
+              stack = stack.append(1)
+            else
+              stack = stack.append(0)
+            end
+          else if prelude.empty?
+            stack = stack.append(3)
+          else
+            (ks, kc?, ap?) = compact_sel_list(prelude)
+            if ks.empty?
+              stack = stack.append(3)
+            else
+              cur_sels = ks.join(",")
+              cur_keep_c? = kc?
+              cur_all_pseudo? = ap?
+              cur_decls = []
+              stack = stack.append(2)
+            end
+          end
+        else if top == 2
+          if seg.contains?(";")
+            semi_parts = seg.split(";")
+            before_nested = semi_parts.take(semi_parts.size - 1).join(";")
+            if not before_nested.trim.empty?
+              cur_decls = cur_decls.concat(compact_decls_fast(before_nested, cur_keep_c?))
+            end
+          end
+          stack = stack.append(0)
+        else
+          stack = stack.append(0)
+        end
+      end
+    end
+  end
+  out.join("")
+end
+
+## Compacts a raw external CSS stylesheet by stripping comments, print/@keyframes/@font-face blocks, dynamic pseudo selectors, and unsupported properties.
+fn compact_stylesheet(raw_css: Text, viewport_w: Float) : Text
+  _ = viewport_w
+  clean = strip_comments(raw_css)
+  if braces_plain?(clean)
+    return compact_rules_fast(clean)
+  end
+  bs = clean.bytes
+  compact_rules_range(bs, 0, bs.size, []).join("")
 end
 
 ## Parses a CSS stylesheet for a default `1280px` desktop viewport.
@@ -2607,4 +3314,48 @@ test "CSS parser unwraps @layer/@supports, rem media queries, escaped selectors,
   r_bf = v04_pruned.rules.get(0) or stop "bf"
   s_bf = (r_bf.selectors.first or stop "sbf").parts.first.map(fn(p) p.1 end) or stop "sf"
   assert s_bf.pseudo_element? and s_bf.pseudo_elem == Some("before")
+end
+
+test "CSS parses linear-gradient, url(), and compacts stylesheets safely"
+  g1 = parse_linear_gradient("linear-gradient(135deg, #0f172a, #0369a1 80%)") or stop "g1"
+  assert g1.angle_deg == 135.0
+  assert g1.stops.size == 2
+  assert (g1.stops.get(0) or stop "s0").pos == 0.0
+  assert (g1.stops.get(1) or stop "s1").pos == 0.8
+
+  g2 = parse_linear_gradient("linear-gradient(to right, rgba(255, 0, 0, 0.5), blue, white)") or
+    stop "g2"
+  assert g2.angle_deg == 90.0
+  assert g2.stops.size == 3
+  assert (g2.stops.get(1) or stop "s1").pos == 0.5
+  assert (g2.stops.get(2) or stop "s2").pos == 1.0
+
+  assert parse_css_url("url('/assets/hero.png')") == Some("/assets/hero.png")
+  assert parse_css_url("URL(\"https://example.org/a.svg\")") == Some("https://example.org/a.svg")
+
+  raw = """
+    /* giant comment to strip */
+    @import url('/reset.css');
+    @font-face { font-family: Custom; src: url('/font.woff2'); }
+    @keyframes spin { from { opacity: 0; } to { opacity: 1; } }
+    @media print { .noprint { display: none; } }
+    .btn { color: #fff; cursor: pointer; pointer-events: none; background-image: linear-gradient(to bottom, #1e293b, #0284c7); }
+    .btn:hover, .btn:focus { color: #ff0; }
+    .tag::before { content: "["; color: #64748b; }
+    @media (max-width: 600px) { .stack { flex-direction: column; transition: all 0.2s; } }
+    """
+  compacted = compact_stylesheet(raw, 1100.0)
+  assert not compacted.contains?("giant comment")
+  assert not compacted.contains?("@font-face")
+  assert not compacted.contains?("@keyframes")
+  assert not compacted.contains?("@media print")
+  assert not compacted.contains?("cursor")
+  assert not compacted.contains?(":hover")
+  assert compacted.contains?("background-image:linear-gradient")
+  assert compacted.contains?("content:\"[\"")
+  assert compacted.contains?("@media (max-width: 600px)")
+
+  # Compacted stylesheet parses cleanly across both desktop and mobile viewports
+  assert parse_stylesheet_for_width(compacted, 1100.0).rules.size == 2
+  assert parse_stylesheet_for_width(compacted, 390.0).rules.size == 3
 end

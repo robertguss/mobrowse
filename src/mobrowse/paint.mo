@@ -8,10 +8,12 @@ DisplayList(..),
 DisplayListDiff(..),
 paint,
 paint_with_images,
+paint_with_state,
 hit_test,
 diff_display_lists,
 to_svg,
-to_plain_text
+to_plain_text,
+to_plain_text_with_details
 use Mobrowse.Css
 use Mobrowse.Dom
 use Mobrowse.Jpeg
@@ -29,6 +31,15 @@ end
 ## Low-level 2D drawing instruction emitted by the MoBrowse layout engine.
 enum PaintCmd
   FillRect(x: Float, y: Float, w: Float, h: Float, color: Text, radius: Float)
+  FillLinearGradient(
+    x: Float,
+    y: Float,
+    w: Float,
+    h: Float,
+    radius: Float,
+    angle_deg: Float,
+    stops: List((Float, Text))
+  )
   StrokeRect(x: Float, y: Float, w: Float, h: Float, color: Text, line_width: Float, radius: Float)
   DrawText(
     x: Float,
@@ -84,6 +95,7 @@ enum HitKind
   HitInput(name: Text, input_type: Text, value: Text, placeholder: Text)
   HitCheckbox(name: Text, value: Text, checked?: Bool)
   HitSubmit(form_node_id: Int, name: Text, value: Text)
+  HitToggleDetails(details_node_id: Int, open?: Bool)
 end
 
 ## Interactive clickable rectangle mapped back to a DOM node.
@@ -172,21 +184,18 @@ fn root_canvas_bg(doc: Dom.Document, styles: Style.StyleTree) : Text
   "#ffffff"
 end
 
-fn paint_borders(bb: Layout.Rect, st: Style.ComputedStyle, cmds: List(PaintCmd)) : List(PaintCmd)
-  bw = st.border_width
+fn paint_borders(
+  bb: Layout.Rect,
+  bw: Style.Edges,
+  brd_c: Css.Color,
+  brd_r: Float,
+  cmds: List(PaintCmd)
+) : List(PaintCmd)
   return cmds if bw.top <= 0.0 and bw.right <= 0.0 and bw.bottom <= 0.0 and bw.left <= 0.0
-  col = Css.color_to_css(st.border_color)
+  col = Css.color_to_css(brd_c)
   if bw.top == bw.right and bw.right == bw.bottom and bw.bottom == bw.left and bw.top > 0.0
     return cmds.append(
-      StrokeRect(
-        x: bb.x,
-        y: bb.y,
-        w: bb.w,
-        h: bb.h,
-        color: col,
-        line_width: bw.top,
-        radius: st.border_radius
-      )
+      StrokeRect(x: bb.x, y: bb.y, w: bb.w, h: bb.h, color: col, line_width: bw.top, radius: brd_r)
     )
   end
   var out = cmds
@@ -302,17 +311,117 @@ fn resolve_inline_image(src: Text, images: Map(Text, LoadedImage)) : Option(Load
   None
 end
 
+fn grad_to_cmd(bb: Layout.Rect, radius: Float, grad: Css.LinearGradient) : PaintCmd
+  stops = grad.stops.map(fn(s) (s.pos, Css.color_to_css(s.color)) end)
+  FillLinearGradient(
+    x: bb.x,
+    y: bb.y,
+    w: bb.w,
+    h: bb.h,
+    radius: radius,
+    angle_deg: grad.angle_deg,
+    stops: stops
+  )
+end
+
+fn unpack_paint_style(st: Style.ComputedStyle) : (
+  (Style.Display, Css.Color, Option(Css.Color), Option(Css.LinearGradient), Option(Text)),
+  (Css.Color, Style.Edges, Float, Option(Css.BoxShadow)),
+  (Float, Bool, Bool, Bool, Bool, Bool)
+)
+  case st
+    Style.ComputedStyle(
+      display: d,
+      color: col,
+      bg_color: bg_c,
+      bg_gradient: bg_g,
+      bg_image_url: bg_u,
+      border_color: brd_c,
+      border_width: brd_w,
+      border_radius: brd_r,
+      margin: _,
+      margin_left_auto?: _,
+      margin_right_auto?: _,
+      padding: _,
+      width: _,
+      height: _,
+      min_width: _,
+      max_width: _,
+      min_height: _,
+      max_height: _,
+      overflow_hidden?: _,
+      font_size: fs,
+      line_height: _,
+      bold?: bo,
+      italic?: it,
+      underline?: un,
+      monospace?: mo,
+      text_align: _,
+      box_sizing: _,
+      flex_dir: _,
+      justify_content: _,
+      align_items: _,
+      flex_wrap?: _,
+      gap: _,
+      row_gap: _,
+      column_gap: _,
+      flex_grow: _,
+      flex_shrink: _,
+      box_shadow: sh,
+      grid_template_columns: _,
+      grid_template_rows: _,
+      grid_column: _,
+      grid_row: _,
+      position: _,
+      top: _,
+      right: _,
+      bottom: _,
+      left: _,
+      z_index: _,
+      opacity: _,
+      white_space_pre?: _,
+      white_space_nowrap?: _,
+      text_transform: _,
+      text_overflow_ellipsis?: _,
+      float_mode: _,
+      clear_mode: _,
+      before_content: _,
+      after_content: _,
+      visibility_hidden?: vh,
+      custom_props: _
+    ): ((d, col, bg_c, bg_g, bg_u), (brd_c, brd_w, brd_r, sh), (fs, bo, it, un, mo, vh))
+  end
+end
+
 fn emit_box_self(
   doc: Dom.Document,
-  styles: Style.StyleTree,
+  _styles: Style.StyleTree,
   node_links: List(Option((Int, Text))),
   images: Map(Text, LoadedImage),
-  lb: Layout.LayoutBox
+  open_details: Set(Int),
+  lb: Layout.LayoutBox,
+  st_vis_hid?: Bool,
+  st_op: Float,
+  st_raw: Style.ComputedStyle
 ) : (List(PaintCmd), List(HitRegion))
-  st = Style.style_of(styles, lb.node_id)
-  if st.visibility_hidden? or st.opacity <= 0.0
+  if st_vis_hid? or st_op <= 0.0
     return ([], [])
   end
+  (u_a, u_b, u_c) = unpack_paint_style(st_raw)
+  disp = u_a.0
+  col_v = u_a.1
+  bg_c = u_a.2
+  bg_g = u_a.3
+  bg_u = u_a.4
+  brd_c = u_b.0
+  brd_w = u_b.1
+  brd_r = u_b.2
+  shadow = u_b.3
+  fs = u_c.0
+  bold? = u_c.1
+  italic? = u_c.2
+  under? = u_c.3
+  mono? = u_c.4
 
   var out_cmds = []
   var out_hits = []
@@ -320,43 +429,74 @@ fn emit_box_self(
 
   case lb.kind
     Layout.BoxText(text: txt):
-      has_inline_chrome? = (
-        st.display == Style.DisplayInline or st.display == Style.DisplayInlineBlock
-      ) and (
-        st.bg_color is Some(_) or
-          st.border_width.top > 0.0 or
-          st.border_width.right > 0.0 or
-          st.border_width.bottom > 0.0 or
-          st.border_width.left > 0.0
+      has_inline_chrome? = (disp == Style.DisplayInline or disp == Style.DisplayInlineBlock) and (
+        bg_c is Some(_) or
+          brd_w.top > 0.0 or
+          brd_w.right > 0.0 or
+          brd_w.bottom > 0.0 or
+          brd_w.left > 0.0
       )
       if has_inline_chrome? and bb.w > 0.0 and bb.h > 0.0
-        if st.bg_color is Some(bg)
+        if bg_c is Some(bg)
           out_cmds = out_cmds.append(
-            FillRect(
-              x: bb.x,
-              y: bb.y,
-              w: bb.w,
-              h: bb.h,
-              color: Css.color_to_css(bg),
-              radius: st.border_radius
-            )
+            FillRect(x: bb.x, y: bb.y, w: bb.w, h: bb.h, color: Css.color_to_css(bg), radius: brd_r)
           )
         end
-        out_cmds = paint_borders(bb, st, out_cmds)
+        if bg_g is Some(grad)
+          out_cmds = out_cmds.append(grad_to_cmd(bb, brd_r, grad))
+        end
+        if bg_u is Some(bg_url)
+          case resolve_inline_image(bg_url.trim, images)
+            Some(ImgRaster(width: iw, height: ih, rgba_b64: b64)): out_cmds = out_cmds.append(
+              DrawImage(
+                x: bb.x,
+                y: bb.y,
+                w: bb.w,
+                h: bb.h,
+                img_w: iw,
+                img_h: ih,
+                rgba_b64: b64,
+                alt: ""
+              )
+            )
+            Some(ImgSvg(xml: xml)):
+              scene = Svg.render_svg_text(xml, bb.x, bb.y, bb.w, bb.h, Css.color_to_css(col_v))
+              out_cmds = svg_primitives_to_cmds(scene.primitives, out_cmds)
+            None: Unit
+          end
+        end
+        if Dom.tag_of(doc, lb.node_id) == Some("summary")
+          if doc.nodes.get(lb.node_id) is Some(sn)
+            if sn.parent is Some(det_id) and Dom.tag_of(doc, det_id) == Some("details")
+              out_hits = out_hits.append(
+                HitRegion(
+                  node_id: lb.node_id,
+                  x: bb.x,
+                  y: bb.y,
+                  w: max_f(bb.w, 24.0),
+                  h: max_f(bb.h, 18.0),
+                  kind: HitToggleDetails(details_node_id: det_id, open?: open_details.has?(det_id)),
+                  label: Dom.inner_text(doc, lb.node_id).trim
+                )
+              )
+            end
+          end
+        end
+        out_cmds = paint_borders(bb, brd_w, brd_c, brd_r, out_cmds)
       end
       if not txt.trim.empty?
-        col = Css.color_to_css(st.color)
+        col = Css.color_to_css(col_v)
         out_cmds = out_cmds.append(
           DrawText(
             x: lb.content.x,
             y: lb.content.y,
             text: txt,
             color: col,
-            font_size: st.font_size,
-            bold?: st.bold?,
-            italic?: st.italic?,
-            monospace?: st.monospace?,
-            underline?: st.underline?
+            font_size: fs,
+            bold?: bold?,
+            italic?: italic?,
+            monospace?: mono?,
+            underline?: under?
           )
         )
         if (node_links.get(lb.node_id) or None) is Some((aid, href))
@@ -382,8 +522,8 @@ fn emit_box_self(
         x: lb.content.x,
         y: lb.content.y,
         text: m,
-        color: Css.color_to_css(st.color),
-        font_size: st.font_size,
+        color: Css.color_to_css(col_v),
+        font_size: fs,
         bold?: false,
         italic?: false,
         monospace?: false,
@@ -396,8 +536,8 @@ fn emit_box_self(
         y1: bb.y,
         x2: bb.x + bb.w,
         y2: bb.y,
-        color: Css.color_to_css(st.border_color),
-        line_width: max_f(st.border_width.top, 1.0)
+        color: Css.color_to_css(brd_c),
+        line_width: max_f(brd_w.top, 1.0)
       )
     )
     Layout.BoxInput(input_type: itype, name: name, value: value, placeholder: ph, checked?: chk):
@@ -439,19 +579,12 @@ fn emit_box_self(
           )
         )
       else
-        bg = case st.bg_color
+        bg = case bg_c
           Some(c): Css.color_to_css(c)
           None: "#ffffff"
         end
         out_cmds = out_cmds.append(
-          FillRect(
-            x: bb.x,
-            y: bb.y,
-            w: bb.w,
-            h: bb.h,
-            color: bg,
-            radius: max_f(st.border_radius, 4.0)
-          )
+          FillRect(x: bb.x, y: bb.y, w: bb.w, h: bb.h, color: bg, radius: max_f(brd_r, 4.0))
         ).append(
           StrokeRect(
             x: bb.x,
@@ -460,7 +593,7 @@ fn emit_box_self(
             h: bb.h,
             color: "#94a3b8",
             line_width: 1.0,
-            radius: max_f(st.border_radius, 4.0)
+            radius: max_f(brd_r, 4.0)
           )
         )
         shown_text = if itype == "password" and not value.empty?
@@ -474,7 +607,7 @@ fn emit_box_self(
         else
           ph
         end
-        txt_col = if value.empty?: "#94a3b8" else: Css.color_to_css(st.color)
+        txt_col = if value.empty?: "#94a3b8" else: Css.color_to_css(col_v)
         if not shown_text.empty?
           out_cmds = out_cmds.append(
             DrawText(
@@ -482,10 +615,10 @@ fn emit_box_self(
               y: lb.content.y + 6.0,
               text: shown_text,
               color: txt_col,
-              font_size: st.font_size,
+              font_size: fs,
               bold?: false,
               italic?: false,
-              monospace?: st.monospace?,
+              monospace?: mono?,
               underline?: false
             )
           )
@@ -503,21 +636,18 @@ fn emit_box_self(
         )
       end
     Layout.BoxButton(label: label, form_id: form_opt, name: name, value: value):
-      bg = case st.bg_color
+      bg = case bg_c
         Some(c): Css.color_to_css(c)
         None: "#e2e8f0"
       end
-      txt_col = if st.bg_color is Some(_): Css.color_to_css(st.color) else: "#0f172a"
+      txt_col = if bg_c is Some(_): Css.color_to_css(col_v) else: "#0f172a"
       out_cmds = out_cmds.append(
-        FillRect(
-          x: bb.x,
-          y: bb.y,
-          w: bb.w,
-          h: bb.h,
-          color: bg,
-          radius: max_f(st.border_radius, 5.0)
-        )
-      ).append(
+        FillRect(x: bb.x, y: bb.y, w: bb.w, h: bb.h, color: bg, radius: max_f(brd_r, 5.0))
+      )
+      if bg_g is Some(grad) and bb.w > 0.0 and bb.h > 0.0
+        out_cmds = out_cmds.append(grad_to_cmd(bb, max_f(brd_r, 5.0), grad))
+      end
+      out_cmds = out_cmds.append(
         StrokeRect(
           x: bb.x,
           y: bb.y,
@@ -525,7 +655,7 @@ fn emit_box_self(
           h: bb.h,
           color: "#94a3b8",
           line_width: 1.0,
-          radius: max_f(st.border_radius, 5.0)
+          radius: max_f(brd_r, 5.0)
         )
       ).append(
         DrawText(
@@ -533,7 +663,7 @@ fn emit_box_self(
           y: lb.content.y + 6.0,
           text: label,
           color: txt_col,
-          font_size: st.font_size,
+          font_size: fs,
           bold?: true,
           italic?: false,
           monospace?: false,
@@ -588,7 +718,7 @@ fn emit_box_self(
             lb.content.y,
             lb.content.w,
             lb.content.h,
-            Css.color_to_css(st.color)
+            Css.color_to_css(col_v)
           )
           out_cmds = svg_primitives_to_cmds(scene.primitives, out_cmds)
         None:
@@ -634,16 +764,9 @@ fn emit_box_self(
         )
       end
     Layout.BoxSvg(node_id: svg_nid):
-      if st.bg_color is Some(bg) and bb.w > 0.0 and bb.h > 0.0
+      if bg_c is Some(bg) and bb.w > 0.0 and bb.h > 0.0
         out_cmds = out_cmds.append(
-          FillRect(
-            x: bb.x,
-            y: bb.y,
-            w: bb.w,
-            h: bb.h,
-            color: Css.color_to_css(bg),
-            radius: st.border_radius
-          )
+          FillRect(x: bb.x, y: bb.y, w: bb.w, h: bb.h, color: Css.color_to_css(bg), radius: brd_r)
         )
       end
       scene = Svg.render_dom_svg(
@@ -653,7 +776,7 @@ fn emit_box_self(
         lb.content.y,
         lb.content.w,
         lb.content.h,
-        Css.color_to_css(st.color)
+        Css.color_to_css(col_v)
       )
       out_cmds = svg_primitives_to_cmds(scene.primitives, out_cmds)
       if (node_links.get(lb.node_id) or None) is Some((aid, href))
@@ -672,14 +795,14 @@ fn emit_box_self(
     Layout.BoxBlock | Layout.BoxInline | Layout.BoxFlex | Layout.BoxGrid | Layout.BoxTable | Layout
       .BoxTableRow | Layout.BoxTableCell:
       if lb.node_id != 0 and bb.w > 0.0 and bb.h > 0.0
-        if st.box_shadow is Some(sh)
+        if shadow is Some(sh)
           out_cmds = out_cmds.append(
             BoxShadow(
               x: bb.x - sh.spread,
               y: bb.y - sh.spread,
               w: bb.w + sh.spread * 2.0,
               h: bb.h + sh.spread * 2.0,
-              radius: st.border_radius,
+              radius: brd_r,
               dx: sh.offset_x,
               dy: sh.offset_y,
               blur: sh.blur,
@@ -687,22 +810,128 @@ fn emit_box_self(
             )
           )
         end
-        if st.bg_color is Some(bg)
+        if bg_c is Some(bg)
           out_cmds = out_cmds.append(
-            FillRect(
-              x: bb.x,
-              y: bb.y,
-              w: bb.w,
-              h: bb.h,
-              color: Css.color_to_css(bg),
-              radius: st.border_radius
-            )
+            FillRect(x: bb.x, y: bb.y, w: bb.w, h: bb.h, color: Css.color_to_css(bg), radius: brd_r)
           )
         end
-        out_cmds = paint_borders(bb, st, out_cmds)
+        if bg_g is Some(grad)
+          out_cmds = out_cmds.append(grad_to_cmd(bb, brd_r, grad))
+        end
+        if bg_u is Some(bg_url)
+          case resolve_inline_image(bg_url.trim, images)
+            Some(ImgRaster(width: iw, height: ih, rgba_b64: b64)): out_cmds = out_cmds.append(
+              DrawImage(
+                x: bb.x,
+                y: bb.y,
+                w: bb.w,
+                h: bb.h,
+                img_w: iw,
+                img_h: ih,
+                rgba_b64: b64,
+                alt: ""
+              )
+            )
+            Some(ImgSvg(xml: xml)):
+              scene = Svg.render_svg_text(xml, bb.x, bb.y, bb.w, bb.h, Css.color_to_css(col_v))
+              out_cmds = svg_primitives_to_cmds(scene.primitives, out_cmds)
+            None: Unit
+          end
+        end
+        if Dom.tag_of(doc, lb.node_id) == Some("summary")
+          if doc.nodes.get(lb.node_id) is Some(sn)
+            if sn.parent is Some(det_id) and Dom.tag_of(doc, det_id) == Some("details")
+              out_hits = out_hits.append(
+                HitRegion(
+                  node_id: lb.node_id,
+                  x: bb.x,
+                  y: bb.y,
+                  w: max_f(bb.w, 24.0),
+                  h: max_f(bb.h, 18.0),
+                  kind: HitToggleDetails(details_node_id: det_id, open?: open_details.has?(det_id)),
+                  label: Dom.inner_text(doc, lb.node_id).trim
+                )
+              )
+            end
+          end
+        end
+        out_cmds = paint_borders(bb, brd_w, brd_c, brd_r, out_cmds)
       end
   end
   (out_cmds, out_hits)
+end
+
+fn unpack_sc_flags(st: Style.ComputedStyle) : (
+  Bool,
+  Float,
+  Css.Position,
+  Option(Int),
+  Bool,
+  Float,
+  Float
+)
+  case st
+    Style.ComputedStyle(
+      display: _,
+      color: _,
+      bg_color: _,
+      bg_gradient: _,
+      bg_image_url: _,
+      border_color: _,
+      border_width: bw,
+      border_radius: br,
+      margin: _,
+      margin_left_auto?: _,
+      margin_right_auto?: _,
+      padding: _,
+      width: _,
+      height: _,
+      min_width: _,
+      max_width: _,
+      min_height: _,
+      max_height: _,
+      overflow_hidden?: ovh?,
+      font_size: _,
+      line_height: _,
+      bold?: _,
+      italic?: _,
+      underline?: _,
+      monospace?: _,
+      text_align: _,
+      box_sizing: _,
+      flex_dir: _,
+      justify_content: _,
+      align_items: _,
+      flex_wrap?: _,
+      gap: _,
+      row_gap: _,
+      column_gap: _,
+      flex_grow: _,
+      flex_shrink: _,
+      box_shadow: _,
+      grid_template_columns: _,
+      grid_template_rows: _,
+      grid_column: _,
+      grid_row: _,
+      position: pos,
+      top: _,
+      right: _,
+      bottom: _,
+      left: _,
+      z_index: zi,
+      opacity: op,
+      white_space_pre?: _,
+      white_space_nowrap?: _,
+      text_transform: _,
+      text_overflow_ellipsis?: _,
+      float_mode: _,
+      clear_mode: _,
+      before_content: _,
+      after_content: _,
+      visibility_hidden?: vh?,
+      custom_props: _
+    ): (vh?, op, pos, zi, ovh?, br, bw.left)
+  end
 end
 
 fn paint_stacking_context(
@@ -710,6 +939,7 @@ fn paint_stacking_context(
   styles: Style.StyleTree,
   node_links: List(Option((Int, Text))),
   images: Map(Text, LoadedImage),
+  open_details: Set(Int),
   tree: Layout.LayoutTree,
   sc_box_id: Int
 ) : (List(PaintCmd), List(HitRegion))
@@ -718,16 +948,24 @@ fn paint_stacking_context(
     None: return ([], [])
   end
   st = Style.style_of(styles, lb.node_id)
-  if st.visibility_hidden? or st.opacity <= 0.0
+  (st_vh?, st_op, _, _, st_ovh?, st_br, st_bw_left) = unpack_sc_flags(st)
+  if st_vh? or st_op <= 0.0
     return ([], [])
   end
 
-  (self_cmds, self_hits) = emit_box_self(doc, styles, node_links, images, lb)
-  opacity_layer? = lb.node_id != 0 and st.opacity > 0.0 and st.opacity < 1.0
-  clip? = st.overflow_hidden? and
-    lb.node_id != 0 and
-    lb.padding_box.w > 0.0 and
-    lb.padding_box.h > 0.0
+  (self_cmds, self_hits) = emit_box_self(
+    doc,
+    styles,
+    node_links,
+    images,
+    open_details,
+    lb,
+    st_vh?,
+    st_op,
+    st
+  )
+  opacity_layer? = lb.node_id != 0 and st_op > 0.0 and st_op < 1.0
+  clip? = st_ovh? and lb.node_id != 0 and lb.padding_box.w > 0.0 and lb.padding_box.h > 0.0
 
   var neg_scs = []
   var pos_scs = []
@@ -753,20 +991,29 @@ fn paint_stacking_context(
       None: continue
     end
     cst = Style.style_of(styles, cb.node_id)
-    if cst.visibility_hidden? or cst.opacity <= 0.0
+    (c_vh?, c_op, c_pos, c_zi, c_ovh?, _, _) = unpack_sc_flags(cst)
+    if c_vh? or c_op <= 0.0
       continue
     end
-    if cst.position != Css.PosStatic and cst.z_index is Some(z)
+    if c_pos != Css.PosStatic and c_zi is Some(z)
       if z < 0
         neg_scs = neg_scs.append((z, cid))
       else
         pos_scs = pos_scs.append((z, cid))
       end
-    else if (
-      cst.overflow_hidden? and cb.node_id != 0 and cb.padding_box.w > 0.0 and cb.padding_box.h > 0.0
-    ) or (cb.node_id != 0 and cst.opacity > 0.0 and cst.opacity < 1.0)
-      (sub_c, sub_h) = paint_stacking_context(doc, styles, node_links, images, tree, cid)
-      pos_auto? = in_pos_auto? or cst.position != Css.PosStatic
+    else if (c_ovh? and cb.node_id != 0 and cb.padding_box.w > 0.0 and cb.padding_box.h > 0.0) or (
+      cb.node_id != 0 and c_op > 0.0 and c_op < 1.0
+    )
+      (sub_c, sub_h) = paint_stacking_context(
+        doc,
+        styles,
+        node_links,
+        images,
+        open_details,
+        tree,
+        cid
+      )
+      pos_auto? = in_pos_auto? or c_pos != Css.PosStatic
       if pos_auto?
         if not sub_c.empty?
           auto_cmds = auto_cmds.concat(sub_c)
@@ -783,8 +1030,8 @@ fn paint_stacking_context(
         end
       end
     else
-      (c2, h2) = emit_box_self(doc, styles, node_links, images, cb)
-      pos_auto? = in_pos_auto? or cst.position != Css.PosStatic
+      (c2, h2) = emit_box_self(doc, styles, node_links, images, open_details, cb, c_vh?, c_op, cst)
+      pos_auto? = in_pos_auto? or c_pos != Css.PosStatic
       if pos_auto?
         if not c2.empty?
           auto_cmds = auto_cmds.concat(c2)
@@ -811,20 +1058,20 @@ fn paint_stacking_context(
   end
 
   var out_cmds = if opacity_layer?
-    [PushOpacity(alpha: st.opacity)].concat(self_cmds)
+    [PushOpacity(alpha: st_op)].concat(self_cmds)
   else
     self_cmds
   end
   var out_hits = self_hits
   if clip?
     pb = lb.padding_box
-    inner_r = max_f(st.border_radius - st.border_width.left, 0.0)
+    inner_r = max_f(st_br - st_bw_left, 0.0)
     out_cmds = out_cmds.append(PushClip(x: pb.x, y: pb.y, w: pb.w, h: pb.h, radius: inner_r))
   end
 
   neg_sorted = neg_scs.sort_by(fn(p) p.0 end)
   for (_, child_sc) in neg_sorted
-    (nc, nh) = paint_stacking_context(doc, styles, node_links, images, tree, child_sc)
+    (nc, nh) = paint_stacking_context(doc, styles, node_links, images, open_details, tree, child_sc)
     if not nc.empty?
       out_cmds = out_cmds.concat(nc)
     end
@@ -848,7 +1095,7 @@ fn paint_stacking_context(
 
   pos_sorted = pos_scs.sort_by(fn(p) p.0 end)
   for (_, child_sc) in pos_sorted
-    (nc, nh) = paint_stacking_context(doc, styles, node_links, images, tree, child_sc)
+    (nc, nh) = paint_stacking_context(doc, styles, node_links, images, open_details, tree, child_sc)
     if not nc.empty?
       out_cmds = out_cmds.concat(nc)
     end
@@ -867,16 +1114,25 @@ fn paint_stacking_context(
   (out_cmds, out_hits)
 end
 
-## Generates a `DisplayList` and hit regions using decoded cached `images` for `<img>` tags.
-fn paint_with_images(
+## Generates a `DisplayList` and hit regions with decoded images and interactive `<details>` open state.
+fn paint_with_state(
   doc: Dom.Document,
   styles: Style.StyleTree,
   layout: Layout.LayoutTree,
-  images: Map(Text, LoadedImage)
+  images: Map(Text, LoadedImage),
+  open_details: Set(Int)
 ) : DisplayList
   bg = root_canvas_bg(doc, styles)
   node_links = compute_node_links(doc)
-  (cmds, hits) = paint_stacking_context(doc, styles, node_links, images, layout, layout.root)
+  (cmds, hits) = paint_stacking_context(
+    doc,
+    styles,
+    node_links,
+    images,
+    open_details,
+    layout,
+    layout.root
+  )
   DisplayList(
     width: layout.viewport_w,
     height: layout.content_height,
@@ -884,6 +1140,16 @@ fn paint_with_images(
     commands: cmds,
     hit_regions: hits
   )
+end
+
+## Generates a `DisplayList` and hit regions using decoded cached `images` for `<img>` and background images.
+fn paint_with_images(
+  doc: Dom.Document,
+  styles: Style.StyleTree,
+  layout: Layout.LayoutTree,
+  images: Map(Text, LoadedImage)
+) : DisplayList
+  paint_with_state(doc, styles, layout, images, Dom.initial_open_details(doc).to_set)
 end
 
 ## Generates a `DisplayList` and clickable `HitRegion` list from `doc`, `styles`, and `layout`.
@@ -918,6 +1184,8 @@ fn paint_cmd_sig(cmd: PaintCmd) : Text
   case cmd
     FillRect(x: x, y: y, w: w, h: h, color: c, radius: r): "FR:#{x.round}:#{y.round}:#{w.round}:#{h
       .round}:#{c}:#{r.round}"
+    FillLinearGradient(x: x, y: y, w: w, h: h, radius: r, angle_deg: a, stops: st): "FLG:#{x.round}:#{y
+      .round}:#{w.round}:#{h.round}:#{r.round}:#{a.round}:#{st.size}"
     StrokeRect(x: x, y: y, w: w, h: h, color: c, line_width: lw, radius: r): "SR:#{x.round}:#{y
       .round}:#{w.round}:#{h.round}:#{c}:#{lw}:#{r.round}"
     DrawText(
@@ -964,15 +1232,15 @@ fn count_rects_and_imgs(cmds: List(PaintCmd)) : (Int, Int)
   var imgs = 0
   for c in cmds
     case c
-      FillRect(x: _, y: _, w: _, h: _, color: _, radius: _) | StrokeRect(
+      FillRect(x: _, y: _, w: _, h: _, color: _, radius: _) | FillLinearGradient(
         x: _,
         y: _,
         w: _,
         h: _,
-        color: _,
-        line_width: _,
-        radius: _
-      ): rects += 1
+        radius: _,
+        angle_deg: _,
+        stops: _
+      ) | StrokeRect(x: _, y: _, w: _, h: _, color: _, line_width: _, radius: _): rects += 1
       DrawImage(x: _, y: _, w: _, h: _, img_w: _, img_h: _, rgba_b64: _, alt: _): imgs += 1
       DrawText(
         x: _,
@@ -1095,6 +1363,27 @@ fn diff_display_lists(before: DisplayList, after: DisplayList) : DisplayListDiff
   )
 end
 
+fn sin_rad(x0: Float) : Float
+  two_pi = 6.283185307179586
+  pi = 3.141592653589793
+  var x = x0
+  while x > pi
+    x -= two_pi
+  end
+  while x < -pi
+    x += two_pi
+  end
+  x2 = x * x
+  x * (1.0 - x2 / 6.0 * (1.0 - x2 / 20.0 * (1.0 - x2 / 42.0 * (1.0 - x2 / 72.0))))
+end
+
+fn gradient_svg_coords(angle_deg: Float) : (Float, Float, Float, Float)
+  rad = angle_deg * 0.017453292519943295
+  dx = sin_rad(rad)
+  dy = -sin_rad(rad + 1.5707963267948966)
+  (50.0 - 50.0 * dx, 50.0 - 50.0 * dy, 50.0 + 50.0 * dx, 50.0 + 50.0 * dy)
+end
+
 ## Exports `dl` as a standalone SVG document string.
 fn to_svg(dl: DisplayList) : Text
   var lines = [
@@ -1105,6 +1394,7 @@ fn to_svg(dl: DisplayList) : Text
     )}\"/>"
   ]
   var clip_seq = 0
+  var grad_seq = 0
   var group_depth = 0
   for cmd in dl.commands
     case cmd
@@ -1113,6 +1403,19 @@ fn to_svg(dl: DisplayList) : Text
           c
         )}\"/>"
       )
+      FillLinearGradient(x: x, y: y, w: w, h: h, radius: r, angle_deg: ang, stops: stops):
+        grad_seq += 1
+        gid = "grad-#{grad_seq}"
+        (gx1, gy1, gx2, gy2) = gradient_svg_coords(ang)
+        stop_xml = stops.map(fn(s)
+          "<stop offset=\"#{(s.0 * 100.0).round}%\" stop-color=\"#{escape_xml(s.1)}\"/>"
+        end).join("")
+        lines = lines.append(
+          "  <defs><linearGradient id=\"#{gid}\" x1=\"#{gx1.round}%\" y1=\"#{gy1.round}%\" x2=\"#{gx2
+            .round}%\" y2=\"#{gy2.round}%\">#{stop_xml}</linearGradient></defs>"
+        ).append(
+          "  <rect x=\"#{x}\" y=\"#{y}\" width=\"#{w}\" height=\"#{h}\" rx=\"#{r}\" fill=\"url(##{gid})\"/>"
+        )
       StrokeRect(x: x, y: y, w: w, h: h, color: c, line_width: lw, radius: r): lines = lines.append(
         "  <rect x=\"#{x}\" y=\"#{y}\" width=\"#{w}\" height=\"#{h}\" rx=\"#{r}\" fill=\"none\" stroke=\"#{escape_xml(
           c
@@ -1214,18 +1517,114 @@ fn to_svg(dl: DisplayList) : Text
   lines.join("\n")
 end
 
+block_break_tag_set = [
+  "p",
+  "div",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "li",
+  "tr",
+  "section",
+  "article",
+  "header",
+  "footer",
+  "main",
+  "nav",
+  "blockquote",
+  "pre",
+  "form",
+  "table",
+  "ul",
+  "ol",
+  "hr",
+  "br",
+  "details",
+  "summary"
+]
+  .to_set
+
 fn block_break_tag?(tag: Text) : Bool
-  case tag
-    "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "li" | "tr" | "section" | "article" | "header" | "footer" | "main" | "nav" | "blockquote" | "pre" | "form" | "table" | "ul" | "ol" | "hr" | "br": true
-    _: false
+  block_break_tag_set.has?(tag)
+end
+
+fn unpack_plain_style(st: Style.ComputedStyle) : (Style.Display, Bool, Bool)
+  case st
+    Style.ComputedStyle(
+      display: d,
+      color: _,
+      bg_color: _,
+      bg_gradient: _,
+      bg_image_url: _,
+      border_color: _,
+      border_width: _,
+      border_radius: _,
+      margin: _,
+      margin_left_auto?: _,
+      margin_right_auto?: _,
+      padding: _,
+      width: _,
+      height: _,
+      min_width: _,
+      max_width: _,
+      min_height: _,
+      max_height: _,
+      overflow_hidden?: _,
+      font_size: _,
+      line_height: _,
+      bold?: _,
+      italic?: _,
+      underline?: _,
+      monospace?: _,
+      text_align: _,
+      box_sizing: _,
+      flex_dir: _,
+      justify_content: _,
+      align_items: _,
+      flex_wrap?: _,
+      gap: _,
+      row_gap: _,
+      column_gap: _,
+      flex_grow: _,
+      flex_shrink: _,
+      box_shadow: _,
+      grid_template_columns: _,
+      grid_template_rows: _,
+      grid_column: _,
+      grid_row: _,
+      position: _,
+      top: _,
+      right: _,
+      bottom: _,
+      left: _,
+      z_index: _,
+      opacity: _,
+      white_space_pre?: wsp?,
+      white_space_nowrap?: _,
+      text_transform: _,
+      text_overflow_ellipsis?: _,
+      float_mode: _,
+      clear_mode: _,
+      before_content: _,
+      after_content: _,
+      visibility_hidden?: vh?,
+      custom_props: _
+    ): (d, vh?, wsp?)
   end
 end
 
-fn render_plain_node(doc: Dom.Document, styles: Style.StyleTree, node_id: Int, parts: List(Text)) : List(
-  Text
-)
-  st = Style.style_of(styles, node_id)
-  return parts if st.display == Style.DisplayNone or st.visibility_hidden?
+fn render_plain_node(
+  doc: Dom.Document,
+  styles: Style.StyleTree,
+  open_details: Set(Int),
+  node_id: Int,
+  parts: List(Text)
+) : List(Text)
+  (st_disp, st_vh?, st_wsp?) = unpack_plain_style(Style.style_of(styles, node_id))
+  return parts if st_disp == Style.DisplayNone or st_vh?
   n = case doc.nodes.get(node_id)
     Some(node): node
     None: return parts
@@ -1233,7 +1632,7 @@ fn render_plain_node(doc: Dom.Document, styles: Style.StyleTree, node_id: Int, p
   case n.kind
     Dom.NodeComment(text: _): parts
     Dom.NodeText(text: raw):
-      txt = if st.white_space_pre?: raw else: raw.words.join(" ")
+      txt = if st_wsp?: raw else: raw.words.join(" ")
       if txt.empty?
         parts
       else
@@ -1247,7 +1646,7 @@ fn render_plain_node(doc: Dom.Document, styles: Style.StyleTree, node_id: Int, p
     Dom.NodeDocument:
       var out = parts
       for cid in n.children
-        out = render_plain_node(doc, styles, cid, out)
+        out = render_plain_node(doc, styles, open_details, cid, out)
       end
       out
     Dom.NodeElement(tag: tag, attrs: _):
@@ -1258,14 +1657,14 @@ fn render_plain_node(doc: Dom.Document, styles: Style.StyleTree, node_id: Int, p
         return parts.append("\n---\n")
       end
       var out = parts
-      is_blk = block_break_tag?(tag) or
-        st.display == Style.DisplayBlock or
-        st.display == Style.DisplayFlex or
-        st.display == Style.DisplayGrid or
-        st.display == Style.DisplayInlineGrid or
-        st.display == Style.DisplayTable or
-        st.display == Style.DisplayTableRow or
-        st.display == Style.DisplayListItem
+      is_blk = block_break_tag_set.has?(tag) or
+        st_disp == Style.DisplayBlock or
+        st_disp == Style.DisplayFlex or
+        st_disp == Style.DisplayGrid or
+        st_disp == Style.DisplayInlineGrid or
+        st_disp == Style.DisplayTable or
+        st_disp == Style.DisplayTableRow or
+        st_disp == Style.DisplayListItem
       if is_blk and not out.empty? and not (out.last or "").ends_with?("\n")
         out = out.append("\n")
       end
@@ -1276,8 +1675,16 @@ fn render_plain_node(doc: Dom.Document, styles: Style.StyleTree, node_id: Int, p
           out = out.append(" | ")
         end
       end
-      for cid in n.children
-        out = render_plain_node(doc, styles, cid, out)
+      children_to_walk = if tag == "details" and not open_details.has?(node_id)
+        case Dom.details_summary_id(doc, node_id)
+          Some(sid): [sid]
+          None: []
+        end
+      else
+        n.children
+      end
+      for cid in children_to_walk
+        out = render_plain_node(doc, styles, open_details, cid, out)
       end
       if is_blk and not out.empty? and not (out.last or "").ends_with?("\n")
         out = out.append("\n")
@@ -1286,9 +1693,9 @@ fn render_plain_node(doc: Dom.Document, styles: Style.StyleTree, node_id: Int, p
   end
 end
 
-## Renders a clean readable plain-text view of `doc`, respecting `display: none`.
-fn to_plain_text(doc: Dom.Document, styles: Style.StyleTree) : Text
-  raw = render_plain_node(doc, styles, doc.root, []).join("")
+## Renders a clean readable plain-text view of `doc`, omitting closed `<details>` bodies.
+fn to_plain_text_with_details(doc: Dom.Document, styles: Style.StyleTree, open_details: Set(Int)) : Text
+  raw = render_plain_node(doc, styles, open_details, doc.root, []).join("")
   var clean_lines = []
   var prev_blank = false
   for ln in raw.lines
@@ -1304,6 +1711,11 @@ fn to_plain_text(doc: Dom.Document, styles: Style.StyleTree) : Text
     end
   end
   clean_lines.join("\n").trim
+end
+
+## Renders a clean readable plain-text view of `doc`, respecting `display: none`.
+fn to_plain_text(doc: Dom.Document, styles: Style.StyleTree) : Text
+  to_plain_text_with_details(doc, styles, Dom.initial_open_details(doc).to_set)
 end
 
 test "paint emits display list, clickable link hit regions, SVG, and plain text"
@@ -1364,7 +1776,15 @@ test "z-index stacking order governs both PaintCmd draw order and HitRegion hit 
   rect_colors = dl.commands.filter_map(fn(cmd)
     case cmd
       FillRect(x: _, y: _, w: _, h: _, color: c, radius: _): Some(c)
-      StrokeRect(x: _, y: _, w: _, h: _, color: _, line_width: _, radius: _) | DrawText(
+      FillLinearGradient(x: _, y: _, w: _, h: _, radius: _, angle_deg: _, stops: _) | StrokeRect(
+        x: _,
+        y: _,
+        w: _,
+        h: _,
+        color: _,
+        line_width: _,
+        radius: _
+      ) | DrawText(
         x: _,
         y: _,
         text: _,
@@ -1457,4 +1877,47 @@ test "paint emits inline chrome, real PushOpacity/PopOpacity layers, DisplayList
   dl2 = paint(d9, st2, t2)
   d_ch = diff_display_lists(dl1, dl2)
   assert not d_ch.equal? and d_ch.added_count > 0 and d_ch.text_added.contains?("Added Line")
+end
+
+test "paint emits FillLinearGradient, background-image url(), HitToggleDetails, and SVG linearGradient"
+  px = Bytes.from_hex("ff0000ff00ff00ff0000ffffffffffff") or stop "px"
+  png_uri = "data:image/png;base64,#{Png.rgba_to_base64(Png.encode_rgba_png(2, 2, px))}"
+  d0 = Dom.empty()
+  (d1, html_id) = Dom.add_element(d0, d0.root, "html", [])
+  (d2, body_id) = Dom.add_element(d1, html_id, "body", [])
+  (d3, hero_id) = Dom.add_element(d2, body_id, "div", [("id", "hero")])
+  (d4, _) = Dom.add_text(d3, hero_id, "Gradient Banner")
+  (d5, bg_id) = Dom.add_element(d4, body_id, "div", [("id", "bg")])
+  (d6, _) = Dom.add_text(d5, bg_id, "BG")
+  (d7, det_id) = Dom.add_element(d6, body_id, "details", [])
+  (d8, sum_id) = Dom.add_element(d7, det_id, "summary", [])
+  (d9, _) = Dom.add_text(d8, sum_id, "Reveal")
+  (d10, sec_p) = Dom.add_element(d9, det_id, "p", [])
+  (d11, _) = Dom.add_text(d10, sec_p, "Inside Details")
+  _ = html_id
+
+  css = """
+    #hero { background: linear-gradient(135deg, #0f172a, #0369a1); padding: 12px; }
+    #bg { background-image: url("#{png_uri}"); width: 32px; height: 32px; }
+    """
+  st = Style.compute_styles(d11, [Css.parse_stylesheet(css)])
+  tree = Layout.compute_layout(d11, st, 800.0, 600.0)
+  dl = paint(d11, st, tree)
+  assert dl.commands.any?(fn(c)
+    c is FillLinearGradient(x: _, y: _, w: _, h: _, radius: _, angle_deg: 135.0, stops: _)
+  end)
+  assert dl.commands.any?(fn(c)
+    c is DrawImage(x: _, y: _, w: _, h: _, img_w: 2, img_h: 2, rgba_b64: _, alt: "")
+  end)
+  hr = dl.hit_regions.find(fn(h)
+    h.kind == HitToggleDetails(details_node_id: det_id, open?: false)
+  end) or
+    stop "details hit region"
+  assert hit_test(dl, hr.x + 2.0, hr.y + 2.0) == Some(hr)
+  svg = to_svg(dl)
+  assert svg.contains?("<linearGradient") and svg.contains?("url(#grad-")
+  plain_closed = to_plain_text_with_details(d11, st, Set.empty)
+  assert plain_closed.contains?("Reveal") and not plain_closed.contains?("Inside Details")
+  plain_open = to_plain_text_with_details(d11, st, [det_id].to_set)
+  assert plain_open.contains?("Inside Details")
 end

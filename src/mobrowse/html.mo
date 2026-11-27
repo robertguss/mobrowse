@@ -180,18 +180,61 @@ fn decode_entities(raw: Text) : Text
   parts.join("")
 end
 
+void_tag_set = [
+  "area",
+  "base",
+  "br",
+  "col",
+  "embed",
+  "hr",
+  "img",
+  "input",
+  "link",
+  "meta",
+  "param",
+  "source",
+  "track",
+  "wbr"
+]
+  .to_set
+
+block_closes_p_set = [
+  "address",
+  "article",
+  "aside",
+  "blockquote",
+  "div",
+  "dl",
+  "fieldset",
+  "figcaption",
+  "figure",
+  "footer",
+  "form",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "header",
+  "hr",
+  "main",
+  "nav",
+  "ol",
+  "p",
+  "pre",
+  "section",
+  "table",
+  "ul"
+]
+  .to_set
+
 fn void_element?(tag: Text) : Bool
-  case tag
-    "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr": true
-    _: false
-  end
+  void_tag_set.has?(tag)
 end
 
 fn block_closes_p?(tag: Text) : Bool
-  case tag
-    "address" | "article" | "aside" | "blockquote" | "div" | "dl" | "fieldset" | "figcaption" | "figure" | "footer" | "form" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "header" | "hr" | "main" | "nav" | "ol" | "p" | "pre" | "section" | "table" | "ul": true
-    _: false
-  end
+  block_closes_p_set.has?(tag)
 end
 
 fn pop_until_tag(stack: List((Int, Text)), target: Text) : List((Int, Text))
@@ -468,11 +511,25 @@ fn parse(html: Text) : Dom.Document
   parse_with_limits(html, default_max_bytes, default_max_nodes)
 end
 
+ignore_ws_parent_set = [
+  "#document",
+  "html",
+  "head",
+  "table",
+  "thead",
+  "tbody",
+  "tfoot",
+  "tr",
+  "ul",
+  "ol",
+  "dl",
+  "select",
+  "colgroup"
+]
+  .to_set
+
 fn ignore_ws_parent?(tag: Text) : Bool
-  case tag
-    "#document" | "html" | "head" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "ul" | "ol" | "dl" | "select" | "colgroup": true
-    _: false
-  end
+  ignore_ws_parent_set.has?(tag)
 end
 
 ## Parses `html` into a `Dom.Document`, bounding scanned input bytes and emitted nodes.
@@ -873,16 +930,17 @@ fn parse_with_limits(html: Text, max_bytes: Int, max_nodes: Int) : Dom.Document
     end
   end
 
-  grouped = child_edges.group_by(fn(e) e.0 end)
+  var grouped = {}
+  for (pid, cid) in child_edges
+    kids0 = grouped.get(pid) or []
+    grouped = grouped.set(pid, kids0.append(cid))
+  end
   n_cnt = nodes.size
   var final_nodes = []
   var k = 0
   while k < n_cnt
     node_k = nodes.get(k) or Dom.Node(id: k, kind: Dom.NodeDocument, parent: None, children: [])
-    kids = case grouped.get(k)
-      Some(es): es.map(fn(e) e.1 end)
-      None: []
-    end
+    kids = grouped.get(k) or []
     final_nodes = final_nodes.append(
       Dom.Node(id: node_k.id, kind: node_k.kind, parent: node_k.parent, children: kids)
     )

@@ -110,14 +110,18 @@ fn build_report(view: Session.PageView) : InspectReport
     broken_assets: view.state.broken_assets,
     links: resolved_links(view),
     forms: Dom.forms(view.doc),
-    plain_text: Paint.to_plain_text(view.doc, view.styles),
+    plain_text: Paint.to_plain_text_with_details(
+      view.doc,
+      view.styles,
+      view.state.open_details.to_set
+    ),
     display_list: view.display_list
   )
 end
 
 fn usage_text() : Text
   """
-    MoBrowse v0.4 — Pure-Mo Web Browser Engine
+    MoBrowse v0.5 — Pure-Mo Web Browser Engine
 
     Usage:
       mo run cmd/mobrowse.mo [--allow-hosts h1,h2] [--width N] [--height N] <command> ...
@@ -186,7 +190,9 @@ fn run_repl(
         Error(e): console.print("error: #{e}")
       end
     else if cmd == "text"
-      console.print(Paint.to_plain_text(view.doc, view.styles))
+      console.print(
+        Paint.to_plain_text_with_details(view.doc, view.styles, view.state.open_details.to_set)
+      )
     else if cmd == "links"
       print_links(console, view)
     else if cmd == "back"
@@ -319,7 +325,9 @@ fn main(args: Args, console: Console, network: Network, files: Files) : Result(U
         .layout.content_height.round}px"
     )
   else if sub == "text"
-    console.print(Paint.to_plain_text(view.doc, view.styles))
+    console.print(
+      Paint.to_plain_text_with_details(view.doc, view.styles, view.state.open_details.to_set)
+    )
   else if sub == "snapshot" or sub == "snap"
     snap = Session.agent_snapshot(view)
     if opts.json?

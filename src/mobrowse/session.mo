@@ -25,6 +25,7 @@ click_at,
 click_at_with_config,
 set_input_value,
 toggle_checkbox,
+toggle_details,
 back,
 back_with_config,
 forward,
@@ -97,6 +98,7 @@ struct TabState
   forward_stack: List(HistoryEntry)
   form_values: Map(Text, Text)
   checked_boxes: List(Int)
+  open_details: List(Int)
   viewport_w: Float
   viewport_h: Float
   scroll_y: Float
@@ -158,7 +160,7 @@ fn about_mobrowse_html() : Text
         <style>
           body { margin: 0; padding: 28px; background-color: #f8fafc; color: #0f172a; font-size: 16px; }
           .wrap { max-width: 820px; margin: 0 auto; }
-          .hero { background-color: #0f172a; color: #f8fafc; padding: 24px; border-radius: 10px; margin-bottom: 20px; box-shadow: 0 8px 20px rgba(15, 23, 42, 0.25); }
+          .hero { background-color: #0f172a; background-image: linear-gradient(135deg, #0f172a 0%, #1e3a5f 55%, #0284c7 100%); color: #f8fafc; padding: 24px; border-radius: 10px; margin-bottom: 20px; box-shadow: 0 8px 20px rgba(15, 23, 42, 0.25); }
           .hero-row { display: flex; align-items: center; gap: 14px; margin-bottom: 8px; }
           .hero h1 { margin: 0; color: #38bdf8; font-size: 28px; }
           .hero p { margin: 0; color: #cbd5e1; }
@@ -166,10 +168,12 @@ fn about_mobrowse_html() : Text
           .card { flex-grow: 1; background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 16px; box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08); }
           .card h2 { margin: 0 0 8px 0; font-size: 18px; color: #0f172a; }
           .card p { margin: 0 0 10px 0; color: #475569; font-size: 14px; }
-          .links { background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 18px; }
+          .links { background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 18px; margin-bottom: 16px; }
           .links h2 { margin: 0 0 10px 0; font-size: 18px; }
           .links li { margin: 6px 0; }
-          .badge-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 13px; color: #94a3b8; }
+          details { background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 14px 18px; }
+          summary { font-weight: bold; color: #0f172a; }
+          .badge-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 13px; color: #e2e8f0; }
           a { color: #0284c7; }
           @media (max-width: 640px) {
             body { padding: 14px; }
@@ -186,18 +190,18 @@ fn about_mobrowse_html() : Text
                 <circle cx="18" cy="18" r="9" fill="#f8fafc"/>
                 <circle cx="18" cy="18" r="4" fill="#0f172a"/>
               </svg>
-              <h1>MoBrowse v0.4</h1>
+              <h1>MoBrowse v0.5</h1>
             </div>
             <p>A web browser engine built from scratch in pure Mo — zero Chromium, zero FFI, capability-sandboxed.</p>
             <div class="badge-row">
               <img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAHElEQVR4nGOw2PvjP9/Sl/9x0Qz4JEE0w7AwAQDfXrDhGVYEAwAAAABJRU5ErkJggg==" width="16" height="16" alt="PNG"/>
-              <span>Pure-Mo PNG + JPEG + SVG + <code>::before</code>/<code>float</code>/<code>opacity</code> active</span>
+              <span>Progressive JPEG + <code>srcset</code> + <code>linear-gradient</code> + Live Agent API</span>
             </div>
           </div>
           <div class="grid">
             <div class="card">
               <h2>Pure-Mo Stack</h2>
-              <p>HTTP/1.1 + TLS + gzip + SQLite cache, pure-Mo PNG/JPEG/SVG, floats, opacity compositing, and <code>mo run cmd/mobrowse.mo snapshot</code>.</p>
+              <p>HTTP/1.1 + TLS + gzip + SQLite cache, baseline/progressive JPEG, PNG/SVG, floats, opacity compositing, and <code>/api/snapshot</code>.</p>
               <a href="about:showcase">Open Layout &amp; Form Showcase</a>
             </div>
             <div class="card">
@@ -209,12 +213,17 @@ fn about_mobrowse_html() : Text
           <div class="links">
             <h2>Quick Destinations</h2>
             <ul>
-              <li><a href="about:showcase">about:showcase</a> — Interactive Flexbox, Table, Responsive Media Query, and Form Demo</li>
+              <li><a href="about:showcase">about:showcase</a> — Interactive Flexbox, Select, Details, and Form Demo</li>
               <li><a href="https://example.com">https://example.com</a> — Classic IANA Example Domain over TLS</li>
+              <li><a href="https://simple.wikipedia.org/wiki/Web_browser">https://simple.wikipedia.org/wiki/Web_browser</a> — Real-Web Vector-2022 CSS &amp; Multi-Batch Images</li>
               <li><a href="https://news.ycombinator.com">https://news.ycombinator.com</a> — Live Hacker News front page</li>
               <li><a href="https://info.cern.ch">https://info.cern.ch</a> — The first website in the world</li>
             </ul>
           </div>
+          <details>
+            <summary>Engine Capabilities &amp; Release v0.5.0 Details</summary>
+            <p>MoBrowse v0.5 adds progressive SOF2 JPEG decoding, responsive picture/srcset image selection, CSS linear-gradient and background-image url() rendering, deferred real-web CSS compaction, multi-batch progressive image hydration, interactive select/details controls, and the Live Viewer Agent API (/api/snapshot + /api/act).</p>
+          </details>
         </div>
       </body>
     </html>
@@ -245,7 +254,7 @@ fn about_showcase_html(query_str: Text) : Text
         <style>
           body { margin: 0; padding: 24px; background-color: #f1f5f9; color: #0f172a; font-size: 15px; }
           .shell { max-width: 860px; margin: 0 auto; }
-          .topbar { display: flex; justify-content: space-between; align-items: center; background-color: #1e293b; color: #ffffff; padding: 14px 18px; border-radius: 8px; margin-bottom: 18px; }
+          .topbar { display: flex; justify-content: space-between; align-items: center; background-color: #1e293b; background-image: linear-gradient(90deg, #1e293b, #0f766e); color: #ffffff; padding: 14px 18px; border-radius: 8px; margin-bottom: 18px; }
           .topbar a { color: #7dd3fc; }
           .cards { display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 18px; }
           .card { flex-grow: 1; background-color: #ffffff; border: 1px solid #cbd5e1; border-radius: 8px; padding: 14px; box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08); }
@@ -300,10 +309,24 @@ fn about_showcase_html(query_str: Text) : Text
                 <input id="q-input" type="text" name="query" placeholder="Type something..." value="">
               </div>
               <div class="field">
+                <label for="mode-sel">Render Mode</label>
+                <select id="mode-sel" name="mode">
+                  <option value="canvas" selected>Canvas Display List</option>
+                  <option value="svg">Vector SVG Export</option>
+                  <option value="snapshot">Agent Snapshot</option>
+                </select>
+              </div>
+              <div class="field">
                 <label><input type="checkbox" name="fast" value="yes" checked> Fast pure-Mo layout</label>
               </div>
               <button type="submit" name="go" value="1">Submit Form</button>
             </form>
+          </div>
+          <div class="panel">
+            <details>
+              <summary>Interactive Disclosures &amp; Engine Architecture</summary>
+              <p>All layout, style cascade, gzip decompression, PNG/JPEG/SVG decoding, and form controls run inside pure Mo without external browser engines.</p>
+            </details>
           </div>
           <div class="panel">
             <h2>Engine Capabilities Table</h2>
@@ -328,6 +351,24 @@ fn decode_form_map(raw: Map(Text, Text)) : Map(Int, Text)
     end
   end
   out
+end
+
+fn decode_data_uri_image(raw_src: Text) : Option(Paint.LoadedImage)
+  low = raw_src.ascii_lowercase
+  if low.starts_with?("data:image/png")
+    if Png.decode_data_uri_png(raw_src, 131072, 160) is Ok(dec)
+      return Some(Paint.ImgRaster(width: dec.width, height: dec.height, rgba_b64: dec.rgba_b64))
+    end
+  else if low.starts_with?("data:image/jpeg") or low.starts_with?("data:image/jpg")
+    if Jpeg.decode_data_uri_jpeg(raw_src, 131072, 160) is Ok(dec)
+      return Some(Paint.ImgRaster(width: dec.width, height: dec.height, rgba_b64: dec.rgba_b64))
+    end
+  else if low.starts_with?("data:image/svg+xml")
+    if Svg.decode_data_uri_svg(raw_src) is Some(xml)
+      return Some(Paint.ImgSvg(xml: xml))
+    end
+  end
+  None
 end
 
 ## Renders `state` with a pre-parsed `doc` (HTML -> DOM -> CSS -> Style -> Layout -> Paint).
@@ -365,40 +406,41 @@ fn render_with_doc(state: TabState, doc: Dom.Document) : PageView
   if state.html.contains?("data:image/")
     for raw_src in Dom.image_srcs(doc)
       continue if image_map.has?(raw_src)
-      low = raw_src.ascii_lowercase
-      if low.starts_with?("data:image/png")
-        if Png.decode_data_uri_png(raw_src, 131072, 160) is Ok(dec)
-          image_map = image_map.set(
-            raw_src,
-            Paint.ImgRaster(width: dec.width, height: dec.height, rgba_b64: dec.rgba_b64)
-          )
-          image_dims = image_dims.set(raw_src, (dec.width, dec.height))
-        end
-      else if low.starts_with?("data:image/jpeg") or low.starts_with?("data:image/jpg")
-        if Jpeg.decode_data_uri_jpeg(raw_src, 131072, 160) is Ok(dec)
-          image_map = image_map.set(
-            raw_src,
-            Paint.ImgRaster(width: dec.width, height: dec.height, rgba_b64: dec.rgba_b64)
-          )
-          image_dims = image_dims.set(raw_src, (dec.width, dec.height))
-        end
-      else if low.starts_with?("data:image/svg+xml")
-        if Svg.decode_data_uri_svg(raw_src) is Some(xml)
-          image_map = image_map.set(raw_src, Paint.ImgSvg(xml: xml))
+      if decode_data_uri_image(raw_src) is Some(asset)
+        image_map = image_map.set(raw_src, asset)
+        if asset is Paint.ImgRaster(width: iw, height: ih, rgba_b64: _)
+          image_dims = image_dims.set(raw_src, (iw, ih))
         end
       end
     end
   end
-  layout = Layout.compute_layout_with_assets(
+  if state.html.contains?("data:image/") or
+    state.stylesheets.any?(fn(s) s.1.contains?("data:image/") end)
+    for bg_u in Style.collect_bg_image_urls(styles)
+      trimmed_bg = bg_u.trim
+      continue if trimmed_bg.empty? or image_map.has?(trimmed_bg)
+      if trimmed_bg.ascii_lowercase.starts_with?("data:image/")
+        if decode_data_uri_image(trimmed_bg) is Some(asset)
+          image_map = image_map.set(trimmed_bg, asset)
+          if asset is Paint.ImgRaster(width: iw, height: ih, rgba_b64: _)
+            image_dims = image_dims.set(trimmed_bg, (iw, ih))
+          end
+        end
+      end
+    end
+  end
+  open_set = state.open_details.to_set
+  layout = Layout.compute_layout_with_state(
     doc,
     styles,
     state.viewport_w,
     state.viewport_h,
     decode_form_map(state.form_values),
     checked_set,
+    open_set,
     image_dims
   )
-  dl = Paint.paint_with_images(doc, styles, layout, image_map)
+  dl = Paint.paint_with_state(doc, styles, layout, image_map, open_set)
   PageView(state: state, doc: doc, styles: styles, layout: layout, display_list: dl)
 end
 
@@ -474,6 +516,7 @@ fn default_tab(viewport_w: Float, viewport_h: Float) : PageView
     forward_stack: [],
     form_values: {},
     checked_boxes: [],
+    open_details: [],
     viewport_w: viewport_w,
     viewport_h: viewport_h,
     scroll_y: 0.0
@@ -624,6 +667,7 @@ fn load_url(
       forward_stack: next_fwd,
       form_values: {},
       checked_boxes: initial_checked_boxes(doc),
+      open_details: Dom.initial_open_details(doc),
       viewport_w: base_state.viewport_w,
       viewport_h: base_state.viewport_h,
       scroll_y: 0.0
@@ -671,14 +715,43 @@ fn load_url(
     crc_tbl
   )
   (img_pairs, broken_imgs, jar3, _) = if is_html and cfg.max_images > 0
-    Net.fetch_images_with_crc_table(
-      network,
-      jar2,
-      resp.final_url,
-      Dom.image_srcs(doc),
-      cfg,
-      crc_tbl2
-    )
+    var all_img_srcs = Dom.image_srcs(doc)
+    has_css_url? = page_html.contains?("url(") or sheets.any?(fn(p) p.1.contains?("url(") end)
+    if has_css_url?
+      css_sum = Style.analyze_doc(doc)
+      var bg_sheets = []
+      for (_, css_text) in sheets
+        bg_sheets = bg_sheets.append(
+          Css.parse_stylesheet_for_doc(
+            css_text,
+            base_state.viewport_w,
+            css_sum.present_tags,
+            css_sum.present_classes,
+            css_sum.present_ids,
+            css_sum.present_attrs
+          )
+        )
+      end
+      for inline_css in Dom.style_texts(doc)
+        bg_sheets = bg_sheets.append(
+          Css.parse_stylesheet_for_doc(
+            inline_css,
+            base_state.viewport_w,
+            css_sum.present_tags,
+            css_sum.present_classes,
+            css_sum.present_ids,
+            css_sum.present_attrs
+          )
+        )
+      end
+      bg_styles = Style.compute_styles_with_summary(doc, css_sum, bg_sheets)
+      for bg_u in Style.collect_bg_image_urls(bg_styles)
+        if not all_img_srcs.contains?(bg_u)
+          all_img_srcs = all_img_srcs.append(bg_u)
+        end
+      end
+    end
+    Net.fetch_images_with_crc_table(network, jar2, resp.final_url, all_img_srcs, cfg, crc_tbl2)
   else
     ([], [], jar2, crc_tbl2)
   end
@@ -710,6 +783,7 @@ fn load_url(
     forward_stack: next_fwd,
     form_values: {},
     checked_boxes: initial_checked_boxes(doc),
+    open_details: Dom.initial_open_details(doc),
     viewport_w: base_state.viewport_w,
     viewport_h: base_state.viewport_h,
     scroll_y: 0.0
@@ -818,6 +892,7 @@ fn back_with_config(network: Network, state: TabState, cfg: Net.FetchConfig) : R
     forward_stack: state.forward_stack.append(HistoryEntry(url: state.url, title: cur_title)),
     form_values: state.form_values,
     checked_boxes: state.checked_boxes,
+    open_details: state.open_details,
     viewport_w: state.viewport_w,
     viewport_h: state.viewport_h,
     scroll_y: 0.0
@@ -857,6 +932,7 @@ fn forward_with_config(network: Network, state: TabState, cfg: Net.FetchConfig) 
     forward_stack: state.forward_stack.take(state.forward_stack.size - 1),
     form_values: state.form_values,
     checked_boxes: state.checked_boxes,
+    open_details: state.open_details,
     viewport_w: state.viewport_w,
     viewport_h: state.viewport_h,
     scroll_y: 0.0
@@ -906,6 +982,17 @@ fn toggle_checkbox(view: PageView, node_id: Int) : PageView
     st.checked_boxes = st.checked_boxes.filter(fn(id) id != node_id end)
   else
     st.checked_boxes = st.checked_boxes.append(node_id)
+  end
+  render_state(st)
+end
+
+## Toggles a `<details>` element's open state and re-renders the `PageView`.
+fn toggle_details(view: PageView, details_node_id: Int) : PageView
+  var st = view.state
+  if st.open_details.contains?(details_node_id)
+    st.open_details = st.open_details.filter(fn(id) id != details_node_id end)
+  else
+    st.open_details = st.open_details.append(details_node_id)
   end
   render_state(st)
 end
@@ -1003,6 +1090,9 @@ fn click_at_with_config(network: Network, view: PageView, x: Float, y: Float, cf
         Paint.HitCheckbox(name: _, value: _, checked?: _):
           next_view = toggle_checkbox(view, hr.node_id)
           Ok((next_view, "toggled"))
+        Paint.HitToggleDetails(details_node_id: det_id, open?: _):
+          next_view = toggle_details(view, det_id)
+          Ok((next_view, "toggled_details"))
         Paint.HitInput(name: _, input_type: _, value: _, placeholder: _): Ok((
           view,
           "focus_input:#{hr.node_id}"
@@ -1097,6 +1187,22 @@ fn agent_snapshot(view: PageView) : AgentSnapshot
               checked?: ch,
               form_node_id: None
             )
+          Paint.HitToggleDetails(details_node_id: _, open?: op): AgentRef(
+            ref_id: pos + 1,
+            role: "summary",
+            label: hr.label.trim,
+            node_id: hr.node_id,
+            x: hr.x,
+            y: hr.y,
+            w: hr.w,
+            h: hr.h,
+            href: None,
+            input_type: None,
+            name: None,
+            value: None,
+            checked?: op,
+            form_node_id: None
+          )
           Paint.HitSubmit(form_node_id: fid, name: n, value: v): AgentRef(
             ref_id: pos + 1,
             role: "button",
@@ -1125,7 +1231,7 @@ fn agent_snapshot(view: PageView) : AgentSnapshot
     viewport_h: view.layout.viewport_h,
     content_height: view.layout.content_height,
     refs: raw_refs,
-    text: Paint.to_plain_text(view.doc, view.styles)
+    text: Paint.to_plain_text_with_details(view.doc, view.styles, view.state.open_details.to_set)
   )
 end
 
@@ -1148,6 +1254,9 @@ fn format_agent_snapshot(snap: AgentSnapshot) : Text
       else if r.role == "checkbox"
         mark = if r.checked?: "x" else: " "
         "[#{r.ref_id}] checkbox [#{mark}] \"#{r.label}\""
+      else if r.role == "summary"
+        mark = if r.checked?: "open" else: "closed"
+        "[#{r.ref_id}] summary [#{mark}] \"#{r.label}\""
       else if r.role == "button"
         "[#{r.ref_id}] button \"#{r.label}\""
       else
@@ -1221,4 +1330,52 @@ test "session renders about:mobrowse, submits showcase form, and supports back/f
   # Jumping to another section on the same page succeeds with zero network responses queued!
   assert navigate(hash_net, hv1.state, "#sec") is Ok(hv2)
   assert hv2.state.scroll_y >= 290.0
+end
+
+test "session supports details toggle, summary snapshot refs, select options, and css background-image data URIs"
+  px_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAHElEQVR4nGOw2PvjP9/Sl/9x0Qz4JEE0w7AwAQDfXrDhGVYEAwAAAABJRU5ErkJggg=="
+  html = """
+    <html>
+      <head>
+        <style>
+          .hero { background-image: linear-gradient(90deg, #111827, #0284c7); background-image: url('#{px_png}'); width: 120px; height: 40px; }
+        </style>
+      </head>
+      <body>
+        <div class="hero">Banner</div>
+        <select name="lang"><option value="en">English</option><option value="mo" selected>Mo</option></select>
+        <details>
+          <summary>More Info</summary>
+          <p>Secret detail text</p>
+        </details>
+      </body>
+    </html>
+    """
+  net = Network.fake_scripted([("GET", "/p", [Network.Respond(response: Http.reply(200, html))])])
+  assert navigate(net, default_tab(800.0, 600.0).state, "http://example.org/p") is Ok(v)
+  assert not Paint.to_plain_text_with_details(v.doc, v.styles, v.state.open_details.to_set)
+    .contains?("Secret detail text")
+  assert v.display_list.commands.any?(fn(c)
+    c is Paint.DrawImage(x: _, y: _, w: _, h: _, img_w: _, img_h: _, rgba_b64: _, alt: _)
+  end)
+
+  snap0 = agent_snapshot(v)
+  sum_ref = snap0.refs.find(fn(r) r.role == "summary" end) or stop "summary ref"
+  assert not sum_ref.checked?
+  assert format_agent_snapshot(snap0).contains?("summary [closed] \"More Info\"")
+  sel_ref = snap0.refs.find(fn(r) r.role == "select" end) or stop "select ref"
+  assert sel_ref.value == Some("Mo")
+  v_en = set_input_value(v, sel_ref.node_id, "en")
+  snap_en = agent_snapshot(v_en)
+  assert (snap_en.refs.find(fn(r) r.role == "select" end) or stop "en select").value ==
+    Some("English")
+
+  assert click_at(net, v, sum_ref.x + 8.0, sum_ref.y + 6.0) is Ok((v_open, "toggled_details"))
+  assert Paint.to_plain_text_with_details(
+    v_open.doc,
+    v_open.styles,
+    v_open.state.open_details.to_set
+  ).contains?("Secret detail text")
+  snap1 = agent_snapshot(v_open)
+  assert format_agent_snapshot(snap1).contains?("summary [open] \"More Info\"")
 end

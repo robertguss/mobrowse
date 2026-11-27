@@ -19,7 +19,8 @@ ua_stylesheet,
 analyze_doc,
 compute_styles_with_summary,
 compute_styles,
-style_of
+style_of,
+collect_bg_image_urls
 use Mobrowse.Css
 use Mobrowse.Dom
 use Mobrowse.Selector
@@ -111,6 +112,8 @@ struct ComputedStyle
   display: Display
   color: Css.Color
   bg_color: Option(Css.Color)
+  bg_gradient: Option(Css.LinearGradient)
+  bg_image_url: Option(Text)
   border_color: Css.Color
   border_width: Edges
   border_radius: Float
@@ -183,33 +186,220 @@ struct DocSummary
   node_ids: List(Option(Text))
 end
 
-struct IndexedRule
-  origin: Int
-  order: Int
-  selector: Css.ComplexSelector
-  declarations: List(Css.Declaration)
-  req_anc_classes: List(Text)
-  req_anc_tags: List(Text)
-  has_custom?: Bool
-  has_important?: Bool
-  pseudo_elem: Option(Text)
+fn empty_opt_color() : Option(Css.Color)
+  None
 end
 
-struct RuleIndex
-  by_id: Map(Text, List(IndexedRule))
-  by_class: Map(Text, List(IndexedRule))
-  by_tag: Map(Text, List(IndexedRule))
-  by_attr: Map(Text, List(IndexedRule))
-  universal: List(IndexedRule)
-  pseudo_by_id: Map(Text, List(IndexedRule))
-  pseudo_by_class: Map(Text, List(IndexedRule))
-  pseudo_by_tag: Map(Text, List(IndexedRule))
-  pseudo_universal: List(IndexedRule)
-  has_pseudo_rules?: Bool
-  used_anc_classes: Set(Text)
-  used_anc_tags: Set(Text)
-  not_cache: Map(Text, List(Css.ComplexSelector))
-  total: Int
+fn empty_cp_map() : Map(Text, Text)
+  {}
+end
+
+fn mk_ua_box(
+  bg: Option(Css.Color),
+  brd_c: Css.Color,
+  brd_w: Edges,
+  brd_r: Float,
+  mar: Edges,
+  pad: Edges
+) : (Option(Css.Color), Css.Color, Edges, Float, Edges, Edges)
+  (bg, brd_c, brd_w, brd_r, mar, pad)
+end
+
+fn mk_node_inherit() : (
+  (Css.Color, Float, Float, Bool),
+  (Bool, Bool, Bool, TextAlign),
+  (TextTransform, Bool, Bool, Bool),
+  Map(Text, Text)
+)
+  (
+    (Css.rgb(17, 24, 39), 16.0, 1.4, false),
+    (false, false, false, AlignLeft),
+    (TransformNone, false, false, false),
+    {}
+  )
+end
+
+zero_e = Edges(top: 0.0, right: 0.0, bottom: 0.0, left: 0.0)
+def_gp = Css.default_grid_placement()
+default_ink_c = Css.rgb(17, 24, 39)
+default_brd_c = Css.rgb(203, 213, 225)
+no_bg_col = empty_opt_color()
+no_cp_map = empty_cp_map()
+default_ua_box = mk_ua_box(no_bg_col, default_brd_c, zero_e, 0.0, zero_e, zero_e)
+default_node_inherit = mk_node_inherit()
+
+fn build_element_style(
+  c_grp: (Css.Color, Float, Float, Bool),
+  t_grp: (Bool, Bool, Bool, TextAlign),
+  m_grp: (TextTransform, Bool, Bool, Bool),
+  cp: Map(Text, Text),
+  disp: Display,
+  box: (Option(Css.Color), Css.Color, Edges, Float, Edges, Edges)
+) : ComputedStyle
+  (col, fs, lh, b?) = c_grp
+  (it?, un?, mo?, ta) = t_grp
+  (tt, wsp?, wsn?, vh?) = m_grp
+  (bg_c, brd_c, brd_w, brd_r, mar, pad) = box
+  ComputedStyle(
+    display: disp,
+    color: col,
+    bg_color: bg_c,
+    bg_gradient: None,
+    bg_image_url: None,
+    border_color: brd_c,
+    border_width: brd_w,
+    border_radius: brd_r,
+    margin: mar,
+    margin_left_auto?: false,
+    margin_right_auto?: false,
+    padding: pad,
+    width: Css.LenAuto,
+    height: Css.LenAuto,
+    min_width: None,
+    max_width: None,
+    min_height: None,
+    max_height: None,
+    overflow_hidden?: false,
+    font_size: fs,
+    line_height: lh,
+    bold?: b?,
+    italic?: it?,
+    underline?: un?,
+    monospace?: mo?,
+    text_align: ta,
+    box_sizing: ContentBox,
+    flex_dir: FlexRow,
+    justify_content: JustifyStart,
+    align_items: AlignStretch,
+    flex_wrap?: false,
+    gap: 0.0,
+    row_gap: 0.0,
+    column_gap: 0.0,
+    flex_grow: 0.0,
+    flex_shrink: 1.0,
+    box_shadow: None,
+    grid_template_columns: [],
+    grid_template_rows: [],
+    grid_column: def_gp,
+    grid_row: def_gp,
+    position: Css.PosStatic,
+    top: None,
+    right: None,
+    bottom: None,
+    left: None,
+    z_index: None,
+    opacity: 1.0,
+    white_space_pre?: wsp?,
+    white_space_nowrap?: wsn?,
+    text_transform: tt,
+    text_overflow_ellipsis?: false,
+    float_mode: FloatNone,
+    clear_mode: ClearNone,
+    before_content: None,
+    after_content: None,
+    visibility_hidden?: vh?,
+    custom_props: cp
+  )
+end
+
+root_default_style = build_element_style(
+  default_node_inherit.0,
+  default_node_inherit.1,
+  default_node_inherit.2,
+  default_node_inherit.3,
+  DisplayBlock,
+  default_ua_box
+)
+
+fn extract_node_meta(st: ComputedStyle) : (
+  Bool,
+  Bool,
+  (
+    (Css.Color, Float, Float, Bool),
+    (Bool, Bool, Bool, TextAlign),
+    (TextTransform, Bool, Bool, Bool),
+    Map(Text, Text)
+  )
+)
+  case st
+    ComputedStyle(
+      display: disp,
+      color: col,
+      bg_color: _,
+      bg_gradient: _,
+      bg_image_url: _,
+      border_color: _,
+      border_width: _,
+      border_radius: _,
+      margin: _,
+      margin_left_auto?: _,
+      margin_right_auto?: _,
+      padding: _,
+      width: _,
+      height: _,
+      min_width: _,
+      max_width: _,
+      min_height: _,
+      max_height: _,
+      overflow_hidden?: _,
+      font_size: fs,
+      line_height: lh,
+      bold?: b?,
+      italic?: it?,
+      underline?: un?,
+      monospace?: mo?,
+      text_align: ta,
+      box_sizing: _,
+      flex_dir: _,
+      justify_content: _,
+      align_items: _,
+      flex_wrap?: _,
+      gap: _,
+      row_gap: _,
+      column_gap: _,
+      flex_grow: _,
+      flex_shrink: _,
+      box_shadow: _,
+      grid_template_columns: _,
+      grid_template_rows: _,
+      grid_column: _,
+      grid_row: _,
+      position: pos,
+      top: _,
+      right: _,
+      bottom: _,
+      left: _,
+      z_index: _,
+      opacity: op,
+      white_space_pre?: wsp?,
+      white_space_nowrap?: wsn?,
+      text_transform: tt,
+      text_overflow_ellipsis?: _,
+      float_mode: _,
+      clear_mode: _,
+      before_content: _,
+      after_content: _,
+      visibility_hidden?: vh?,
+      custom_props: cp
+    ):
+      disp_none? = disp == DisplayNone
+      reuse? = disp_none? or (pos == Css.PosStatic and op >= 1.0) or (
+        op > 0.0 and (disp == DisplayInline or disp == DisplayInlineBlock)
+      )
+      (disp_none?, reuse?, ((col, fs, lh, b?), (it?, un?, mo?, ta), (tt, wsp?, wsn?, vh?), cp))
+  end
+end
+
+fn inherit_from_inh(
+  inh: (
+    (Css.Color, Float, Float, Bool),
+    (Bool, Bool, Bool, TextAlign),
+    (TextTransform, Bool, Bool, Bool),
+    Map(Text, Text)
+  )
+) : ComputedStyle
+  (c_grp, t_grp, m_grp, cp) = inh
+  build_element_style(c_grp, t_grp, m_grp, cp, DisplayInline, default_ua_box)
 end
 
 ## Returns `Edges(top: 0.0, right: 0.0, bottom: 0.0, left: 0.0)`.
@@ -223,6 +413,8 @@ fn default_style() : ComputedStyle
     display: DisplayInline,
     color: Css.rgb(17, 24, 39),
     bg_color: None,
+    bg_gradient: None,
+    bg_image_url: None,
     border_color: Css.rgb(203, 213, 225),
     border_width: zero_edges(),
     border_radius: 0.0,
@@ -384,7 +576,8 @@ fn ua_stylesheet() : Css.Stylesheet
           "pre",
           "hr",
           "address",
-          "center"
+          "center",
+          "details"
         ],
         [("display", "block")]
       ),
@@ -448,19 +641,31 @@ fn ua_stylesheet() : Css.Stylesheet
         ["button", "input", "textarea", "select"],
         [("display", "inline-block"), ("font-size", "14px")]
       ),
-      ua_tags_rule(["center"], [("text-align", "center")])
+      ua_tags_rule(["center"], [("text-align", "center")]),
+      ua_tags_rule(["summary"], [("display", "block"), ("font-weight", "bold")])
     ]
   )
 end
 
+simple_supported_pseudos = [
+  "root",
+  "first-child",
+  "last-child",
+  "only-child",
+  "empty",
+  "link",
+  "any-link",
+  "checked",
+  "disabled"
+]
+  .to_set
+
 fn supported_pseudo?(p: Text) : Bool
-  case p
-    "root" | "first-child" | "last-child" | "only-child" | "empty" | "link" | "any-link" | "checked" | "disabled": true
-    _: p.starts_with?("nth-child(") or
-      p.starts_with?("not(") or
-      p.starts_with?("is(") or
-      p.starts_with?("where(")
-  end
+  simple_supported_pseudos.has?(p) or
+    p.starts_with?("nth-child(") or
+    p.starts_with?("not(") or
+    p.starts_with?("is(") or
+    p.starts_with?("where(")
 end
 
 fn parse_css_content(val: Text) : Option(Text)
@@ -515,37 +720,52 @@ fn parse_css_content(val: Text) : Option(Text)
 end
 
 fn selector_possible?(
-  sel: Css.ComplexSelector,
+  sel_parts: List((Option(Css.Combinator), Css.SimpleSelector)),
   present_tags: Set(Text),
   present_classes: Set(Text),
   present_ids: Set(Text),
   present_attrs: Set(Text)
 ) : Bool
-  last_idx = sel.parts.size - 1
-  for (idx, (_, s)) in sel.parts.enumerate
-    if s.pseudo_element?
-      return false if idx != last_idx
-      case s.pseudo_elem
-        Some("before") | Some("after"): Unit
-        Some(_) | None: return false
-      end
-    end
-    for p in s.pseudos
-      return false if not supported_pseudo?(p)
-    end
-    if s.id is Some(id_name)
-      return false if not present_ids.has?(id_name)
-    end
-    case s.tag
-      Some(t) if t != "*": return false if not present_tags.has?(t)
-      Some(_): Unit
-      None: Unit
-    end
-    for cls in s.classes
-      return false if not present_classes.has?(cls)
-    end
-    for a in s.attrs
-      return false if not present_attrs.has?(a.name)
+  last_idx = sel_parts.size - 1
+  for (idx, (_, s)) in sel_parts.enumerate
+    case s
+      Css.SimpleSelector(
+        tag: s_tag,
+        id: s_id,
+        classes: s_classes,
+        attrs: s_attrs,
+        pseudos: s_pseudos,
+        pseudo_element?: s_pe?,
+        pseudo_elem: s_pe_name
+      ):
+        if s_pe?
+          return false if idx != last_idx
+          case s_pe_name
+            Some("before") | Some("after"): Unit
+            Some(_) | None: return false
+          end
+        end
+        for p in s_pseudos
+          return false if not supported_pseudo?(p)
+        end
+        if s_id is Some(id_name)
+          return false if not present_ids.has?(id_name)
+        end
+        case s_tag
+          Some(t) if t != "*": return false if not present_tags.has?(t)
+          Some(_): Unit
+          None: Unit
+        end
+        for cls in s_classes
+          return false if not present_classes.has?(cls)
+        end
+        for a in s_attrs
+          case a
+            Css.AttrSelector(name: a_name, op: _, value: _): return false if not present_attrs.has?(
+              a_name
+            )
+          end
+        end
     end
   end
   true
@@ -553,45 +773,693 @@ end
 
 fn ancestor_requirements(parts: List((Option(Css.Combinator), Css.SimpleSelector))) : (
   List(Text),
-  List(Text)
+  List(Text),
+  List(Text),
+  Bool
 )
-  return ([], []) if parts.size <= 1
-  var i = 1
-  while i < parts.size
-    (comb_opt, _) = case parts.get(i)
-      Some(p): p
-      None: return ([], [])
-    end
-    case comb_opt
-      Some(Css.CombDescendant) | Some(Css.CombChild): Unit
-      Some(Css.CombAdjSibling) | Some(Css.CombGenSibling) | None: return ([], [])
-    end
-    i += 1
-  end
+  return ([], [], [], false) if parts.size <= 1
   var req_cls = []
   var req_tags = []
+  var req_ids = []
   var j = 0
   while j < parts.size - 1
-    case parts.get(j)
-      Some((_, s)):
-        for c in s.classes
-          if not req_cls.contains?(c)
-            req_cls = req_cls.append(c)
-          end
-        end
-        case s.tag
-          Some(t) if t != "*":
-            if not req_tags.contains?(t)
-              req_tags = req_tags.append(t)
+    next_comb = case parts.get(j + 1)
+      Some((co, _)): co
+      None: None
+    end
+    is_anc_comb? = case next_comb
+      Some(Css.CombDescendant) | Some(Css.CombChild): true
+      Some(Css.CombAdjSibling) | Some(Css.CombGenSibling) | None: false
+    end
+    if is_anc_comb?
+      case parts.get(j)
+        Some((
+          _,
+          Css.SimpleSelector(
+            tag: s_tag,
+            id: s_id,
+            classes: s_classes,
+            attrs: _,
+            pseudos: _,
+            pseudo_element?: _,
+            pseudo_elem: _
+          )
+        )):
+          for c in s_classes
+            if not req_cls.contains?(c)
+              req_cls = req_cls.append(c)
             end
-          Some(_): Unit
-          None: Unit
-        end
-      None: Unit
+          end
+          case s_tag
+            Some(t) if t != "*":
+              if not req_tags.contains?(t)
+                req_tags = req_tags.append(t)
+              end
+            Some(_): Unit
+            None: Unit
+          end
+          if s_id is Some(id_v)
+            if not req_ids.contains?(id_v)
+              req_ids = req_ids.append(id_v)
+            end
+          end
+        None: Unit
+      end
     end
     j += 1
   end
-  (req_cls, req_tags)
+  var anc_exact? = false
+  if parts.size == 2
+    if parts.get(0) is Some((_, a0)) and parts.get(1) is Some((Some(Css.CombDescendant), _))
+      case a0
+        Css.SimpleSelector(
+          tag: a0_tag,
+          id: a0_id,
+          classes: a0_classes,
+          attrs: a0_attrs,
+          pseudos: a0_pseudos,
+          pseudo_element?: a0_pe?,
+          pseudo_elem: _
+        ):
+          if a0_attrs.empty? and a0_pseudos.empty? and not a0_pe?
+            no_tag? = case a0_tag
+              None: true
+              Some(t): t == "*"
+            end
+            has_tag? = case a0_tag
+              Some(t): t != "*"
+              None: false
+            end
+            if (no_tag? and a0_id is None and a0_classes.size == 1) or (
+              no_tag? and a0_id is Some(_) and a0_classes.empty?
+            ) or (has_tag? and a0_id is None and a0_classes.empty?)
+              anc_exact? = true
+            end
+          end
+      end
+    end
+  end
+  (req_cls, req_tags, req_ids, anc_exact?)
+end
+
+fn cache_nested_pseudos(
+  sels: List(Css.ComplexSelector),
+  cache_in: Map(Text, List(Css.ComplexSelector))
+) : Map(Text, List(Css.ComplexSelector))
+  var cache = cache_in
+  for s in sels
+    case s
+      Css.ComplexSelector(parts: s_parts, specificity: _):
+        for (_, sp) in s_parts
+          case sp
+            Css.SimpleSelector(
+              tag: _,
+              id: _,
+              classes: _,
+              attrs: _,
+              pseudos: sp_pseudos,
+              pseudo_element?: _,
+              pseudo_elem: _
+            ):
+              for p in sp_pseudos
+                if (p.starts_with?("not(") or p.starts_with?("is(") or p.starts_with?("where(")) and
+                  p.ends_with?(")") and
+                  not cache.has?(p)
+                  pbs = p.bytes
+                  pref_len = if p.starts_with?("is(")
+                    3
+                  else if p.starts_with?("where(")
+                    6
+                  else
+                    4
+                  end
+                  inner = (pbs.slice(pref_len, pbs.size - 1).decode_utf8 or "").trim
+                  parsed = Css.parse_selector_list(inner)
+                  cache = cache.set(p, parsed)
+                  cache = cache_nested_pseudos(parsed, cache)
+                end
+              end
+          end
+        end
+    end
+  end
+  cache
+end
+
+fn cache_sel_nested_pseudos(
+  s_parts: List((Option(Css.Combinator), Css.SimpleSelector)),
+  cache_in: Map(Text, List(Css.ComplexSelector))
+) : Map(Text, List(Css.ComplexSelector))
+  var cache = cache_in
+  for (_, sp) in s_parts
+    case sp
+      Css.SimpleSelector(
+        tag: _,
+        id: _,
+        classes: _,
+        attrs: _,
+        pseudos: sp_pseudos,
+        pseudo_element?: _,
+        pseudo_elem: _
+      ):
+        for p in sp_pseudos
+          if (p.starts_with?("not(") or p.starts_with?("is(") or p.starts_with?("where(")) and
+            p.ends_with?(")") and
+            not cache.has?(p)
+            pbs = p.bytes
+            pref_len = if p.starts_with?("is(")
+              3
+            else if p.starts_with?("where(")
+              6
+            else
+              4
+            end
+            inner = (pbs.slice(pref_len, pbs.size - 1).decode_utf8 or "").trim
+            parsed = Css.parse_selector_list(inner)
+            cache = cache.set(p, parsed)
+            cache = cache_nested_pseudos(parsed, cache)
+          end
+        end
+    end
+  end
+  cache
+end
+
+fn selector_needs_sibling_info?(
+  sel_parts: List((Option(Css.Combinator), Css.SimpleSelector)),
+  not_cache: Map(Text, List(Css.ComplexSelector))
+) : Bool
+  for (comb_opt, sp) in sel_parts
+    case comb_opt
+      Some(Css.CombAdjSibling) | Some(Css.CombGenSibling): return true
+      Some(Css.CombChild) | Some(Css.CombDescendant) | None: Unit
+    end
+    case sp
+      Css.SimpleSelector(
+        tag: _,
+        id: _,
+        classes: _,
+        attrs: _,
+        pseudos: sp_pseudos,
+        pseudo_element?: _,
+        pseudo_elem: _
+      ):
+        for p in sp_pseudos
+          if p == "first-child" or
+            p == "last-child" or
+            p == "only-child" or
+            p.starts_with?("nth-child(")
+            return true
+          end
+          if (p.starts_with?("not(") or p.starts_with?("is(") or p.starts_with?("where(")) and
+            not_cache.get(p) is Some(inner)
+            for isel in inner
+              return true if selector_needs_sibling_info?(isel.parts, not_cache)
+            end
+          end
+        end
+    end
+  end
+  false
+end
+
+fn count_doc_classes(node_classes: List(List(Text))) : Map(Text, Int)
+  var counts = {}
+  for clist in node_classes
+    for c in clist
+      counts = counts.set(c, (counts.get(c) or 0) + 1)
+    end
+  end
+  counts
+end
+
+fn rarest_class(classes: List(Text), class_counts: Map(Text, Int)) : Option(Text)
+  return classes.first if classes.size <= 1
+  var best = classes.first or ""
+  var best_cnt = class_counts.get(best) or 999999
+  for c in classes.drop(1)
+    cnt = class_counts.get(c) or 999999
+    if cnt < best_cnt
+      best = c
+      best_cnt = cnt
+    end
+  end
+  Some(best)
+end
+
+fn universal_where_tags(s_pseudos: List(Text), not_cache: Map(Text, List(Css.ComplexSelector))) : Option(
+  List(Text)
+)
+  for p in s_pseudos
+    if (p.starts_with?("where(") or p.starts_with?("is(")) and p.ends_with?(")")
+      if not_cache.get(p) is Some(inner) and not inner.empty?
+        var tags = []
+        var all_ok? = true
+        for s in inner
+          s_parts = s.parts
+          if s_parts.size != 1
+            all_ok? = false
+            break
+          end
+          (_, sp) = case s_parts.first
+            Some(part): part
+            None:
+              all_ok? = false
+              break
+          end
+          case sp
+            Css.SimpleSelector(
+              tag: sp_tag,
+              id: _,
+              classes: _,
+              attrs: _,
+              pseudos: _,
+              pseudo_element?: sp_pe?,
+              pseudo_elem: _
+            ):
+              if sp_pe?
+                all_ok? = false
+                break
+              end
+              case sp_tag
+                Some(t) if t != "*":
+                  if not tags.contains?(t)
+                    tags = tags.append(t)
+                  end
+                Some(_) | None:
+                  all_ok? = false
+                  break
+              end
+          end
+        end
+        if all_ok? and not tags.empty?
+          return Some(tags)
+        end
+      end
+    end
+  end
+  None
+end
+
+fn add_idx_entry(
+  m: Map(
+    Text,
+    List(
+      (
+        ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+        (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+        (List(Text), List(Text), List(Text), Bool, Bool),
+        List((Option(Css.Combinator), Css.SimpleSelector))
+      )
+    )
+  ),
+  key: Text,
+  entry: (
+    ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+    (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+    (List(Text), List(Text), List(Text), Bool, Bool),
+    List((Option(Css.Combinator), Css.SimpleSelector))
+  )
+) : Map(
+  Text,
+  List(
+    (
+      ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+      (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+      (List(Text), List(Text), List(Text), Bool, Bool),
+      List((Option(Css.Combinator), Css.SimpleSelector))
+    )
+  )
+)
+  prev = m.get(key) or []
+  m.set(key, prev.append(entry))
+end
+
+fn scan_rule_decl_flags(decls: List(Css.Declaration)) : (Bool, Bool, Bool)
+  var r_custom? = false
+  var r_imp? = false
+  var has_useful_content? = false
+  for d in decls
+    case d
+      Css.Declaration(property: dp, value: dv, important?: dimp?):
+        if dp.starts_with?("--")
+          r_custom? = true
+        end
+        if dimp?
+          r_imp? = true
+        end
+        if dp == "content"
+          if dv.contains?("var(") or dv.contains?("VAR(") or parse_css_content(dv) is Some(_)
+            has_useful_content? = true
+          end
+        end
+    end
+  end
+  (r_custom?, r_imp?, has_useful_content?)
+end
+
+fn add_items_to_set(s_in: Set(Text), items: List(Text)) : Set(Text)
+  return s_in if items.empty?
+  var out = s_in
+  for item in items
+    if not out.has?(item)
+      out = out.add(item)
+    end
+  end
+  out
+end
+
+fn insert_pseudo_entry(
+  p_buckets: (
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    List(
+      (
+        ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+        (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+        (List(Text), List(Text), List(Text), Bool, Bool),
+        List((Option(Css.Combinator), Css.SimpleSelector))
+      )
+    )
+  ),
+  ls_id: Option(Text),
+  ls_classes: List(Text),
+  ls_tag: Option(Text),
+  ls_attrs: List(Css.AttrSelector),
+  class_counts: Map(Text, Int),
+  entry: (
+    ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+    (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+    (List(Text), List(Text), List(Text), Bool, Bool),
+    List((Option(Css.Combinator), Css.SimpleSelector))
+  )
+) : (
+  Map(
+    Text,
+    List(
+      (
+        ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+        (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+        (List(Text), List(Text), List(Text), Bool, Bool),
+        List((Option(Css.Combinator), Css.SimpleSelector))
+      )
+    )
+  ),
+  Map(
+    Text,
+    List(
+      (
+        ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+        (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+        (List(Text), List(Text), List(Text), Bool, Bool),
+        List((Option(Css.Combinator), Css.SimpleSelector))
+      )
+    )
+  ),
+  Map(
+    Text,
+    List(
+      (
+        ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+        (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+        (List(Text), List(Text), List(Text), Bool, Bool),
+        List((Option(Css.Combinator), Css.SimpleSelector))
+      )
+    )
+  ),
+  Map(
+    Text,
+    List(
+      (
+        ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+        (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+        (List(Text), List(Text), List(Text), Bool, Bool),
+        List((Option(Css.Combinator), Css.SimpleSelector))
+      )
+    )
+  ),
+  List(
+    (
+      ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+      (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+      (List(Text), List(Text), List(Text), Bool, Bool),
+      List((Option(Css.Combinator), Css.SimpleSelector))
+    )
+  )
+)
+  (p_by_id, p_by_class, p_by_tag, p_by_attr, p_universal) = p_buckets
+  case ls_id
+    Some(id_name): (
+      add_idx_entry(p_by_id, id_name, entry),
+      p_by_class,
+      p_by_tag,
+      p_by_attr,
+      p_universal
+    )
+    None:
+      case rarest_class(ls_classes, class_counts)
+        Some(cls_name): (
+          p_by_id,
+          add_idx_entry(p_by_class, cls_name, entry),
+          p_by_tag,
+          p_by_attr,
+          p_universal
+        )
+        None:
+          case ls_tag
+            Some(tag_name) if tag_name != "*": (
+              p_by_id,
+              p_by_class,
+              add_idx_entry(p_by_tag, tag_name, entry),
+              p_by_attr,
+              p_universal
+            )
+            Some(_) | None:
+              case ls_attrs.first
+                Some(Css.AttrSelector(name: a_name, op: _, value: _)): (
+                  p_by_id,
+                  p_by_class,
+                  p_by_tag,
+                  add_idx_entry(p_by_attr, a_name, entry),
+                  p_universal
+                )
+                None: (p_by_id, p_by_class, p_by_tag, p_by_attr, p_universal.append(entry))
+              end
+          end
+      end
+  end
+end
+
+fn insert_norm_entry(
+  norm_b: (
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    List(
+      (
+        ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+        (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+        (List(Text), List(Text), List(Text), Bool, Bool),
+        List((Option(Css.Combinator), Css.SimpleSelector))
+      )
+    )
+  ),
+  ls_id: Option(Text),
+  ls_classes: List(Text),
+  ls_tag: Option(Text),
+  ls_attrs: List(Css.AttrSelector),
+  ls_pseudos: List(Text),
+  class_counts: Map(Text, Int),
+  not_cache: Map(Text, List(Css.ComplexSelector)),
+  entry: (
+    ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+    (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+    (List(Text), List(Text), List(Text), Bool, Bool),
+    List((Option(Css.Combinator), Css.SimpleSelector))
+  )
+) : (
+  Map(
+    Text,
+    List(
+      (
+        ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+        (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+        (List(Text), List(Text), List(Text), Bool, Bool),
+        List((Option(Css.Combinator), Css.SimpleSelector))
+      )
+    )
+  ),
+  Map(
+    Text,
+    List(
+      (
+        ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+        (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+        (List(Text), List(Text), List(Text), Bool, Bool),
+        List((Option(Css.Combinator), Css.SimpleSelector))
+      )
+    )
+  ),
+  Map(
+    Text,
+    List(
+      (
+        ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+        (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+        (List(Text), List(Text), List(Text), Bool, Bool),
+        List((Option(Css.Combinator), Css.SimpleSelector))
+      )
+    )
+  ),
+  Map(
+    Text,
+    List(
+      (
+        ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+        (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+        (List(Text), List(Text), List(Text), Bool, Bool),
+        List((Option(Css.Combinator), Css.SimpleSelector))
+      )
+    )
+  ),
+  List(
+    (
+      ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+      (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+      (List(Text), List(Text), List(Text), Bool, Bool),
+      List((Option(Css.Combinator), Css.SimpleSelector))
+    )
+  )
+)
+  (by_id, by_class, by_tag, by_attr, universal) = norm_b
+  case ls_id
+    Some(id_name): (add_idx_entry(by_id, id_name, entry), by_class, by_tag, by_attr, universal)
+    None:
+      case rarest_class(ls_classes, class_counts)
+        Some(cls_name): (
+          by_id,
+          add_idx_entry(by_class, cls_name, entry),
+          by_tag,
+          by_attr,
+          universal
+        )
+        None:
+          case ls_tag
+            Some(tag_name) if tag_name != "*": (
+              by_id,
+              by_class,
+              add_idx_entry(by_tag, tag_name, entry),
+              by_attr,
+              universal
+            )
+            Some(_) | None:
+              case ls_attrs.first
+                Some(Css.AttrSelector(name: a_name, op: _, value: _)): (
+                  by_id,
+                  by_class,
+                  by_tag,
+                  add_idx_entry(by_attr, a_name, entry),
+                  universal
+                )
+                None:
+                  if ls_pseudos.contains?("root")
+                    (by_id, by_class, add_idx_entry(by_tag, "html", entry), by_attr, universal)
+                  else if universal_where_tags(ls_pseudos, not_cache) is Some(wtags)
+                    var bt = by_tag
+                    for wt in wtags
+                      bt = add_idx_entry(bt, wt, entry)
+                    end
+                    (by_id, by_class, bt, by_attr, universal)
+                  else
+                    (by_id, by_class, by_tag, by_attr, universal.append(entry))
+                  end
+              end
+          end
+      end
+  end
 end
 
 fn build_rule_index(
@@ -599,182 +1467,231 @@ fn build_rule_index(
   present_tags: Set(Text),
   present_classes: Set(Text),
   present_ids: Set(Text),
-  present_attrs: Set(Text)
-) : RuleIndex
-  var by_id = {}
-  var by_class = {}
-  var by_tag = {}
-  var by_attr = {}
-  var universal = []
-  var p_by_id = {}
-  var p_by_class = {}
-  var p_by_tag = {}
-  var p_universal = []
+  present_attrs: Set(Text),
+  class_counts: Map(Text, Int)
+) : (
+  (
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    List(
+      (
+        ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+        (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+        (List(Text), List(Text), List(Text), Bool, Bool),
+        List((Option(Css.Combinator), Css.SimpleSelector))
+      )
+    )
+  ),
+  (
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    List(
+      (
+        ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+        (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+        (List(Text), List(Text), List(Text), Bool, Bool),
+        List((Option(Css.Combinator), Css.SimpleSelector))
+      )
+    )
+  ),
+  (Bool, Bool, Set(Text), Set(Text), Set(Text)),
+  Map(Text, List(Css.ComplexSelector)),
+  Int
+)
+  var norm_b = ({}, {}, {}, {}, [])
+  var pseudo_b = ({}, {}, {}, {}, [])
   var has_pseudo? = false
+  var needs_sib? = false
   var used_anc_classes = Set.empty
   var used_anc_tags = Set.empty
+  var used_anc_ids = Set.empty
   var not_cache = {}
   var order = 0
   var total = 0
   for (origin, sheet) in sheets
     for rule in sheet.rules
-      continue if rule.declarations.empty?
-      var r_custom? = false
-      var r_imp? = false
-      var has_useful_content? = false
-      for d in rule.declarations
-        if d.property.starts_with?("--")
-          r_custom? = true
-        end
-        if d.important?
-          r_imp? = true
-        end
-        if d.property == "content"
-          if d.value.contains?("var(") or
-            d.value.contains?("VAR(") or
-            parse_css_content(d.value) is Some(_)
-            has_useful_content? = true
-          end
-        end
+      (rule_sels, rule_decls) = case rule
+        Css.Rule(selectors: rs, declarations: rd): (rs, rd)
       end
-      for sel in rule.selectors
-        continue if sel.parts.empty?
-        (_, last_simple) = case sel.parts.last
+      continue if rule_decls.empty?
+      (r_custom?, r_imp?, has_useful_content?) = scan_rule_decl_flags(rule_decls)
+      for sel in rule_sels
+        (sel_parts, sel_spec) = case sel
+          Css.ComplexSelector(parts: sp, specificity: ss): (sp, ss)
+        end
+        continue if sel_parts.empty?
+        (_, last_simple) = case sel_parts.last
           Some(p): p
           None: break
         end
-        is_pseudo_rule? = last_simple.pseudo_element?
+        (ls_tag, ls_id, ls_classes, ls_attrs, ls_pseudos, is_pseudo_rule?, ls_pe_name) = case last_simple
+          Css.SimpleSelector(
+            tag: a,
+            id: b,
+            classes: c,
+            attrs: d,
+            pseudos: e,
+            pseudo_element?: f,
+            pseudo_elem: g
+          ): (a, b, c, d, e, f, g)
+        end
         if is_pseudo_rule?
           continue if not has_useful_content?
-          case last_simple.pseudo_elem
+          case ls_pe_name
             Some("before") | Some("after"): Unit
             Some(_) | None: continue
           end
         end
         total += 1
         continue if not selector_possible?(
-          sel,
+          sel_parts,
           present_tags,
           present_classes,
           present_ids,
           present_attrs
         )
-        (req_cls, req_tags) = ancestor_requirements(sel.parts)
-        for rc in req_cls
-          if not used_anc_classes.has?(rc)
-            used_anc_classes = used_anc_classes.add(rc)
-          end
+        single_part? = sel_parts.size == 1
+        (req_cls, req_tags, req_ids, anc_exact?) = if single_part?
+          ([], [], [], false)
+        else
+          ancestor_requirements(sel_parts)
         end
-        for rt in req_tags
-          if not used_anc_tags.has?(rt)
-            used_anc_tags = used_anc_tags.add(rt)
-          end
+        used_anc_classes = add_items_to_set(used_anc_classes, req_cls)
+        used_anc_tags = add_items_to_set(used_anc_tags, req_tags)
+        used_anc_ids = add_items_to_set(used_anc_ids, req_ids)
+        not_cache = cache_sel_nested_pseudos(sel_parts, not_cache)
+        if not needs_sib? and selector_needs_sibling_info?(sel_parts, not_cache)
+          needs_sib? = true
         end
-        for (_, sp) in sel.parts
-          for p in sp.pseudos
-            if (p.starts_with?("not(") or p.starts_with?("is(") or p.starts_with?("where(")) and
-              p.ends_with?(")") and
-              not not_cache.has?(p)
-              pbs = p.bytes
-              pref_len = if p.starts_with?("is(")
-                3
-              else if p.starts_with?("where(")
-                6
-              else
-                4
-              end
-              inner = (pbs.slice(pref_len, pbs.size - 1).decode_utf8 or "").trim
-              not_cache = not_cache.set(p, Css.parse_selector_list(inner))
-            end
-          end
-        end
-        entry = IndexedRule(
-          origin: origin,
-          order: order,
-          selector: sel,
-          declarations: rule.declarations,
-          req_anc_classes: req_cls,
-          req_anc_tags: req_tags,
-          has_custom?: r_custom?,
-          has_important?: r_imp?,
-          pseudo_elem: if is_pseudo_rule?: last_simple.pseudo_elem else: None
+        entry = (
+          (
+            (origin, sel_spec, order),
+            (r_custom?, r_imp?),
+            rule_decls,
+            if is_pseudo_rule?: ls_pe_name else: None
+          ),
+          (ls_tag, ls_id, ls_classes, ls_attrs, ls_pseudos),
+          (req_cls, req_tags, req_ids, anc_exact?, single_part?),
+          sel_parts
         )
         order += 1
         if is_pseudo_rule?
           has_pseudo? = true
-          case last_simple.id
-            Some(id_name): p_by_id = p_by_id.update(id_name, [], fn(prev) prev.append(entry) end)
-            None:
-              case last_simple.classes.first
-                Some(cls_name): p_by_class = p_by_class.update(
-                  cls_name,
-                  [],
-                  fn(prev) prev.append(entry) end
-                )
-                None:
-                  case last_simple.tag
-                    Some(tag_name) if tag_name != "*": p_by_tag = p_by_tag.update(
-                      tag_name,
-                      [],
-                      fn(prev) prev.append(entry) end
-                    )
-                    Some(_) | None: p_universal = p_universal.append(entry)
-                  end
-              end
-          end
+          pseudo_b = insert_pseudo_entry(
+            pseudo_b,
+            ls_id,
+            ls_classes,
+            ls_tag,
+            ls_attrs,
+            class_counts,
+            entry
+          )
         else
-          case last_simple.id
-            Some(id_name): by_id = by_id.update(id_name, [], fn(prev) prev.append(entry) end)
-            None:
-              case last_simple.classes.first
-                Some(cls_name): by_class = by_class.update(
-                  cls_name,
-                  [],
-                  fn(prev) prev.append(entry) end
-                )
-                None:
-                  case last_simple.tag
-                    Some(tag_name) if tag_name != "*": by_tag = by_tag.update(
-                      tag_name,
-                      [],
-                      fn(prev) prev.append(entry) end
-                    )
-                    Some(_) | None:
-                      case last_simple.attrs.first
-                        Some(a): by_attr = by_attr.update(
-                          a.name,
-                          [],
-                          fn(prev) prev.append(entry) end
-                        )
-                        None:
-                          if last_simple.pseudos.contains?("root")
-                            by_tag = by_tag.update("html", [], fn(prev) prev.append(entry) end)
-                          else
-                            universal = universal.append(entry)
-                          end
-                      end
-                  end
-              end
-          end
+          norm_b = insert_norm_entry(
+            norm_b,
+            ls_id,
+            ls_classes,
+            ls_tag,
+            ls_attrs,
+            ls_pseudos,
+            class_counts,
+            not_cache,
+            entry
+          )
         end
       end
     end
   end
-  RuleIndex(
-    by_id: by_id,
-    by_class: by_class,
-    by_tag: by_tag,
-    by_attr: by_attr,
-    universal: universal,
-    pseudo_by_id: p_by_id,
-    pseudo_by_class: p_by_class,
-    pseudo_by_tag: p_by_tag,
-    pseudo_universal: p_universal,
-    has_pseudo_rules?: has_pseudo?,
-    used_anc_classes: used_anc_classes,
-    used_anc_tags: used_anc_tags,
-    not_cache: not_cache,
-    total: total
+  (
+    norm_b,
+    pseudo_b,
+    (has_pseudo?, needs_sib?, used_anc_classes, used_anc_tags, used_anc_ids),
+    not_cache,
+    total
   )
 end
 
@@ -1412,18 +2329,7 @@ fn apply_grid_position_decl(st: ComputedStyle, val: Text, prop: Text) : Computed
   out
 end
 
-fn apply_declaration(st: ComputedStyle, parent: ComputedStyle, decl: Css.Declaration) : ComputedStyle
-  raw_val = decl.value.trim
-  val = if raw_val.contains?("(") and (raw_val.contains?("var(") or raw_val.contains?("VAR("))
-    case resolve_vars(raw_val, st.custom_props, Set.empty, 0)
-      Some(resolved): resolved.trim
-      None: return st
-    end
-  else
-    raw_val
-  end
-
-  prop = decl.property
+fn apply_resolved_decl(st: ComputedStyle, parent: ComputedStyle, prop: Text, val: Text) : ComputedStyle
   var out = st
   case prop
     "display":
@@ -1471,17 +2377,55 @@ fn apply_declaration(st: ComputedStyle, parent: ComputedStyle, decl: Css.Declara
       else if Css.parse_color(val) is Some(c)
         out.bg_color = if c.a == 0: None else: Some(c)
       end
+    "background-image":
+      low = val.ascii_lowercase
+      if low == "none"
+        out.bg_gradient = None
+        out.bg_image_url = None
+      else if val.contains?("(")
+        if low.contains?("gradient(") and Css.parse_linear_gradient(val) is Some(g)
+          out.bg_gradient = Some(g)
+          out.bg_image_url = None
+        else if low.contains?("url(") and Css.parse_css_url(val) is Some(u)
+          out.bg_image_url = Some(u)
+          out.bg_gradient = None
+        end
+      end
     "background":
       low = val.ascii_lowercase
       if low == "none" or low == "transparent"
         out.bg_color = None
+        out.bg_gradient = None
+        out.bg_image_url = None
+      else if val.contains?("(") and
+        low.contains?("gradient(") and
+        Css.parse_linear_gradient(val) is Some(g)
+        out.bg_gradient = Some(g)
+        out.bg_image_url = None
+      else if val.contains?("(") and low.contains?("url(") and Css.parse_css_url(val) is Some(u)
+        out.bg_image_url = Some(u)
+        out.bg_gradient = None
       else if Css.parse_color(val) is Some(c)
         out.bg_color = if c.a == 0: None else: Some(c)
+        out.bg_gradient = None
+        out.bg_image_url = None
       else
+        out.bg_gradient = None
+        out.bg_image_url = None
+        var set_col? = false
+        var set_img? = false
+        has_grad? = val.contains?("(") and low.contains?("gradient(")
+        has_url? = val.contains?("(") and low.contains?("url(")
         for tok in Css.split_ws_top_level(val)
-          if Css.parse_color(tok) is Some(c)
+          if not set_img? and has_grad? and Css.parse_linear_gradient(tok) is Some(g)
+            out.bg_gradient = Some(g)
+            set_img? = true
+          else if not set_img? and has_url? and Css.parse_css_url(tok) is Some(u)
+            out.bg_image_url = Some(u)
+            set_img? = true
+          else if not set_col? and Css.parse_color(tok) is Some(c)
             out.bg_color = if c.a == 0: None else: Some(c)
-            break
+            set_col? = true
           end
         end
       end
@@ -1599,6 +2543,30 @@ fn apply_declaration(st: ComputedStyle, parent: ComputedStyle, decl: Css.Declara
   out
 end
 
+fn apply_decl_with_cache(
+  st: ComputedStyle,
+  parent: ComputedStyle,
+  decl: Css.Declaration,
+  vcache: Map(Text, Option(Text))
+) : (ComputedStyle, Option(Map(Text, Option(Text))))
+  raw_val = decl.value.trim
+  case vcache.get(raw_val)
+    Some(Some(cached_res)): (apply_resolved_decl(st, parent, decl.property, cached_res), None)
+    Some(None): (st, None)
+    None:
+      r_opt = case resolve_vars(raw_val, st.custom_props, Set.empty, 0)
+        Some(s): Some(s.trim)
+        None: None
+      end
+      next_vc = vcache.set(raw_val, r_opt)
+      next_st = case r_opt
+        Some(res): apply_resolved_decl(st, parent, decl.property, res)
+        None: st
+      end
+      (next_st, Some(next_vc))
+  end
+end
+
 fn attr_in_list(attrs: List((Text, Text)), name: Text) : Option(Text)
   for (ak, av) in attrs
     return Some(av) if ak == name
@@ -1618,81 +2586,221 @@ fn node_attrs(doc: Dom.Document, node_id: Int) : List((Text, Text))
 end
 
 fn matches_attr_fast?(attrs: List((Text, Text)), a: Css.AttrSelector) : Bool
-  case attr_in_list(attrs, a.name)
-    None: false
-    Some(val):
-      case a.op
-        Css.AttrExists: true
-        Css.AttrExact: val == a.value
-        Css.AttrWord: val.words.contains?(a.value)
-        Css.AttrPrefix: not a.value.empty? and val.starts_with?(a.value)
-        Css.AttrSuffix: not a.value.empty? and val.ends_with?(a.value)
-        Css.AttrSubstr: not a.value.empty? and val.contains?(a.value)
+  case a
+    Css.AttrSelector(name: a_name, op: a_op, value: a_val):
+      case attr_in_list(attrs, a_name)
+        None: false
+        Some(val):
+          case a_op
+            Css.AttrExists: true
+            Css.AttrExact: val == a_val
+            Css.AttrWord: val.words.contains?(a_val)
+            Css.AttrPrefix: not a_val.empty? and val.starts_with?(a_val)
+            Css.AttrSuffix: not a_val.empty? and val.ends_with?(a_val)
+            Css.AttrSubstr: not a_val.empty? and val.contains?(a_val)
+          end
       end
   end
 end
 
-fn prev_element_sibling_fast(doc: Dom.Document, node_tags: List(Option(Text)), node_id: Int) : Option(
-  Int
-)
-  n = try doc.nodes.get(node_id)
-  pid = try n.parent
-  pn = try doc.nodes.get(pid)
-  var prev = None
-  for sid in pn.children
-    if (node_tags.get(sid) or None) is Some(_)
-      return prev if sid == node_id
-      prev = Some(sid)
+fn build_node_parents(doc: Dom.Document) : List(Int)
+  var out = []
+  for n in doc.nodes
+    pid = case n
+      Dom.Node(id: _, kind: _, parent: Some(v), children: _): v
+      Dom.Node(id: _, kind: _, parent: None, children: _): -1
     end
+    out = out.append(pid)
   end
-  None
+  out
 end
 
-fn child_index_info_fast(doc: Dom.Document, node_tags: List(Option(Text)), node_id: Int) : Option(
-  (Int, Int)
+fn build_sibling_maps(doc: Dom.Document, node_tags: List(Option(Text))) : (
+  Map(Int, Int),
+  Map(Int, (Int, Int))
 )
-  n = try doc.nodes.get(node_id)
-  pid = try n.parent
-  pn = try doc.nodes.get(pid)
-  var pos = 0
-  var total = 0
-  for cid in pn.children
-    if (node_tags.get(cid) or None) is Some(_)
-      total += 1
-      if cid == node_id
-        pos = total
+  var prev_sibs = {}
+  var child_idxs = {}
+  for n in doc.nodes
+    n_children = case n
+      Dom.Node(id: _, kind: _, parent: _, children: c): c
+    end
+    continue if n_children.empty?
+    var elem_kids = []
+    for cid in n_children
+      if (node_tags.get(cid) or None) is Some(_)
+        elem_kids = elem_kids.append(cid)
+      end
+    end
+    tot = elem_kids.size
+    if tot > 0
+      var prev = -1
+      var pos = 1
+      for eid in elem_kids
+        if prev >= 0
+          prev_sibs = prev_sibs.set(eid, prev)
+        end
+        child_idxs = child_idxs.set(eid, (pos, tot))
+        prev = eid
+        pos += 1
       end
     end
   end
-  if pos > 0: Some((pos, total)) else: None
+  (prev_sibs, child_idxs)
 end
 
 fn matches_pseudo_fast?(
-  doc: Dom.Document,
+  mctx: (
+    (Dom.Document, List(Option(Text)), List(List(Text)), List(Option(Text))),
+    (List(Int), Map(Int, Int), Map(Int, (Int, Int)), Map(Text, List(Css.ComplexSelector)))
+  ),
   node_id: Int,
   tag: Text,
+  el_classes: List(Text),
+  el_id: Option(Text),
   attrs: List((Text, Text)),
-  pseudo: Text,
-  node_tags: List(Option(Text)),
-  node_classes: List(List(Text)),
-  node_ids: List(Option(Text)),
-  idx: RuleIndex
+  pseudo: Text
 ) : Bool
-  if pseudo == "root"
-    return tag == "html"
-  else if pseudo == "first-child"
-    return case child_index_info_fast(doc, node_tags, node_id)
+  ((doc, _, _, _), (_, _, child_idxs, not_cache)) = mctx
+  if pseudo.contains?("(")
+    if pseudo.starts_with?("not(") and pseudo.ends_with?(")")
+      return case not_cache.get(pseudo)
+        Some(not_sels):
+          var ok = true
+          for s in not_sels
+            s_parts = s.parts
+            if s_parts.size == 1
+              (_, sp) = case s_parts.first
+                Some(p): p
+                None: continue
+              end
+              (sp_tag, sp_id, sp_classes, sp_attrs, sp_pseudos, sp_pe?) = case sp
+                Css.SimpleSelector(
+                  tag: a,
+                  id: b,
+                  classes: c,
+                  attrs: d,
+                  pseudos: e,
+                  pseudo_element?: f,
+                  pseudo_elem: _
+                ): (a, b, c, d, e, f)
+              end
+              continue if sp_pe?
+              if sp_tag is None and
+                sp_id is None and
+                sp_attrs.empty? and
+                sp_pseudos.empty? and
+                sp_classes.size == 1
+                if el_classes.contains?(sp_classes.first or "")
+                  ok = false
+                  break
+                end
+              else if matches_simple_host_parts?(
+                mctx,
+                node_id,
+                tag,
+                el_classes,
+                el_id,
+                attrs,
+                sp_tag,
+                sp_id,
+                sp_classes,
+                sp_attrs,
+                sp_pseudos
+              )
+                ok = false
+                break
+              end
+            else if matches_complex_fast?(mctx, node_id, s_parts)
+              ok = false
+              break
+            end
+          end
+          ok
+        None:
+          bs = pseudo.bytes
+          inner = (bs.slice(4, bs.size - 1).decode_utf8 or "").trim
+          not Selector.matches_selector?(doc, node_id, inner)
+      end
+    else if (pseudo.starts_with?("is(") or pseudo.starts_with?("where(")) and pseudo.ends_with?(")")
+      return case not_cache.get(pseudo)
+        Some(inner_sels):
+          var hit = false
+          for s in inner_sels
+            s_parts = s.parts
+            if s_parts.size == 1
+              (_, sp) = case s_parts.first
+                Some(p): p
+                None: continue
+              end
+              (sp_tag, sp_id, sp_classes, sp_attrs, sp_pseudos, sp_pe?) = case sp
+                Css.SimpleSelector(
+                  tag: a,
+                  id: b,
+                  classes: c,
+                  attrs: d,
+                  pseudos: e,
+                  pseudo_element?: f,
+                  pseudo_elem: _
+                ): (a, b, c, d, e, f)
+              end
+              if not sp_pe? and
+                matches_simple_host_parts?(
+                  mctx,
+                  node_id,
+                  tag,
+                  el_classes,
+                  el_id,
+                  attrs,
+                  sp_tag,
+                  sp_id,
+                  sp_classes,
+                  sp_attrs,
+                  sp_pseudos
+                )
+                hit = true
+                break
+              end
+            else if matches_complex_fast?(mctx, node_id, s_parts)
+              hit = true
+              break
+            end
+          end
+          hit
+        None:
+          bs = pseudo.bytes
+          pref_len = if pseudo.starts_with?("where("): 6 else: 3
+          inner = (bs.slice(pref_len, bs.size - 1).decode_utf8 or "").trim
+          Selector.matches_selector?(doc, node_id, inner)
+      end
+    else if pseudo.starts_with?("nth-child(") and pseudo.ends_with?(")")
+      bs = pseudo.bytes
+      arg = (bs.slice(10, bs.size - 1).decode_utf8 or "").trim
+      return case child_idxs.get(node_id)
+        None: false
+        Some((pos, _)):
+          if arg == "odd"
+            pos.floor_mod(2) == 1
+          else if arg == "even"
+            pos.floor_mod(2) == 0
+          else
+            case arg.to_int
+              Some(k): pos == k
+              None: false
+            end
+          end
+      end
+    end
+    return false
+  end
+  if pseudo == "first-child"
+    return case child_idxs.get(node_id)
       Some((pos, _)): pos == 1
       None: false
     end
   else if pseudo == "last-child"
-    return case child_index_info_fast(doc, node_tags, node_id)
+    return case child_idxs.get(node_id)
       Some((pos, total)): pos == total
-      None: false
-    end
-  else if pseudo == "only-child"
-    return case child_index_info_fast(doc, node_tags, node_id)
-      Some((_, total)): total == 1
       None: false
     end
   else if pseudo == "empty"
@@ -1706,234 +2814,188 @@ fn matches_pseudo_fast?(
     return attr_in_list(attrs, "checked") is Some(_)
   else if pseudo == "disabled"
     return attr_in_list(attrs, "disabled") is Some(_)
-  else if pseudo.starts_with?("nth-child(") and pseudo.ends_with?(")")
-    bs = pseudo.bytes
-    arg = (bs.slice(10, bs.size - 1).decode_utf8 or "").trim
-    return case child_index_info_fast(doc, node_tags, node_id)
+  else if pseudo == "root"
+    return tag == "html"
+  else if pseudo == "only-child"
+    return case child_idxs.get(node_id)
+      Some((_, total)): total == 1
       None: false
-      Some((pos, _)):
-        if arg == "odd"
-          pos.floor_mod(2) == 1
-        else if arg == "even"
-          pos.floor_mod(2) == 0
-        else
-          case arg.to_int
-            Some(k): pos == k
-            None: false
-          end
-        end
-    end
-  else if pseudo.starts_with?("not(") and pseudo.ends_with?(")")
-    return case idx.not_cache.get(pseudo)
-      Some(not_sels):
-        var ok = true
-        for s in not_sels
-          if matches_complex_fast?(doc, node_id, s, node_tags, node_classes, node_ids, idx)
-            ok = false
-            break
-          end
-        end
-        ok
-      None:
-        bs = pseudo.bytes
-        inner = (bs.slice(4, bs.size - 1).decode_utf8 or "").trim
-        not Selector.matches_selector?(doc, node_id, inner)
-    end
-  else if (pseudo.starts_with?("is(") or pseudo.starts_with?("where(")) and pseudo.ends_with?(")")
-    return case idx.not_cache.get(pseudo)
-      Some(inner_sels):
-        var hit = false
-        for s in inner_sels
-          if matches_complex_fast?(doc, node_id, s, node_tags, node_classes, node_ids, idx)
-            hit = true
-            break
-          end
-        end
-        hit
-      None:
-        bs = pseudo.bytes
-        pref_len = if pseudo.starts_with?("where("): 6 else: 3
-        inner = (bs.slice(pref_len, bs.size - 1).decode_utf8 or "").trim
-        Selector.matches_selector?(doc, node_id, inner)
     end
   end
   false
 end
 
 fn matches_simple_fast?(
-  doc: Dom.Document,
+  mctx: (
+    (Dom.Document, List(Option(Text)), List(List(Text)), List(Option(Text))),
+    (List(Int), Map(Int, Int), Map(Int, (Int, Int)), Map(Text, List(Css.ComplexSelector)))
+  ),
   node_id: Int,
-  sel: Css.SimpleSelector,
-  node_tags: List(Option(Text)),
-  node_classes: List(List(Text)),
-  node_ids: List(Option(Text)),
-  idx: RuleIndex
+  sel: Css.SimpleSelector
 ) : Bool
-  return false if sel.pseudo_element?
+  (s_tag, s_id, s_classes, s_attrs, s_pseudos, s_pe?) = case sel
+    Css.SimpleSelector(
+      tag: a,
+      id: b,
+      classes: c,
+      attrs: d,
+      pseudos: e,
+      pseudo_element?: f,
+      pseudo_elem: _
+    ): (a, b, c, d, e, f)
+  end
+  return false if s_pe?
+  ((doc, node_tags, node_classes, node_ids), _) = mctx
   tag = case node_tags.get(node_id)
     Some(Some(t)): t
     Some(None) | None: return false
   end
-  case sel.tag
+  case s_tag
     Some(want_tag) if want_tag != "*" and want_tag != tag: return false
     Some(_): Unit
     None: Unit
   end
-  case sel.id
+  var el_id_loaded? = false
+  var el_id_val = None
+  case s_id
     Some(want_id):
-      el_id = case node_ids.get(node_id)
+      el_id_val = case node_ids.get(node_id)
         Some(v): v
         None: None
       end
-      return false if el_id != Some(want_id)
+      el_id_loaded? = true
+      return false if el_id_val != Some(want_id)
     None: Unit
   end
-  if not sel.classes.empty?
+  var n_cls = []
+  var cls_loaded? = false
+  if not s_classes.empty?
     n_cls = node_classes.get(node_id) or []
-    for cls in sel.classes
+    cls_loaded? = true
+    for cls in s_classes
       return false if not n_cls.contains?(cls)
     end
   end
-  if not sel.attrs.empty? or not sel.pseudos.empty?
+  if not s_attrs.empty? or not s_pseudos.empty?
     attrs = node_attrs(doc, node_id)
-    for a in sel.attrs
+    for a in s_attrs
       return false if not matches_attr_fast?(attrs, a)
     end
-    for p in sel.pseudos
-      return false if not matches_pseudo_fast?(
-        doc,
-        node_id,
-        tag,
-        attrs,
-        p,
-        node_tags,
-        node_classes,
-        node_ids,
-        idx
-      )
+    if not s_pseudos.empty?
+      p_cls = if cls_loaded?: n_cls else: (node_classes.get(node_id) or [])
+      p_id = if el_id_loaded?
+        el_id_val
+      else
+        case node_ids.get(node_id)
+          Some(v): v
+          None: None
+        end
+      end
+      for p in s_pseudos
+        return false if not matches_pseudo_fast?(mctx, node_id, tag, p_cls, p_id, attrs, p)
+      end
     end
   end
   true
 end
 
+fn match_combinator_parents_fast?(
+  mctx: (
+    (Dom.Document, List(Option(Text)), List(List(Text)), List(Option(Text))),
+    (List(Int), Map(Int, Int), Map(Int, (Int, Int)), Map(Text, List(Css.ComplexSelector)))
+  ),
+  node_id: Int,
+  comb: Css.Combinator,
+  parts: List((Option(Css.Combinator), Css.SimpleSelector)),
+  parent_pos: Int
+) : Bool
+  ((_, node_tags, _, _), (node_parents, prev_sibs, _, _)) = mctx
+  case comb
+    Css.CombChild:
+      pid = node_parents.get(node_id) or -1
+      if pid < 0
+        false
+      else
+        match_from_fast?(mctx, pid, parts, parent_pos)
+      end
+    Css.CombDescendant:
+      var cur = node_parents.get(node_id) or -1
+      while cur >= 0
+        if (node_tags.get(cur) or None) is Some(_)
+          return true if match_from_fast?(mctx, cur, parts, parent_pos)
+        end
+        cur = node_parents.get(cur) or -1
+      end
+      false
+    Css.CombAdjSibling:
+      case prev_sibs.get(node_id)
+        Some(sid): match_from_fast?(mctx, sid, parts, parent_pos)
+        None: false
+      end
+    Css.CombGenSibling:
+      var cur = prev_sibs.get(node_id)
+      while cur is Some(sid)
+        return true if match_from_fast?(mctx, sid, parts, parent_pos)
+        cur = prev_sibs.get(sid)
+      end
+      false
+  end
+end
+
 fn match_from_fast?(
-  doc: Dom.Document,
+  mctx: (
+    (Dom.Document, List(Option(Text)), List(List(Text)), List(Option(Text))),
+    (List(Int), Map(Int, Int), Map(Int, (Int, Int)), Map(Text, List(Css.ComplexSelector)))
+  ),
   node_id: Int,
   parts: List((Option(Css.Combinator), Css.SimpleSelector)),
-  idx_pos: Int,
-  node_tags: List(Option(Text)),
-  node_classes: List(List(Text)),
-  node_ids: List(Option(Text)),
-  idx: RuleIndex
+  idx_pos: Int
 ) : Bool
   (comb_opt, simple) = case parts.get(idx_pos)
     Some(p): p
     None: return false
   end
-  return false if not matches_simple_fast?(
-    doc,
-    node_id,
-    simple,
-    node_tags,
-    node_classes,
-    node_ids,
-    idx
-  )
+  return false if not matches_simple_fast?(mctx, node_id, simple)
   return true if idx_pos == 0
 
   comb = case comb_opt
     Some(c): c
     None: return false
   end
-
-  case comb
-    Css.CombChild:
-      pid = case doc.nodes.get(node_id)
-        Some(n):
-          case n.parent
-            Some(p): p
-            None: return false
-          end
-        None: return false
-      end
-      match_from_fast?(doc, pid, parts, idx_pos - 1, node_tags, node_classes, node_ids, idx)
-    Css.CombDescendant:
-      var cur = case doc.nodes.get(node_id)
-        Some(n): n.parent
-        None: None
-      end
-      while cur is Some(aid)
-        if (node_tags.get(aid) or None) is Some(_)
-          return true if match_from_fast?(
-            doc,
-            aid,
-            parts,
-            idx_pos - 1,
-            node_tags,
-            node_classes,
-            node_ids,
-            idx
-          )
-        end
-        cur = case doc.nodes.get(aid)
-          Some(an): an.parent
-          None: None
-        end
-      end
-      false
-    Css.CombAdjSibling:
-      case prev_element_sibling_fast(doc, node_tags, node_id)
-        Some(sid): match_from_fast?(
-          doc,
-          sid,
-          parts,
-          idx_pos - 1,
-          node_tags,
-          node_classes,
-          node_ids,
-          idx
-        )
-        None: false
-      end
-    Css.CombGenSibling:
-      var cur = prev_element_sibling_fast(doc, node_tags, node_id)
-      while cur is Some(sid)
-        return true if match_from_fast?(
-          doc,
-          sid,
-          parts,
-          idx_pos - 1,
-          node_tags,
-          node_classes,
-          node_ids,
-          idx
-        )
-        cur = prev_element_sibling_fast(doc, node_tags, sid)
-      end
-      false
-  end
+  match_combinator_parents_fast?(mctx, node_id, comb, parts, idx_pos - 1)
 end
 
 fn matches_complex_fast?(
-  doc: Dom.Document,
+  mctx: (
+    (Dom.Document, List(Option(Text)), List(List(Text)), List(Option(Text))),
+    (List(Int), Map(Int, Int), Map(Int, (Int, Int)), Map(Text, List(Css.ComplexSelector)))
+  ),
   node_id: Int,
-  sel: Css.ComplexSelector,
-  node_tags: List(Option(Text)),
-  node_classes: List(List(Text)),
-  node_ids: List(Option(Text)),
-  idx: RuleIndex
+  parts: List((Option(Css.Combinator), Css.SimpleSelector))
 ) : Bool
-  return false if sel.parts.empty?
-  match_from_fast?(
-    doc,
-    node_id,
-    sel.parts,
-    sel.parts.size - 1,
-    node_tags,
-    node_classes,
-    node_ids,
-    idx
-  )
+  return false if parts.empty?
+  match_from_fast?(mctx, node_id, parts, parts.size - 1)
+end
+
+fn matches_complex_parents_fast?(
+  mctx: (
+    (Dom.Document, List(Option(Text)), List(List(Text)), List(Option(Text))),
+    (List(Int), Map(Int, Int), Map(Int, (Int, Int)), Map(Text, List(Css.ComplexSelector)))
+  ),
+  node_id: Int,
+  parts: List((Option(Css.Combinator), Css.SimpleSelector))
+) : Bool
+  return false if parts.size <= 1
+  last_pos = parts.size - 1
+  (comb_opt, _) = case parts.get(last_pos)
+    Some(p): p
+    None: return false
+  end
+  comb = case comb_opt
+    Some(c): c
+    None: return false
+  end
+  match_combinator_parents_fast?(mctx, node_id, comb, parts, last_pos - 1)
 end
 
 ua_col_body = Css.rgb(17, 24, 39)
@@ -1960,98 +3022,153 @@ ua_b_hr = Edges(top: 1.0, right: 0.0, bottom: 0.0, left: 0.0)
 ua_m_hr = Edges(top: 12.0, right: 0.0, bottom: 12.0, left: 0.0)
 ua_p_td = Edges(top: 2.0, right: 4.0, bottom: 2.0, left: 4.0)
 
-fn apply_ua_defaults(st_in: ComputedStyle, tag: Text) : ComputedStyle
-  var st = st_in
+ua_box_body = mk_ua_box(no_bg_col, default_brd_c, zero_e, 0.0, ua_m_body, zero_e)
+ua_box_p = mk_ua_box(no_bg_col, default_brd_c, zero_e, 0.0, ua_m_p, zero_e)
+ua_box_list = mk_ua_box(no_bg_col, default_brd_c, zero_e, 0.0, ua_m_p, ua_p_list)
+ua_box_li = mk_ua_box(no_bg_col, default_brd_c, zero_e, 0.0, ua_m_li, zero_e)
+ua_box_h1 = mk_ua_box(no_bg_col, default_brd_c, zero_e, 0.0, ua_m_h1, zero_e)
+ua_box_h2 = mk_ua_box(no_bg_col, default_brd_c, zero_e, 0.0, ua_m_h2, zero_e)
+ua_box_h3 = mk_ua_box(no_bg_col, default_brd_c, zero_e, 0.0, ua_m_h3, zero_e)
+ua_box_h4 = mk_ua_box(no_bg_col, default_brd_c, zero_e, 0.0, ua_m_h4, zero_e)
+ua_box_code = mk_ua_box(Some(ua_col_code_bg), default_brd_c, zero_e, 3.0, zero_e, ua_p_code)
+ua_box_pre = mk_ua_box(Some(ua_col_code_bg), default_brd_c, zero_e, 6.0, ua_m_pre, ua_p_pre)
+ua_box_bq = mk_ua_box(no_bg_col, ua_col_bq_brd, ua_b_bq, 0.0, ua_m_bq, ua_p_bq)
+ua_box_hr = mk_ua_box(no_bg_col, ua_col_hr, ua_b_hr, 0.0, ua_m_hr, zero_e)
+ua_box_td = mk_ua_box(no_bg_col, default_brd_c, zero_e, 0.0, zero_e, ua_p_td)
+
+ua_block_tags = [
+  "html",
+  "div",
+  "section",
+  "article",
+  "main",
+  "header",
+  "footer",
+  "nav",
+  "aside",
+  "figure",
+  "figcaption",
+  "form",
+  "fieldset",
+  "dl",
+  "dt",
+  "dd",
+  "address",
+  "details"
+]
+  .to_set
+
+ua_hide_tags = ["head", "script", "style", "meta", "link", "title", "noscript", "template"].to_set
+
+ua_styled_tags = [
+  "body",
+  "p",
+  "a",
+  "li",
+  "ul",
+  "ol",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "strong",
+  "b",
+  "em",
+  "i",
+  "code",
+  "pre",
+  "kbd",
+  "samp",
+  "tt",
+  "blockquote",
+  "hr",
+  "table",
+  "tr",
+  "td",
+  "th",
+  "button",
+  "input",
+  "textarea",
+  "select",
+  "center",
+  "summary"
+]
+  .to_set
+
+pres_attr_names = ["hidden", "bgcolor", "color", "align", "width"].to_set
+
+fn make_ua_styled_parts(
+  c_grp: (Css.Color, Float, Float, Bool),
+  t_grp: (Bool, Bool, Bool, TextAlign),
+  m_grp: (TextTransform, Bool, Bool, Bool),
+  tag: Text
+) : (
+  Display,
+  (Css.Color, Float, Float, Bool),
+  (Bool, Bool, Bool, TextAlign),
+  (TextTransform, Bool, Bool, Bool),
+  (Option(Css.Color), Css.Color, Edges, Float, Edges, Edges)
+)
+  (col, fs, lh, b?) = c_grp
+  (it?, un?, mo?, ta) = t_grp
+  (tt, _wsp?, wsn?, vh?) = m_grp
   case tag
-    "html" | "div" | "section" | "article" | "main" | "header" | "footer" | "nav" | "aside" | "figure" | "figcaption" | "form" | "fieldset" | "dl" | "dt" | "dd" | "address": st
-      .display =
-    DisplayBlock
-    "head" | "script" | "style" | "meta" | "link" | "title" | "noscript" | "template": st.display = DisplayNone
-    "body":
-      st.display = DisplayBlock
-      st.margin = ua_m_body
-      st.color = ua_col_body
-      st.font_size = 16.0
-      st.line_height = 1.45
-    "p":
-      st.display = DisplayBlock
-      st.margin = ua_m_p
-    "a":
-      st.color = ua_col_link
-      st.underline? = true
-    "li":
-      st.display = DisplayListItem
-      st.margin = ua_m_li
-    "ul" | "ol":
-      st.display = DisplayBlock
-      st.margin = ua_m_p
-      st.padding = ua_p_list
-    "h1":
-      st.display = DisplayBlock
-      st.font_size = 30.0
-      st.bold? = true
-      st.margin = ua_m_h1
-    "h2":
-      st.display = DisplayBlock
-      st.font_size = 24.0
-      st.bold? = true
-      st.margin = ua_m_h2
-    "h3":
-      st.display = DisplayBlock
-      st.font_size = 19.0
-      st.bold? = true
-      st.margin = ua_m_h3
-    "h4" | "h5" | "h6":
-      st.display = DisplayBlock
-      st.font_size = 16.0
-      st.bold? = true
-      st.margin = ua_m_h4
-    "strong" | "b": st.bold? = true
-    "em" | "i": st.italic? = true
-    "code":
-      st.monospace? = true
-      st.bg_color = Some(ua_col_code_bg)
-      st.padding = ua_p_code
-      st.border_radius = 3.0
-    "pre":
-      st.display = DisplayBlock
-      st.monospace? = true
-      st.white_space_pre? = true
-      st.bg_color = Some(ua_col_code_bg)
-      st.padding = ua_p_pre
-      st.border_radius = 6.0
-      st.margin = ua_m_pre
-    "kbd" | "samp" | "tt": st.monospace? = true
-    "blockquote":
-      st.display = DisplayBlock
-      st.margin = ua_m_bq
-      st.padding = ua_p_bq
-      st.border_width = ua_b_bq
-      st.border_color = ua_col_bq_brd
-      st.color = ua_col_bq_fg
-    "hr":
-      st.display = DisplayBlock
-      st.border_width = ua_b_hr
-      st.border_color = ua_col_hr
-      st.margin = ua_m_hr
-    "table": st.display = DisplayTable
-    "tr": st.display = DisplayTableRow
-    "td":
-      st.display = DisplayTableCell
-      st.padding = ua_p_td
-    "th":
-      st.display = DisplayTableCell
-      st.padding = ua_p_td
-      st.bold? = true
-    "button" | "input" | "textarea" | "select":
-      st.display = DisplayInlineBlock
-      st.font_size = 14.0
-    "center":
-      st.display = DisplayBlock
-      st.text_align = AlignTextCenter
-    _: Unit
+    "p": (DisplayBlock, c_grp, t_grp, m_grp, ua_box_p)
+    "a": (DisplayInline, (ua_col_link, fs, lh, b?), (it?, true, mo?, ta), m_grp, default_ua_box)
+    "li": (DisplayListItem, c_grp, t_grp, m_grp, ua_box_li)
+    "ul" | "ol": (DisplayBlock, c_grp, t_grp, m_grp, ua_box_list)
+    "strong" | "b": (DisplayInline, (col, fs, lh, true), t_grp, m_grp, default_ua_box)
+    "em" | "i": (DisplayInline, c_grp, (true, un?, mo?, ta), m_grp, default_ua_box)
+    "td": (DisplayTableCell, c_grp, t_grp, m_grp, ua_box_td)
+    "th": (DisplayTableCell, (col, fs, lh, true), t_grp, m_grp, ua_box_td)
+    "tr": (DisplayTableRow, c_grp, t_grp, m_grp, default_ua_box)
+    "table": (DisplayTable, c_grp, t_grp, m_grp, default_ua_box)
+    "h1": (DisplayBlock, (col, 30.0, lh, true), t_grp, m_grp, ua_box_h1)
+    "h2": (DisplayBlock, (col, 24.0, lh, true), t_grp, m_grp, ua_box_h2)
+    "h3": (DisplayBlock, (col, 19.0, lh, true), t_grp, m_grp, ua_box_h3)
+    "h4" | "h5" | "h6": (DisplayBlock, (col, 16.0, lh, true), t_grp, m_grp, ua_box_h4)
+    "code": (DisplayInline, c_grp, (it?, un?, true, ta), m_grp, ua_box_code)
+    "pre": (DisplayBlock, c_grp, (it?, un?, true, ta), (tt, true, wsn?, vh?), ua_box_pre)
+    "kbd" | "samp" | "tt": (DisplayInline, c_grp, (it?, un?, true, ta), m_grp, default_ua_box)
+    "button" | "input" | "textarea" | "select": (
+      DisplayInlineBlock,
+      (col, 14.0, lh, b?),
+      t_grp,
+      m_grp,
+      default_ua_box
+    )
+    "body": (DisplayBlock, (ua_col_body, 16.0, 1.45, b?), t_grp, m_grp, ua_box_body)
+    "blockquote": (DisplayBlock, (ua_col_bq_fg, fs, lh, b?), t_grp, m_grp, ua_box_bq)
+    "hr": (DisplayBlock, c_grp, t_grp, m_grp, ua_box_hr)
+    "center": (DisplayBlock, c_grp, (it?, un?, mo?, AlignTextCenter), m_grp, default_ua_box)
+    "summary": (DisplayBlock, (col, fs, lh, true), t_grp, m_grp, default_ua_box)
+    _: (DisplayInline, c_grp, t_grp, m_grp, default_ua_box)
   end
-  st
+end
+
+fn make_ua_style(
+  inh: (
+    (Css.Color, Float, Float, Bool),
+    (Bool, Bool, Bool, TextAlign),
+    (TextTransform, Bool, Bool, Bool),
+    Map(Text, Text)
+  ),
+  tag: Text
+) : ComputedStyle
+  (c_grp, t_grp, m_grp, cp) = inh
+  if ua_block_tags.has?(tag)
+    return build_element_style(c_grp, t_grp, m_grp, cp, DisplayBlock, default_ua_box)
+  end
+  if ua_hide_tags.has?(tag)
+    return build_element_style(c_grp, t_grp, m_grp, cp, DisplayNone, default_ua_box)
+  end
+  if not ua_styled_tags.has?(tag)
+    return build_element_style(c_grp, t_grp, m_grp, cp, DisplayInline, default_ua_box)
+  end
+  (disp, uc, ut, um, ubox) = make_ua_styled_parts(c_grp, t_grp, m_grp, tag)
+  build_element_style(uc, ut, um, cp, disp, ubox)
 end
 
 fn apply_element_attrs_and_find_style(
@@ -2071,39 +3188,41 @@ fn apply_element_attrs_and_find_style(
   for (ak, av) in attrs
     if ak == "style" and raw_style_opt is None
       raw_style_opt = Some(av)
-    else if ak == "hidden"
-      out.display = DisplayNone
-    else if ak == "bgcolor"
-      if Css.parse_color(av) is Some(c)
-        out.bg_color = Some(c)
-      end
-    else if ak == "color" and tag == "font"
-      if Css.parse_color(av) is Some(c)
-        out.color = c
-      end
-    else if ak == "align"
-      low = av.trim.ascii_lowercase
-      if low == "center"
-        out.text_align = AlignTextCenter
-        if tag == "table"
-          out.margin_left_auto? = true
-          out.margin_right_auto? = true
+    else if pres_attr_names.has?(ak)
+      if ak == "hidden"
+        out.display = DisplayNone
+      else if ak == "bgcolor"
+        if Css.parse_color(av) is Some(c)
+          out.bg_color = Some(c)
         end
-      else if low == "right"
-        out.text_align = AlignRight
-      else if low == "left"
-        out.text_align = AlignLeft
-      end
-    else if ak == "width" and is_sized_tag?
-      w_trim = av.trim
-      if w_trim.ends_with?("%")
-        if Css.parse_length(w_trim) is Some(len)
+      else if ak == "color" and tag == "font"
+        if Css.parse_color(av) is Some(c)
+          out.color = c
+        end
+      else if ak == "align"
+        low = av.trim.ascii_lowercase
+        if low == "center"
+          out.text_align = AlignTextCenter
+          if tag == "table"
+            out.margin_left_auto? = true
+            out.margin_right_auto? = true
+          end
+        else if low == "right"
+          out.text_align = AlignRight
+        else if low == "left"
+          out.text_align = AlignLeft
+        end
+      else if ak == "width" and is_sized_tag?
+        w_trim = av.trim
+        if w_trim.ends_with?("%")
+          if Css.parse_length(w_trim) is Some(len)
+            out.width = len
+          end
+        else if Css.parse_float_lenient(w_trim) is Some(px)
+          out.width = Css.LenPx(max_f(px, 0.0))
+        else if Css.parse_length(w_trim) is Some(len)
           out.width = len
         end
-      else if Css.parse_float_lenient(w_trim) is Some(px)
-        out.width = Css.LenPx(max_f(px, 0.0))
-      else if Css.parse_length(w_trim) is Some(len)
-        out.width = len
       end
     end
   end
@@ -2129,209 +3248,355 @@ fn apply_element_attrs_and_find_style(
   (out, raw_style_opt)
 end
 
+fn rule_key_le?(a: (Int, Int, (Int, Int, Int), Int), b: (Int, Int, (Int, Int, Int), Int)) : Bool
+  if a.0 != b.0
+    return a.0 < b.0
+  end
+  sa = a.2
+  sb = b.2
+  if sa.0 != sb.0
+    return sa.0 < sb.0
+  end
+  if sa.1 != sb.1
+    return sa.1 < sb.1
+  end
+  if sa.2 != sb.2
+    return sa.2 < sb.2
+  end
+  a.3 <= b.3
+end
+
 fn sort_matched(items: List(((Int, Int, (Int, Int, Int), Int), List(Css.Declaration)))) : List(
   ((Int, Int, (Int, Int, Int), Int), List(Css.Declaration))
 )
+  n = items.size
+  return items if n <= 1
+  if n == 2
+    if items.get(0) is Some(a) and items.get(1) is Some(b)
+      return if rule_key_le?(a.0, b.0): items else: [b, a]
+    end
+    return items
+  end
+  if n == 3
+    if items.get(0) is Some(a) and items.get(1) is Some(b) and items.get(2) is Some(c)
+      (x, y) = if rule_key_le?(a.0, b.0): (a, b) else: (b, a)
+      if rule_key_le?(y.0, c.0)
+        return [x, y, c]
+      else if rule_key_le?(x.0, c.0)
+        return [x, c, y]
+      else
+        return [c, x, y]
+      end
+    end
+    return items
+  end
   items.sort_by(fn(item)
     k = item.0
     (k.0, k.2.0, k.2.1, k.2.2, k.3)
   end)
 end
 
-fn matches_simple_host?(
-  doc: Dom.Document,
+fn matches_simple_host_parts?(
+  mctx: (
+    (Dom.Document, List(Option(Text)), List(List(Text)), List(Option(Text))),
+    (List(Int), Map(Int, Int), Map(Int, (Int, Int)), Map(Text, List(Css.ComplexSelector)))
+  ),
   node_id: Int,
   tag: Text,
   el_classes: List(Text),
   el_id: Option(Text),
   attrs: List((Text, Text)),
-  simple: Css.SimpleSelector,
-  node_tags: List(Option(Text)),
-  node_classes: List(List(Text)),
-  node_ids: List(Option(Text)),
-  idx: RuleIndex
+  s_tag: Option(Text),
+  s_id: Option(Text),
+  s_classes: List(Text),
+  s_attrs: List(Css.AttrSelector),
+  s_pseudos: List(Text)
 ) : Bool
-  case simple.tag
+  case s_tag
     Some(wt) if wt != "*" and wt != tag: return false
     Some(_): Unit
     None: Unit
   end
-  if simple.id is Some(wi)
+  if s_id is Some(wi)
     return false if el_id != Some(wi)
   end
-  if not simple.classes.empty?
-    for cls in simple.classes
+  if not s_classes.empty?
+    for cls in s_classes
       return false if not el_classes.contains?(cls)
     end
   end
-  if not simple.attrs.empty?
-    for a in simple.attrs
+  if not s_attrs.empty?
+    for a in s_attrs
       return false if not matches_attr_fast?(attrs, a)
     end
   end
-  if not simple.pseudos.empty?
-    for p in simple.pseudos
-      return false if not matches_pseudo_fast?(
-        doc,
-        node_id,
-        tag,
-        attrs,
-        p,
-        node_tags,
-        node_classes,
-        node_ids,
-        idx
-      )
+  if not s_pseudos.empty?
+    for p in s_pseudos
+      return false if not matches_pseudo_fast?(mctx, node_id, tag, el_classes, el_id, attrs, p)
     end
   end
   true
 end
 
-fn pseudo_candidates(tag: Text, classes: List(Text), id_opt: Option(Text), idx: RuleIndex) : List(
-  IndexedRule
+fn pseudo_candidates(
+  tag: Text,
+  classes: List(Text),
+  id_opt: Option(Text),
+  attrs: List((Text, Text)),
+  p_buckets: (
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    List(
+      (
+        ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+        (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+        (List(Text), List(Text), List(Text), Bool, Bool),
+        List((Option(Css.Combinator), Css.SimpleSelector))
+      )
+    )
+  )
+) : List(
+  (
+    ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+    (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+    (List(Text), List(Text), List(Text), Bool, Bool),
+    List((Option(Css.Combinator), Css.SimpleSelector))
+  )
 )
-  var out = idx.pseudo_universal
-  if not idx.pseudo_by_tag.empty?
-    if idx.pseudo_by_tag.get(tag) is Some(list)
+  (p_by_id, p_by_class, p_by_tag, p_by_attr, p_universal) = p_buckets
+  var out = p_universal
+  if not p_by_tag.empty?
+    if p_by_tag.get(tag) is Some(list)
       out = if out.empty?: list else: out.concat(list)
     end
   end
-  if not idx.pseudo_by_class.empty?
+  if not p_by_class.empty?
     for cls in classes
-      if idx.pseudo_by_class.get(cls) is Some(list)
+      if p_by_class.get(cls) is Some(list)
         out = if out.empty?: list else: out.concat(list)
       end
     end
   end
-  if not idx.pseudo_by_id.empty? and id_opt is Some(id_name)
-    if idx.pseudo_by_id.get(id_name) is Some(list)
+  if not p_by_id.empty? and id_opt is Some(id_name)
+    if p_by_id.get(id_name) is Some(list)
       out = if out.empty?: list else: out.concat(list)
+    end
+  end
+  if not p_by_attr.empty?
+    for (ak, _) in attrs
+      if p_by_attr.get(ak) is Some(list)
+        out = if out.empty?: list else: out.concat(list)
+      end
     end
   end
   out
 end
 
-fn matches_pseudo_host_complex?(
-  doc: Dom.Document,
-  node_id: Int,
+fn pseudo_maybe_matches?(
   tag: Text,
-  el_classes: List(Text),
-  el_id: Option(Text),
+  classes: List(Text),
+  id_opt: Option(Text),
   attrs: List((Text, Text)),
-  sel: Css.ComplexSelector,
-  node_tags: List(Option(Text)),
-  node_classes: List(List(Text)),
-  node_ids: List(Option(Text)),
-  idx: RuleIndex
-) : Bool
-  return false if sel.parts.empty?
-  last_pos = sel.parts.size - 1
-  (comb_opt, last_simple) = case sel.parts.get(last_pos)
-    Some(p): p
-    None: return false
-  end
-  return false if not matches_simple_host?(
-    doc,
-    node_id,
-    tag,
-    el_classes,
-    el_id,
-    attrs,
-    last_simple,
-    node_tags,
-    node_classes,
-    node_ids,
-    idx
+  p_buckets: (
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    List(
+      (
+        ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+        (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+        (List(Text), List(Text), List(Text), Bool, Bool),
+        List((Option(Css.Combinator), Css.SimpleSelector))
+      )
+    )
   )
-  return true if last_pos == 0
-  comb = case comb_opt
-    Some(c): c
-    None: return false
+) : Bool
+  (p_by_id, p_by_class, p_by_tag, p_by_attr, p_universal) = p_buckets
+  return true if not p_universal.empty?
+  return true if not p_by_tag.empty? and p_by_tag.has?(tag)
+  if not p_by_id.empty? and id_opt is Some(id_name)
+    return true if p_by_id.has?(id_name)
   end
-  case comb
-    Css.CombChild:
-      pid = case doc.nodes.get(node_id)
-        Some(n):
-          case n.parent
-            Some(p): p
-            None: return false
-          end
-        None: return false
-      end
-      match_from_fast?(doc, pid, sel.parts, last_pos - 1, node_tags, node_classes, node_ids, idx)
-    Css.CombDescendant:
-      var cur = case doc.nodes.get(node_id)
-        Some(n): n.parent
-        None: None
-      end
-      while cur is Some(aid)
-        if (node_tags.get(aid) or None) is Some(_)
-          return true if match_from_fast?(
-            doc,
-            aid,
-            sel.parts,
-            last_pos - 1,
-            node_tags,
-            node_classes,
-            node_ids,
-            idx
-          )
-        end
-        cur = case doc.nodes.get(aid)
-          Some(an): an.parent
-          None: None
-        end
-      end
-      false
-    Css.CombAdjSibling:
-      case prev_element_sibling_fast(doc, node_tags, node_id)
-        Some(sid): match_from_fast?(
-          doc,
-          sid,
-          sel.parts,
-          last_pos - 1,
-          node_tags,
-          node_classes,
-          node_ids,
-          idx
-        )
-        None: false
-      end
-    Css.CombGenSibling:
-      var cur = prev_element_sibling_fast(doc, node_tags, node_id)
-      while cur is Some(sid)
-        return true if match_from_fast?(
-          doc,
-          sid,
-          sel.parts,
-          last_pos - 1,
-          node_tags,
-          node_classes,
-          node_ids,
-          idx
-        )
-        cur = prev_element_sibling_fast(doc, node_tags, sid)
-      end
-      false
-  end
-end
-
-fn pseudo_maybe_matches?(tag: Text, classes: List(Text), id_opt: Option(Text), idx: RuleIndex) : Bool
-  return true if not idx.pseudo_universal.empty?
-  return true if not idx.pseudo_by_tag.empty? and idx.pseudo_by_tag.has?(tag)
-  if not idx.pseudo_by_id.empty? and id_opt is Some(id_name)
-    return true if idx.pseudo_by_id.has?(id_name)
-  end
-  if not idx.pseudo_by_class.empty? and not classes.empty?
+  if not p_by_class.empty? and not classes.empty?
     for cls in classes
-      return true if idx.pseudo_by_class.has?(cls)
+      return true if p_by_class.has?(cls)
+    end
+  end
+  if not p_by_attr.empty? and not attrs.empty?
+    for (ak, _) in attrs
+      return true if p_by_attr.has?(ak)
     end
   end
   false
 end
 
+fn resolve_pseudo_content(
+  items: List(((Int, Int, (Int, Int, Int), Int), List(Css.Declaration))),
+  custom_props: Map(Text, Text)
+) : Option(Text)
+  sorted = if items.size > 1: sort_matched(items) else: items
+  var res = None
+  for (_, decls) in sorted
+    for d in decls
+      case d
+        Css.Declaration(property: dp, value: dv, important?: _):
+          if dp == "content"
+            raw_v = dv.trim
+            v = if raw_v.contains?("var(") or raw_v.contains?("VAR(")
+              resolve_vars(raw_v, custom_props, Set.empty, 0) or ""
+            else
+              raw_v
+            end
+            res = parse_css_content(v)
+          end
+      end
+    end
+  end
+  res
+end
+
 fn apply_pseudo_rules(
-  doc: Dom.Document,
+  mctx: (
+    (Dom.Document, List(Option(Text)), List(List(Text)), List(Option(Text))),
+    (List(Int), Map(Int, Int), Map(Int, (Int, Int)), Map(Text, List(Css.ComplexSelector)))
+  ),
+  p_buckets: (
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    List(
+      (
+        ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+        (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+        (List(Text), List(Text), List(Text), Bool, Bool),
+        List((Option(Css.Combinator), Css.SimpleSelector))
+      )
+    )
+  ),
   node_id: Int,
   tag: Text,
   el_classes: List(Text),
@@ -2340,88 +3605,74 @@ fn apply_pseudo_rules(
   st_in: ComputedStyle,
   my_anc_classes: Set(Text),
   my_anc_tags: Set(Text),
-  node_tags: List(Option(Text)),
-  node_classes: List(List(Text)),
-  node_ids: List(Option(Text)),
-  idx: RuleIndex
+  my_anc_ids: Set(Text)
 ) : ComputedStyle
-  pcands = pseudo_candidates(tag, el_classes, el_id, idx)
+  pcands = pseudo_candidates(tag, el_classes, el_id, attrs, p_buckets)
   return st_in if pcands.empty?
   var before_m = []
   var after_m = []
   for cand in pcands
-    var anc_ok = true
-    for rc in cand.req_anc_classes
-      if not my_anc_classes.has?(rc)
-        anc_ok = false
-        break
-      end
-    end
-    continue if not anc_ok
-    for rt in cand.req_anc_tags
-      if not my_anc_tags.has?(rt)
-        anc_ok = false
-        break
-      end
-    end
-    continue if not anc_ok
-    if matches_pseudo_host_complex?(
-      doc,
+    (c_meta, c_ls, c_anc, c_parts) = cand
+    ((c_origin, c_spec, c_order), _, c_decls, c_pe) = c_meta
+    (ls_tag, ls_id, ls_classes, ls_attrs, ls_pseudos) = c_ls
+    (req_anc_cls, req_anc_tags, req_anc_ids, anc_exact?, single_part?) = c_anc
+    continue if not matches_simple_host_parts?(
+      mctx,
       node_id,
       tag,
       el_classes,
       el_id,
       attrs,
-      cand.selector,
-      node_tags,
-      node_classes,
-      node_ids,
-      idx
+      ls_tag,
+      ls_id,
+      ls_classes,
+      ls_attrs,
+      ls_pseudos
     )
-      key = (cand.origin, 0, cand.selector.specificity, cand.order)
-      if cand.pseudo_elem == Some("before")
-        before_m = before_m.append((key, cand.declarations))
-      else if cand.pseudo_elem == Some("after")
-        after_m = after_m.append((key, cand.declarations))
+    if not single_part?
+      var anc_ok = true
+      for rc in req_anc_cls
+        if not my_anc_classes.has?(rc)
+          anc_ok = false
+          break
+        end
+      end
+      continue if not anc_ok
+      for rt in req_anc_tags
+        if not my_anc_tags.has?(rt)
+          anc_ok = false
+          break
+        end
+      end
+      continue if not anc_ok
+      for ri in req_anc_ids
+        if not my_anc_ids.has?(ri)
+          anc_ok = false
+          break
+        end
+      end
+      continue if not anc_ok
+      if not anc_exact?
+        continue if not matches_complex_parents_fast?(mctx, node_id, c_parts)
       end
     end
+    key = (c_origin, 0, c_spec, c_order)
+    if c_pe == Some("before")
+      before_m = before_m.append((key, c_decls))
+    else if c_pe == Some("after")
+      after_m = after_m.append((key, c_decls))
+    end
+  end
+  if before_m.empty? and after_m.empty?
+    return st_in
   end
   var out = st_in
+  cp = out.custom_props
   if not before_m.empty?
-    b_sorted = if before_m.size > 1: sort_matched(before_m) else: before_m
-    var res = None
-    for (_, decls) in b_sorted
-      for d in decls
-        if d.property == "content"
-          raw_v = d.value.trim
-          v = if raw_v.contains?("var(") or raw_v.contains?("VAR(")
-            resolve_vars(raw_v, out.custom_props, Set.empty, 0) or ""
-          else
-            raw_v
-          end
-          res = parse_css_content(v)
-        end
-      end
-    end
-    out.before_content = res
+    out.before_content = resolve_pseudo_content(before_m, cp)
   end
   if not after_m.empty?
-    a_sorted = if after_m.size > 1: sort_matched(after_m) else: after_m
-    var res = None
-    for (_, decls) in a_sorted
-      for d in decls
-        if d.property == "content"
-          raw_v = d.value.trim
-          v = if raw_v.contains?("var(") or raw_v.contains?("VAR(")
-            resolve_vars(raw_v, out.custom_props, Set.empty, 0) or ""
-          else
-            raw_v
-          end
-          res = parse_css_content(v)
-        end
-      end
-    end
-    out.after_content = res
+    out.after_content = resolve_pseudo_content(after_m, cp)
   end
   out
 end
@@ -2431,29 +3682,90 @@ fn candidate_rules(
   classes: List(Text),
   id_opt: Option(Text),
   attrs: List((Text, Text)),
-  idx: RuleIndex
-) : List(IndexedRule)
-  var out = idx.universal
-  if not idx.by_tag.empty?
-    if idx.by_tag.get(tag) is Some(list)
+  norm_b: (
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    Map(
+      Text,
+      List(
+        (
+          ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+          (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+          (List(Text), List(Text), List(Text), Bool, Bool),
+          List((Option(Css.Combinator), Css.SimpleSelector))
+        )
+      )
+    ),
+    List(
+      (
+        ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+        (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+        (List(Text), List(Text), List(Text), Bool, Bool),
+        List((Option(Css.Combinator), Css.SimpleSelector))
+      )
+    )
+  )
+) : List(
+  (
+    ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+    (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+    (List(Text), List(Text), List(Text), Bool, Bool),
+    List((Option(Css.Combinator), Css.SimpleSelector))
+  )
+)
+  (by_id, by_class, by_tag, by_attr, universal) = norm_b
+  var out = universal
+  if not by_tag.empty?
+    if by_tag.get(tag) is Some(list)
       out = if out.empty?: list else: out.concat(list)
     end
   end
-  if not idx.by_class.empty?
+  if not by_class.empty?
     for cls in classes
-      if idx.by_class.get(cls) is Some(list)
+      if by_class.get(cls) is Some(list)
         out = if out.empty?: list else: out.concat(list)
       end
     end
   end
-  if not idx.by_id.empty? and id_opt is Some(id_name)
-    if idx.by_id.get(id_name) is Some(list)
+  if not by_id.empty? and id_opt is Some(id_name)
+    if by_id.get(id_name) is Some(list)
       out = if out.empty?: list else: out.concat(list)
     end
   end
-  if not idx.by_attr.empty?
+  if not by_attr.empty?
     for (ak, _) in attrs
-      if idx.by_attr.get(ak) is Some(list)
+      if by_attr.get(ak) is Some(list)
         out = if out.empty?: list else: out.concat(list)
       end
     end
@@ -2525,121 +3837,418 @@ fn analyze_doc(doc: Dom.Document) : DocSummary
   )
 end
 
+fn match_element_candidates(
+  mctx: (
+    (Dom.Document, List(Option(Text)), List(List(Text)), List(Option(Text))),
+    (List(Int), Map(Int, Int), Map(Int, (Int, Int)), Map(Text, List(Css.ComplexSelector)))
+  ),
+  node_id: Int,
+  tag: Text,
+  el_classes: List(Text),
+  el_id: Option(Text),
+  attrs: List((Text, Text)),
+  my_anc_classes: Set(Text),
+  my_anc_tags: Set(Text),
+  my_anc_ids: Set(Text),
+  cands: List(
+    (
+      ((Int, (Int, Int, Int), Int), (Bool, Bool), List(Css.Declaration), Option(Text)),
+      (Option(Text), Option(Text), List(Text), List(Css.AttrSelector), List(Text)),
+      (List(Text), List(Text), List(Text), Bool, Bool),
+      List((Option(Css.Combinator), Css.SimpleSelector))
+    )
+  )
+) : (List(((Int, Int, (Int, Int, Int), Int), List(Css.Declaration))), Bool)
+  var matched = []
+  var any_custom_or_imp? = false
+  for cand in cands
+    (c_meta, c_ls, c_anc, c_parts) = cand
+    (ls_tag, ls_id, ls_classes, ls_attrs, ls_pseudos) = c_ls
+    case ls_tag
+      Some(wt) if wt != "*" and wt != tag: continue
+      Some(_): Unit
+      None: Unit
+    end
+    if ls_id is Some(wi)
+      continue if el_id != Some(wi)
+    end
+    (req_anc_cls, req_anc_tags, req_anc_ids, anc_exact?, single_part?) = c_anc
+    if not single_part?
+      var anc_ok = true
+      for rc in req_anc_cls
+        if not my_anc_classes.has?(rc)
+          anc_ok = false
+          break
+        end
+      end
+      continue if not anc_ok
+      for rt in req_anc_tags
+        if not my_anc_tags.has?(rt)
+          anc_ok = false
+          break
+        end
+      end
+      continue if not anc_ok
+      for ri in req_anc_ids
+        if not my_anc_ids.has?(ri)
+          anc_ok = false
+          break
+        end
+      end
+      continue if not anc_ok
+    end
+    if not ls_classes.empty?
+      var cls_ok = true
+      for cls in ls_classes
+        if not el_classes.contains?(cls)
+          cls_ok = false
+          break
+        end
+      end
+      continue if not cls_ok
+    end
+    if not ls_attrs.empty?
+      var attr_ok = true
+      for a in ls_attrs
+        if not matches_attr_fast?(attrs, a)
+          attr_ok = false
+          break
+        end
+      end
+      continue if not attr_ok
+    end
+    if not ls_pseudos.empty?
+      var p_ok = true
+      for p in ls_pseudos
+        if not matches_pseudo_fast?(mctx, node_id, tag, el_classes, el_id, attrs, p)
+          p_ok = false
+          break
+        end
+      end
+      continue if not p_ok
+    end
+    if not single_part? and not anc_exact?
+      continue if not matches_complex_parents_fast?(mctx, node_id, c_parts)
+    end
+    ((c_origin, c_spec, c_order), (c_custom?, c_imp?), c_decls, _) = c_meta
+    if c_custom? or c_imp?
+      any_custom_or_imp? = true
+    end
+    key = (c_origin, 0, c_spec, c_order)
+    matched = matched.append((key, c_decls))
+  end
+  sorted = if matched.size > 1: sort_matched(matched) else: matched
+  (sorted, any_custom_or_imp?)
+end
+
+fn apply_decl_seq(
+  st_in: ComputedStyle,
+  parent_style: ComputedStyle,
+  decls: List(Css.Declaration),
+  vcache_in: Map(Text, Option(Text)),
+  vc_dirty_in: Bool,
+  skip_custom?: Bool
+) : (ComputedStyle, Map(Text, Option(Text)), Bool)
+  var st = st_in
+  var vcache = vcache_in
+  var vc_dirty? = vc_dirty_in
+  for d in decls
+    (dp, rv) = case d
+      Css.Declaration(property: p, value: v, important?: _): (p, v)
+    end
+    if skip_custom? and dp.starts_with?("--")
+      continue
+    end
+    if rv.contains?("(") and (rv.contains?("var(") or rv.contains?("VAR("))
+      (nst, upd_vc) = apply_decl_with_cache(st, parent_style, d, vcache)
+      st = nst
+      if upd_vc is Some(nv)
+        vcache = nv
+        vc_dirty? = true
+      end
+    else
+      st = apply_resolved_decl(st, parent_style, dp, rv.trim)
+    end
+  end
+  (st, vcache, vc_dirty?)
+end
+
+fn resolve_custom_props_list(decls: List(Css.Declaration), cp_in: Map(Text, Text)) : Map(Text, Text)
+  var cp = cp_in
+  for d in decls
+    case d
+      Css.Declaration(property: dp, value: raw_v, important?: _):
+        if dp.starts_with?("--")
+          dv = raw_v.trim
+          v_res = if dv.contains?("var(") or dv.contains?("VAR(")
+            resolve_vars(dv, cp, Set.empty, 0) or dv
+          else
+            dv
+          end
+          cp = cp.set(dp, v_res)
+        end
+    end
+  end
+  cp
+end
+
+fn apply_matched_decls(
+  st_in: ComputedStyle,
+  parent_style: ComputedStyle,
+  sorted: List(((Int, Int, (Int, Int, Int), Int), List(Css.Declaration))),
+  inline_decls: List(Css.Declaration),
+  any_custom_or_imp?: Bool,
+  var_caches_in: List(Map(Text, Option(Text))),
+  cur_cp_ver_in: Int
+) : (ComputedStyle, List(Map(Text, Option(Text))), Int)
+  var st = st_in
+  var var_caches = var_caches_in
+  var cur_cp_ver = cur_cp_ver_in
+  if not any_custom_or_imp?
+    var vcache = var_caches.get(cur_cp_ver) or {}
+    var vc_dirty? = false
+    for (_, decls) in sorted
+      (st1, vc1, vd1) = apply_decl_seq(st, parent_style, decls, vcache, vc_dirty?, false)
+      st = st1
+      vcache = vc1
+      vc_dirty? = vd1
+    end
+    (st2, vc2, vd2) = apply_decl_seq(st, parent_style, inline_decls, vcache, vc_dirty?, false)
+    st = st2
+    vcache = vc2
+    vc_dirty? = vd2
+    if vc_dirty?
+      var_caches = var_caches.set(cur_cp_ver, vcache) or stop "var_caches set"
+    end
+    return (st, var_caches, cur_cp_ver)
+  end
+
+  var normal_decls = []
+  var important_decls = []
+  var has_custom? = false
+  for (_, decls) in sorted
+    for d in decls
+      (dp, dimp?) = case d
+        Css.Declaration(property: p, value: _, important?: i): (p, i)
+      end
+      if dp.starts_with?("--")
+        has_custom? = true
+      end
+      if dimp?
+        important_decls = important_decls.append(d)
+      else
+        normal_decls = normal_decls.append(d)
+      end
+    end
+  end
+  for d in inline_decls
+    (dp, dimp?) = case d
+      Css.Declaration(property: p, value: _, important?: i): (p, i)
+    end
+    if dp.starts_with?("--")
+      has_custom? = true
+    end
+    if dimp?
+      important_decls = important_decls.append(d)
+    else
+      normal_decls = normal_decls.append(d)
+    end
+  end
+
+  if has_custom?
+    var cp = resolve_custom_props_list(normal_decls, st.custom_props)
+    cp = resolve_custom_props_list(important_decls, cp)
+    st.custom_props = cp
+    cur_cp_ver = var_caches.size
+    var_caches = var_caches.append({})
+  end
+
+  var vcache = var_caches.get(cur_cp_ver) or {}
+  var vc_dirty? = false
+  (st3, vc3, vd3) = apply_decl_seq(st, parent_style, normal_decls, vcache, vc_dirty?, true)
+  st = st3
+  vcache = vc3
+  vc_dirty? = vd3
+  (st4, vc4, vd4) = apply_decl_seq(st, parent_style, important_decls, vcache, vc_dirty?, true)
+  st = st4
+  vcache = vc4
+  vc_dirty? = vd4
+  if vc_dirty?
+    var_caches = var_caches.set(cur_cp_ver, vcache) or stop "var_caches set"
+  end
+  (st, var_caches, cur_cp_ver)
+end
+
 ## Computes cascaded and inherited `ComputedStyle` using a precomputed `DocSummary`.
 fn compute_styles_with_summary(
   doc: Dom.Document,
   summary: DocSummary,
   author_sheets: List(Css.Stylesheet)
 ) : StyleTree
-  present_tags = summary.present_tags
-  present_classes = summary.present_classes
-  present_ids = summary.present_ids
-  present_attrs = summary.present_attrs
-  node_tags = summary.node_tags
-  node_classes = summary.node_classes
-  node_ids = summary.node_ids
+  ((present_tags, present_classes, present_ids, present_attrs), (node_tags, node_classes, node_ids)) =
+  case summary
+    DocSummary(
+      present_tags: a,
+      present_classes: b,
+      present_ids: c,
+      present_attrs: d,
+      node_tags: e,
+      node_classes: f,
+      node_ids: g
+    ): ((a, b, c, d), (e, f, g))
+  end
 
   var all_sheets = []
   for s in author_sheets
     all_sheets = all_sheets.append((1, s))
   end
-  idx = build_rule_index(all_sheets, present_tags, present_classes, present_ids, present_attrs)
-  track_anc? = not idx.used_anc_classes.empty? or not idx.used_anc_tags.empty?
+  class_counts = count_doc_classes(node_classes)
+  idx = build_rule_index(
+    all_sheets,
+    present_tags,
+    present_classes,
+    present_ids,
+    present_attrs,
+    class_counts
+  )
+  (norm_b, pseudo_b, idx_info, not_cache, idx_total) = idx
+  (has_pseudo?, needs_sib?, used_anc_classes, used_anc_tags, used_anc_ids) = idx_info
+  (prev_sibs, child_idxs) = if needs_sib?
+    build_sibling_maps(doc, node_tags)
+  else
+    ({}, {})
+  end
+  node_parents = build_node_parents(doc)
+  mctx = (
+    (doc, node_tags, node_classes, node_ids),
+    (node_parents, prev_sibs, child_idxs, not_cache)
+  )
+  track_anc? = not used_anc_classes.empty? or not used_anc_tags.empty? or not used_anc_ids.empty?
   has_cellpadding? = present_attrs.has?("cellpadding")
+  default_meta = (false, true, default_node_inherit)
 
   var computed = []
+  var node_meta = []
   var child_anc_classes = []
   var child_anc_tags = []
+  var child_anc_ids = []
+  var node_cp_ver = []
+  var var_caches = [{}]
   for n in doc.nodes
-    parent_style = case n.parent
-      Some(pid): computed.get(pid) or base_default_style
-      None: base_default_style
+    (n_id, n_kind, n_parent, n_children) = case n
+      Dom.Node(id: a, kind: b, parent: c, children: d): (a, b, c, d)
     end
+    pid = case n_parent
+      Some(p): p
+      None: -1
+    end
+    parent_cp_ver = if pid >= 0: (node_cp_ver.get(pid) or 0) else: 0
 
-    case n.kind
+    case n_kind
       Dom.NodeDocument:
         child_anc_classes = child_anc_classes.append(Set.empty)
         child_anc_tags = child_anc_tags.append(Set.empty)
-        var root_st = base_default_style
-        root_st.display = DisplayBlock
-        computed = computed.append(root_st)
+        child_anc_ids = child_anc_ids.append(Set.empty)
+        node_cp_ver = node_cp_ver.append(0)
+        node_meta = node_meta.append(default_meta)
+        computed = computed.append(root_default_style)
       Dom.NodeText(text: _) | Dom.NodeComment(text: _):
+        (p_none?, p_reuse?, p_inh) = if pid >= 0
+          node_meta.get(pid) or default_meta
+        else
+          default_meta
+        end
         child_anc_classes = child_anc_classes.append(Set.empty)
         child_anc_tags = child_anc_tags.append(Set.empty)
-        text_st = if parent_style.display == DisplayNone or (
-          parent_style.position == Css.PosStatic and parent_style.opacity >= 1.0
-        ) or (
-          parent_style.opacity > 0.0 and (
-            parent_style.display == DisplayInline or parent_style.display == DisplayInlineBlock
-          )
-        )
-          parent_style
+        child_anc_ids = child_anc_ids.append(Set.empty)
+        node_cp_ver = node_cp_ver.append(parent_cp_ver)
+        text_st = if p_reuse?
+          if pid >= 0: (computed.get(pid) or base_default_style) else: base_default_style
         else
-          inherit_from(parent_style)
+          inherit_from_inh(p_inh)
         end
+        node_meta = node_meta.append((p_none?, true, p_inh))
         computed = computed.append(text_st)
       Dom.NodeElement(tag: tag, attrs: attrs):
-        if parent_style.display == DisplayNone
+        (p_none?, _, p_inh) = if pid >= 0
+          node_meta.get(pid) or default_meta
+        else
+          default_meta
+        end
+        if p_none?
           child_anc_classes = child_anc_classes.append(Set.empty)
           child_anc_tags = child_anc_tags.append(Set.empty)
-          computed = computed.append(parent_style)
+          child_anc_ids = child_anc_ids.append(Set.empty)
+          node_cp_ver = node_cp_ver.append(parent_cp_ver)
+          node_meta = node_meta.append((true, true, default_node_inherit))
+          computed = computed.append(
+            if pid >= 0: (computed.get(pid) or base_default_style) else: base_default_style
+          )
           continue
         end
-        my_anc_classes = if track_anc?
-          case n.parent
-            Some(pid): child_anc_classes.get(pid) or Set.empty
-            None: Set.empty
-          end
+        my_anc_classes = if track_anc? and pid >= 0
+          child_anc_classes.get(pid) or Set.empty
         else
           Set.empty
         end
-        my_anc_tags = if track_anc?
-          case n.parent
-            Some(pid): child_anc_tags.get(pid) or Set.empty
-            None: Set.empty
-          end
+        my_anc_tags = if track_anc? and pid >= 0
+          child_anc_tags.get(pid) or Set.empty
         else
           Set.empty
         end
-        el_classes = node_classes.get(n.id) or []
-        if not track_anc? or n.children.empty?
+        my_anc_ids = if track_anc? and pid >= 0
+          child_anc_ids.get(pid) or Set.empty
+        else
+          Set.empty
+        end
+        el_classes = node_classes.get(n_id) or []
+        el_id = case node_ids.get(n_id)
+          Some(id_v): id_v
+          None: None
+        end
+        if not track_anc? or n_children.empty?
           child_anc_classes = child_anc_classes.append(Set.empty)
           child_anc_tags = child_anc_tags.append(Set.empty)
+          child_anc_ids = child_anc_ids.append(Set.empty)
         else
           var next_ac = my_anc_classes
           for c in el_classes
-            if idx.used_anc_classes.has?(c) and not next_ac.has?(c)
+            if used_anc_classes.has?(c) and not next_ac.has?(c)
               next_ac = next_ac.add(c)
             end
           end
           var next_at = my_anc_tags
-          if idx.used_anc_tags.has?(tag) and not next_at.has?(tag)
+          if used_anc_tags.has?(tag) and not next_at.has?(tag)
             next_at = next_at.add(tag)
+          end
+          var next_ai = my_anc_ids
+          if el_id is Some(id_name)
+            if used_anc_ids.has?(id_name) and not next_ai.has?(id_name)
+              next_ai = next_ai.add(id_name)
+            end
           end
           child_anc_classes = child_anc_classes.append(next_ac)
           child_anc_tags = child_anc_tags.append(next_at)
+          child_anc_ids = child_anc_ids.append(next_ai)
         end
 
-        var st = apply_ua_defaults(inherit_from(parent_style), tag)
-        el_id = case node_ids.get(n.id)
-          Some(id_v): id_v
-          None: None
-        end
+        st0 = make_ua_style(p_inh, tag)
         (st_attrs, raw_style_opt) = apply_element_attrs_and_find_style(
           doc,
-          n.id,
+          n_id,
           tag,
           attrs,
-          st,
+          st0,
           has_cellpadding?
         )
-        st = st_attrs
-        cands = candidate_rules(tag, el_classes, el_id, attrs, idx)
+        var st = st_attrs
+        cands = candidate_rules(tag, el_classes, el_id, attrs, norm_b)
         if cands.empty? and raw_style_opt is None
-          if idx.has_pseudo_rules? and pseudo_maybe_matches?(tag, el_classes, el_id, idx)
+          if has_pseudo? and pseudo_maybe_matches?(tag, el_classes, el_id, attrs, pseudo_b)
             st = apply_pseudo_rules(
-              doc,
-              n.id,
+              mctx,
+              pseudo_b,
+              n_id,
               tag,
               el_classes,
               el_id,
@@ -2647,191 +4256,68 @@ fn compute_styles_with_summary(
               st,
               my_anc_classes,
               my_anc_tags,
-              node_tags,
-              node_classes,
-              node_ids,
-              idx
+              my_anc_ids
             )
           end
-
           computed = computed.append(st)
+          node_cp_ver = node_cp_ver.append(parent_cp_ver)
+          node_meta = node_meta.append(
+            if n_children.empty?: default_meta else: extract_node_meta(st)
+          )
           continue
         end
-        var matched = []
-        var any_custom_or_imp? = false
-        for cand in cands
-          sel = cand.selector
-          if sel.parts.size == 1
-            (_, simple) = case sel.parts.first
-              Some(p): p
-              None: continue
-            end
-            continue if simple.pseudo_element?
-            case simple.tag
-              Some(wt) if wt != "*" and wt != tag: continue
-              Some(_): Unit
-              None: Unit
-            end
-            if simple.id is Some(wi)
-              continue if el_id != Some(wi)
-            end
-            if not simple.classes.empty?
-              var cls_ok = true
-              for cls in simple.classes
-                if not el_classes.contains?(cls)
-                  cls_ok = false
-                  break
-                end
-              end
-              continue if not cls_ok
-            end
-            if not simple.attrs.empty?
-              var attr_ok = true
-              for a in simple.attrs
-                if not matches_attr_fast?(attrs, a)
-                  attr_ok = false
-                  break
-                end
-              end
-              continue if not attr_ok
-            end
-            if not simple.pseudos.empty?
-              var p_ok = true
-              for p in simple.pseudos
-                if not matches_pseudo_fast?(
-                  doc,
-                  n.id,
-                  tag,
-                  attrs,
-                  p,
-                  node_tags,
-                  node_classes,
-                  node_ids,
-                  idx
-                )
-                  p_ok = false
-                  break
-                end
-              end
-              continue if not p_ok
-            end
-            if cand.has_custom? or cand.has_important?
-              any_custom_or_imp? = true
-            end
-            key = (cand.origin, 0, sel.specificity, cand.order)
-            matched = matched.append((key, cand.declarations))
-          else
-            var anc_ok = true
-            for rc in cand.req_anc_classes
-              if not my_anc_classes.has?(rc)
-                anc_ok = false
-                break
-              end
-            end
-            continue if not anc_ok
-            for rt in cand.req_anc_tags
-              if not my_anc_tags.has?(rt)
-                anc_ok = false
-                break
-              end
-            end
-            continue if not anc_ok
-            if matches_complex_fast?(doc, n.id, sel, node_tags, node_classes, node_ids, idx)
-              if cand.has_custom? or cand.has_important?
-                any_custom_or_imp? = true
-              end
-              key = (cand.origin, 0, sel.specificity, cand.order)
-              matched = matched.append((key, cand.declarations))
-            end
-          end
-        end
-        sorted = if matched.size > 1: sort_matched(matched) else: matched
 
+        (sorted, any_c_imp?) = match_element_candidates(
+          mctx,
+          n_id,
+          tag,
+          el_classes,
+          el_id,
+          attrs,
+          my_anc_classes,
+          my_anc_tags,
+          my_anc_ids,
+          cands
+        )
         inline_decls = case raw_style_opt
           Some(raw_style): if raw_style.trim.empty?: [] else: Css.parse_declarations(raw_style)
           None: []
         end
+        var any_custom_or_imp? = any_c_imp?
         if not any_custom_or_imp?
           for d in inline_decls
-            if d.property.starts_with?("--") or d.important?
+            (dp, dimp?) = case d
+              Css.Declaration(property: p, value: _, important?: i): (p, i)
+            end
+            if dp.starts_with?("--") or dimp?
               any_custom_or_imp? = true
               break
             end
           end
         end
 
-        if not any_custom_or_imp?
-          for (_, decls) in sorted
-            for d in decls
-              st = apply_declaration(st, parent_style, d)
-            end
-          end
-          for d in inline_decls
-            st = apply_declaration(st, parent_style, d)
-          end
+        parent_style = if pid >= 0
+          computed.get(pid) or base_default_style
         else
-          # Collect normal vs !important declarations and check for --* custom properties
-          var normal_decls = []
-          var important_decls = []
-          var has_custom? = false
-          for (_, decls) in sorted
-            for d in decls
-              if d.property.starts_with?("--")
-                has_custom? = true
-              end
-              if d.important?
-                important_decls = important_decls.append(d)
-              else
-                normal_decls = normal_decls.append(d)
-              end
-            end
-          end
-          for d in inline_decls
-            if d.property.starts_with?("--")
-              has_custom? = true
-            end
-            if d.important?
-              important_decls = important_decls.append(d)
-            else
-              normal_decls = normal_decls.append(d)
-            end
-          end
-
-          # Pass 1: custom properties (--*), sharing parent's Map in O(1) when none are declared
-          if has_custom?
-            var cp = st.custom_props
-            for d in normal_decls
-              if d.property.starts_with?("--")
-                v_res = resolve_vars(d.value.trim, cp, Set.empty, 0) or d.value.trim
-                cp = cp.set(d.property, v_res)
-              end
-            end
-            for d in important_decls
-              if d.property.starts_with?("--")
-                v_res = resolve_vars(d.value.trim, cp, Set.empty, 0) or d.value.trim
-                cp = cp.set(d.property, v_res)
-              end
-            end
-            st.custom_props = cp
-          end
-
-          # Pass 2: normal declarations then !important declarations
-          for d in normal_decls
-            if not d.property.starts_with?("--")
-              st = apply_declaration(st, parent_style, d)
-            end
-          end
-          for d in important_decls
-            if not d.property.starts_with?("--")
-              st = apply_declaration(st, parent_style, d)
-            end
-          end
+          base_default_style
         end
+        (nst, next_vc, next_cp_ver) = apply_matched_decls(
+          st,
+          parent_style,
+          sorted,
+          inline_decls,
+          any_custom_or_imp?,
+          var_caches,
+          parent_cp_ver
+        )
+        st = nst
+        var_caches = next_vc
 
-        if idx.has_pseudo_rules? and pseudo_maybe_matches?(tag, el_classes, el_id, idx)
+        if has_pseudo? and pseudo_maybe_matches?(tag, el_classes, el_id, attrs, pseudo_b)
           st = apply_pseudo_rules(
-            doc,
-            n.id,
+            mctx,
+            pseudo_b,
+            n_id,
             tag,
             el_classes,
             el_id,
@@ -2839,17 +4325,16 @@ fn compute_styles_with_summary(
             st,
             my_anc_classes,
             my_anc_tags,
-            node_tags,
-            node_classes,
-            node_ids,
-            idx
+            my_anc_ids
           )
         end
 
+        node_cp_ver = node_cp_ver.append(next_cp_ver)
+        node_meta = node_meta.append(if n_children.empty?: default_meta else: extract_node_meta(st))
         computed = computed.append(st)
     end
   end
-  StyleTree(styles: computed, rule_count: idx.total + 63)
+  StyleTree(styles: computed, rule_count: idx_total + 65)
 end
 
 ## Computes cascaded and inherited `ComputedStyle` for every node in `doc`.
@@ -2860,6 +4345,85 @@ end
 ## Looks up the `ComputedStyle` for DOM node `node_id`.
 fn style_of(tree: StyleTree, node_id: Int) : ComputedStyle
   tree.styles.get(node_id) or base_default_style
+end
+
+## Collects deduplicated `background-image: url(...)` URLs from visible elements in `tree`.
+fn collect_bg_image_urls(tree: StyleTree) : List(Text)
+  var seen = Set.empty
+  var out = []
+  for st in tree.styles
+    (disp, bg_u) = case st
+      ComputedStyle(
+        display: a,
+        color: _,
+        bg_color: _,
+        bg_gradient: _,
+        bg_image_url: b,
+        border_color: _,
+        border_width: _,
+        border_radius: _,
+        margin: _,
+        margin_left_auto?: _,
+        margin_right_auto?: _,
+        padding: _,
+        width: _,
+        height: _,
+        min_width: _,
+        max_width: _,
+        min_height: _,
+        max_height: _,
+        overflow_hidden?: _,
+        font_size: _,
+        line_height: _,
+        bold?: _,
+        italic?: _,
+        underline?: _,
+        monospace?: _,
+        text_align: _,
+        box_sizing: _,
+        flex_dir: _,
+        justify_content: _,
+        align_items: _,
+        flex_wrap?: _,
+        gap: _,
+        row_gap: _,
+        column_gap: _,
+        flex_grow: _,
+        flex_shrink: _,
+        box_shadow: _,
+        grid_template_columns: _,
+        grid_template_rows: _,
+        grid_column: _,
+        grid_row: _,
+        position: _,
+        top: _,
+        right: _,
+        bottom: _,
+        left: _,
+        z_index: _,
+        opacity: _,
+        white_space_pre?: _,
+        white_space_nowrap?: _,
+        text_transform: _,
+        text_overflow_ellipsis?: _,
+        float_mode: _,
+        clear_mode: _,
+        before_content: _,
+        after_content: _,
+        visibility_hidden?: _,
+        custom_props: _
+      ): (a, b)
+    end
+    continue if disp == DisplayNone
+    if bg_u is Some(u)
+      trimmed = u.trim
+      if not trimmed.empty? and not seen.has?(trimmed)
+        seen = seen.add(trimmed)
+        out = out.append(trimmed)
+      end
+    end
+  end
+  out
 end
 
 test "cascade applies specificity, inheritance, inline style, !important, and UA defaults"
@@ -2996,4 +4560,31 @@ test "cascade parses float, clear, text-transform, white-space nowrap, text-over
   assert style_of(st_tree, blk_txt).opacity == 1.0
   # Inline opacity 0.5 propagates to direct child text node (since inline box has no separate LayoutBox)
   assert style_of(st_tree, sp_txt).opacity == 0.5
+end
+
+test "cascade resolves background linear-gradient, background-image url(), collect_bg_image_urls, and <details>/<summary>"
+  d0 = Dom.empty()
+  (d1, html_id) = Dom.add_element(d0, d0.root, "html", [])
+  (d2, body_id) = Dom.add_element(d1, html_id, "body", [])
+  (d3, hero_id) = Dom.add_element(d2, body_id, "div", [("id", "hero")])
+  (d4, card_id) = Dom.add_element(d3, body_id, "div", [("id", "card")])
+  (d5, det_id) = Dom.add_element(d4, body_id, "details", [])
+  (d6, sum_id) = Dom.add_element(d5, det_id, "summary", [])
+  _ = html_id
+  sheet = Css.parse_stylesheet(
+    """
+    :root { --c1: #0f172a; --c2: #0369a1; }
+    #hero { background: linear-gradient(135deg, var(--c1), var(--c2)); }
+    #card { background-image: url('/img/bg.png'); }
+    """
+  )
+  st_tree = compute_styles(d6, [sheet])
+  hero_st = style_of(st_tree, hero_id)
+  assert hero_st.bg_gradient is Some(Css.LinearGradient(angle_deg: 135.0, stops: _))
+  card_st = style_of(st_tree, card_id)
+  assert card_st.bg_image_url == Some("/img/bg.png")
+  assert collect_bg_image_urls(st_tree) == ["/img/bg.png"]
+  assert style_of(st_tree, det_id).display == DisplayBlock
+  sum_st = style_of(st_tree, sum_id)
+  assert sum_st.display == DisplayBlock and sum_st.bold?
 end

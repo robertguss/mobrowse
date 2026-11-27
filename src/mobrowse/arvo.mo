@@ -46,6 +46,12 @@ snapshot,
 snapshot_text,
 diff_display_lists,
 inertia_page,
+inertia_partial,
+select_option,
+toggle_details,
+assert_matches_snapshot,
+assert_matches_display_list,
+assert_responsive_layout,
 to_svg
 use Api
 use Json
@@ -283,6 +289,7 @@ fn send_request(
       forward_stack: [],
       form_values: {},
       checked_boxes: initial_checked_boxes(doc),
+      open_details: Dom.initial_open_details(doc),
       viewport_w: b.view.state.viewport_w,
       viewport_h: b.view.state.viewport_h,
       scroll_y: 0.0
@@ -576,7 +583,7 @@ fn click_button(b: ArvoBrowser, app: ApiTest.App, label_or_selector: Text) : Res
   Error("no button matching '#{label_or_selector}'")
 end
 
-## Hit-tests `(x, y)` on the laid-out page and triggers any link, checkbox, or submit button there.
+## Hit-tests `(x, y)` on the laid-out page and triggers any link, checkbox, details summary, or submit button there.
 fn click_at(b: ArvoBrowser, app: ApiTest.App, x: Float, y: Float) : Result(ArvoBrowser, Text)
   hr = try Paint.hit_test(b.view.display_list, x, y).or_fail("nothing clickable at (#{x}, #{y})")
   case hr.kind
@@ -584,6 +591,10 @@ fn click_at(b: ArvoBrowser, app: ApiTest.App, x: Float, y: Float) : Result(ArvoB
     Paint.HitCheckbox(name: _, value: _, checked?: _):
       var out = b
       out.view = Session.toggle_checkbox(b.view, hr.node_id)
+      Ok(out)
+    Paint.HitToggleDetails(details_node_id: det_id, open?: _):
+      var out = b
+      out.view = Session.toggle_details(b.view, det_id)
       Ok(out)
     Paint.HitInput(name: _, input_type: _, value: _, placeholder: _): Ok(b)
     Paint.HitSubmit(form_node_id: fid, name: sname, value: sval):
@@ -626,9 +637,9 @@ fn cookie(b: ArvoBrowser, name: Text) : Option(Text)
   Cookie.get(b.view.state.cookies, name)
 end
 
-## Returns the rendered plain text of the page (excluding `display: none` subtrees).
+## Returns the rendered plain text of the page (excluding `display: none` and closed `<details>` subtrees).
 fn text(b: ArvoBrowser) : Text
-  Paint.to_plain_text(b.view.doc, b.view.styles)
+  Paint.to_plain_text_with_details(b.view.doc, b.view.styles, b.view.state.open_details.to_set)
 end
 
 ## Returns any linked asset URLs that returned non-2xx status codes.
@@ -680,12 +691,14 @@ fn has_horizontal_overflow?(b: ArvoBrowser) : Bool
   not Layout.overflows_viewport_x(b.view.layout).empty?
 end
 
-## Decodes an Inertia v2 page from either an `X-Inertia: true` JSON response or real DOM `#app[data-page]`.
+## Decodes an Inertia v2 page from either an `X-Inertia: true` / JSON response or real DOM `#app[data-page]`.
 fn inertia_page(b: ArvoBrowser) : Result(InertiaPage, Text)
   ct = (Session.header_value(b.last_headers, "Content-Type") or "").ascii_lowercase
+  raw_txt = Url.lossy_utf8(b.last_raw_body)
   if Session.header_value(b.last_headers, "X-Inertia") == Some("true") or
-    ct.starts_with?("application/json")
-    Json.decode[InertiaPage](Url.lossy_utf8(b.last_raw_body)).map_error(fn(e) e.to_text end)
+    ct.contains?("json") or
+    raw_txt.trim_start.starts_with?("{")
+    Json.decode[InertiaPage](raw_txt).map_error(fn(e) e.to_text end)
   else
     raw_json = try Dom.extract_inertia_data_page(b.view.doc).or_fail(
       "DOM contains no Inertia data-page attribute"
@@ -797,6 +810,234 @@ fn diff_display_lists(before: ArvoBrowser, after: ArvoBrowser) : Paint.DisplayLi
   Paint.diff_display_lists(before.view.display_list, after.view.display_list)
 end
 
+## Selects an `<option>` by `value` or visible label inside a `<select>` matched by `<label>`, `name`, `id`, or selector.
+fn select_option(b: ArvoBrowser, target: Text, value_or_label: Text) : Result(ArvoBrowser, Text)
+  nid = try resolve_input_id(b.view.doc, target).or_fail("no <select> matching '#{target}'")
+  if Dom.tag_of(b.view.doc, nid) != Some("select")
+    return Error("element matching '#{target}' is not a <select>")
+  end
+  opts = Dom.select_options(b.view.doc, nid)
+  q_low = value_or_label.trim.ascii_lowercase
+  var chosen = None
+  for (opt_val, _, _) in opts
+    if opt_val == value_or_label
+      chosen = Some(opt_val)
+      break
+    end
+  end
+  if chosen is None
+    for (opt_val, opt_lbl, _) in opts
+      if opt_lbl.trim.ascii_lowercase == q_low
+        chosen = Some(opt_val)
+        break
+      end
+    end
+  end
+  val = try chosen.or_fail("select '#{target}' has no option matching '#{value_or_label}'")
+  var out = b
+  out.view = Session.set_input_value(b.view, nid, val)
+  Ok(out)
+end
+
+fn find_details_target_id(doc: Dom.Document, target: Text) : Option(Int)
+  if Selector.query_selector(doc, target) is Some(nid)
+    t = Dom.tag_of(doc, nid)
+    if t == Some("details")
+      return Some(nid)
+    else if t == Some("summary")
+      if doc.nodes.get(nid) is Some(n)
+        if n.parent is Some(pid) and Dom.tag_of(doc, pid) == Some("details")
+          return Some(pid)
+        end
+      end
+    end
+  end
+  q_low = target.trim.ascii_lowercase
+  for sid in Dom.find_by_tag(doc, "summary")
+    stxt = Dom.inner_text(doc, sid).trim.ascii_lowercase
+    if stxt == q_low or stxt.contains?(q_low)
+      if doc.nodes.get(sid) is Some(sn)
+        if sn.parent is Some(pid) and Dom.tag_of(doc, pid) == Some("details")
+          return Some(pid)
+        end
+      end
+    end
+  end
+  None
+end
+
+## Toggles a `<details>` element matched by `<details>`/`<summary>` CSS selector or summary text.
+fn toggle_details(b: ArvoBrowser, target: Text) : Result(ArvoBrowser, Text)
+  det_id = try find_details_target_id(b.view.doc, target).or_fail(
+    "no <details> or <summary> matching '#{target}'"
+  )
+  var out = b
+  out.view = Session.toggle_details(b.view, det_id)
+  Ok(out)
+end
+
+## Sends an Inertia v2 partial-reload request (`X-Inertia-Partial-Component` + `X-Inertia-Partial-Data`).
+fn inertia_partial(
+  b: ArvoBrowser,
+  app: ApiTest.App,
+  target: Text,
+  component: Text,
+  only_props: List(Text)
+) : Result(ArvoBrowser, Text)
+  base_url = case Url.parse(b.view.state.url)
+    Ok(u) if u.scheme != "about": u
+    Ok(_): try Url.parse(b.origin)
+    Error(_): try Url.parse(b.origin)
+  end
+  target_url = try Url.resolve(base_url, target)
+  var req = build_api_request(b, b.view.state.cookies, "GET", target_url, None, true, false)
+  if b.inertia_version is None
+    req = req.with_header("X-Inertia", "true")
+  end
+  req = req.with_header("X-Inertia-Partial-Component", component)
+  if not only_props.empty?
+    req = req.with_header("X-Inertia-Partial-Data", only_props.join(","))
+  end
+  res = app.send(req)
+  next_jar = Cookie.absorb_headers(b.view.state.cookies, target_url, res.headers)
+  next_hist = b.history_log.append((Url.path_and_query(target_url), res.status))
+  ct = (Session.header_value(res.headers, "Content-Type") or "application/json").ascii_lowercase
+  raw_text = Url.lossy_utf8(res.body)
+  is_html = ct.contains?("html") or ct.contains?("xhtml") or raw_text.trim_start.starts_with?("<")
+  page_html = if is_html
+    raw_text
+  else
+    "<html><head><title>#{Url.path_and_query(target_url)}</title></head><body><pre>#{raw_text}</pre></body></html>"
+  end
+  doc = Html.parse(page_html)
+  tab = Session.TabState(
+    url: Url.to_text(target_url),
+    status: res.status,
+    content_type: ct,
+    html: page_html,
+    stylesheets: b.view.state.stylesheets,
+    images: [],
+    broken_assets: [],
+    network_stats: Session.NetworkStats(
+      wire_bytes: res.body.size,
+      decoded_bytes: res.body.size,
+      content_encoding: "identity",
+      stylesheet_count: b.view.state.stylesheets.size,
+      image_count: 0,
+      cache_hits: 0
+    ),
+    cookies: next_jar,
+    back_stack: b.view.state.back_stack,
+    forward_stack: [],
+    form_values: {},
+    checked_boxes: initial_checked_boxes(doc),
+    open_details: Dom.initial_open_details(doc),
+    viewport_w: b.view.state.viewport_w,
+    viewport_h: b.view.state.viewport_h,
+    scroll_y: 0.0
+  )
+  Ok(
+    ArvoBrowser(
+      view: Session.render_with_doc(tab, doc),
+      inertia_version: b.inertia_version,
+      csrf_enabled?: b.csrf_enabled?,
+      origin: b.origin,
+      last_status: res.status,
+      last_headers: res.headers,
+      last_raw_body: res.body,
+      history_log: next_hist
+    )
+  )
+end
+
+fn trim_line_end(line: Text) : Text
+  bs = line.bytes
+  var end_i = bs.size
+  while end_i > 0
+    c = (bs.get(end_i - 1) or 0).to_int
+    break if c != 32 and c != 9 and c != 13
+    end_i -= 1
+  end
+  if end_i == bs.size
+    line
+  else
+    bs.slice(0, end_i).decode_utf8 or line
+  end
+end
+
+fn normalize_snapshot_lines(raw: Text) : List(Text)
+  var lines = raw.replace("\r\n", "\n").split("\n").map(fn(ln) trim_line_end(ln) end)
+  while not lines.empty? and (lines.last or "").empty?
+    lines = lines.take(lines.size - 1)
+  end
+  lines
+end
+
+## Asserts that `snapshot_text(b)` matches `expected_text` (normalized line endings and trailing whitespace).
+fn assert_matches_snapshot(b: ArvoBrowser, expected_text: Text) : Result(Unit, Text)
+  exp_lines = normalize_snapshot_lines(expected_text)
+  act_lines = normalize_snapshot_lines(snapshot_text(b))
+  return Ok(Unit) if exp_lines == act_lines
+  max_len = if exp_lines.size > act_lines.size: exp_lines.size else: act_lines.size
+  var diffs = []
+  var i = 0
+  while i < max_len
+    el = exp_lines.get(i)
+    al = act_lines.get(i)
+    if el != al
+      diffs = diffs.append("line #{i + 1}:")
+      if el is Some(es)
+        diffs = diffs.append("  - #{es}")
+      end
+      if al is Some(as_txt)
+        diffs = diffs.append("  + #{as_txt}")
+      end
+      break if diffs.size >= 12
+    end
+    i += 1
+  end
+  Error("snapshot mismatch:\n#{diffs.join("\n")}")
+end
+
+## Asserts that `b.view.display_list` matches `expected` in dimensions, command count, and command sequence.
+fn assert_matches_display_list(b: ArvoBrowser, expected: Paint.DisplayList) : Result(Unit, Text)
+  actual = b.view.display_list
+  d = Paint.diff_display_lists(expected, actual)
+  if d.equal? and
+    expected.commands == actual.commands and
+    (expected.width - actual.width).abs <= 0.5 and
+    (expected.height - actual.height).abs <= 0.5
+    Ok(Unit)
+  else
+    Error(
+      "display list mismatch: #{d.summary} (expected #{expected.commands.size} cmds #{expected.width
+        .round}x#{expected.height.round}, got #{actual.commands.size} cmds #{actual.width.round}x#{actual
+        .height.round})"
+    )
+  end
+end
+
+## Asserts zero horizontal overflow across every viewport width in `widths` (and zero sibling overlap in `sibling_container_selector`).
+fn assert_responsive_layout(
+  b: ArvoBrowser,
+  widths: List(Float),
+  sibling_container_selector: Option(Text)
+) : Result(Unit, Text)
+  for w in widths
+    resized = with_viewport(b, w, b.view.state.viewport_h)
+    ovs = Layout.overflows_viewport_x(resized.view.layout)
+    if not ovs.empty?
+      return Error("horizontal overflow at width #{w.round}px: #{ovs.size} node(s)")
+    end
+    if sibling_container_selector is Some(sel)
+      try assert_no_overlapping_siblings(resized, sel).map_error(
+        fn(e) "at width #{w.round}px: #{e}" end
+      )
+    end
+  end
+  Ok(Unit)
+end
+
 test "arvo overlap assertions, agent snapshot, and display list diff"
   var b = new()
   d0 = Dom.empty()
@@ -834,4 +1075,51 @@ test "arvo overlap assertions, agent snapshot, and display list diff"
   assert assert_no_overlap(ov, "#a", "#b") is Error(_)
   assert assert_no_overlapping_siblings(ov, "#row") is Error(_)
   assert not diff_display_lists(b, ov).equal?
+
+  # Display list & snapshot assertions
+  assert assert_matches_display_list(b, b.view.display_list) == Ok(Unit)
+  assert assert_matches_display_list(b, ov.view.display_list) is Error(_)
+  expected_snap = "#{snapshot_text(b).replace("\n", "\r\n")}   \n\n"
+  assert assert_matches_snapshot(b, expected_snap) == Ok(Unit)
+  assert assert_matches_snapshot(b, "wrong snapshot") is Error(_)
+
+  # Select option, details toggle, and responsive check
+  var b2 = new()
+  rhtml = """
+    <html>
+      <head>
+        <style>
+          .grid { display: flex; flex-wrap: wrap; gap: 10px; }
+          .card { width: 120px; }
+          @media (max-width: 500px) { .grid { flex-direction: column; } }
+        </style>
+      </head>
+      <body>
+        <form action="/go" method="GET">
+          <label for="lang-sel">Language</label>
+          <select id="lang-sel" name="lang">
+            <option value="en" selected>English</option>
+            <option value="es">Spanish</option>
+          </select>
+        </form>
+        <details id="det">
+          <summary>Advanced</summary>
+          <p>Hidden details panel</p>
+        </details>
+        <div class="grid"><div class="card">One</div><div class="card">Two</div></div>
+      </body>
+    </html>
+    """
+  rdoc = Html.parse(rhtml)
+  var st2 = b2.view.state
+  st2.html = rhtml
+  st2.open_details = Dom.initial_open_details(rdoc)
+  b2.view = Session.render_with_doc(st2, rdoc)
+  assert assert_responsive_layout(b2, [1200.0, 390.0], Some(".grid")) == Ok(Unit)
+  assert not visible?(b2, "Hidden details panel")
+  assert toggle_details(b2, "Advanced") is Ok(b2_open)
+  assert visible?(b2_open, "Hidden details panel")
+  assert select_option(b2_open, "Language", "Spanish") is Ok(b2_sel)
+  sel_id = query(b2_sel, "#lang-sel") or stop "sel_id"
+  assert b2_sel.view.state.form_values.get("#{sel_id}") == Some("es")
 end

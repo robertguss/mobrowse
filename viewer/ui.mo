@@ -140,7 +140,9 @@ fn viewer_html() : Text
           let activeTab = 'dom';
           let activeInputNodeId = null;
           let activeFormNodeId = null;
-          let imageHydrateKey = '';
+          let hydrateAttempts = 0;
+          let hydrateInFlight = false;
+          let hydrateKey = '';
           let lastScrollKey = '';
           let findQuery = '';
           let findMatches = [];
@@ -360,6 +362,32 @@ fn viewer_html() : Text
                 } else {
                   ctx.fillRect(r.x, r.y, r.w, r.h);
                 }
+              } else if (cmd.fill_linear_gradient) {
+                const g = cmd.fill_linear_gradient;
+                const rad = ((Number(g.angle_deg ?? 180) - 90) * Math.PI) / 180;
+                const dx = Math.cos(rad);
+                const dy = Math.sin(rad);
+                const cx = g.x + g.w / 2;
+                const cy = g.y + g.h / 2;
+                const half = (Math.abs(g.w * dx) + Math.abs(g.h * dy)) / 2 || 1;
+                const lg = ctx.createLinearGradient(
+                  cx - dx * half,
+                  cy - dy * half,
+                  cx + dx * half,
+                  cy + dy * half
+                );
+                for (const st of (g.stops || [])) {
+                  const pos = Array.isArray(st) ? st[0] : st.pos;
+                  const col = Array.isArray(st) ? st[1] : st.color;
+                  lg.addColorStop(Math.max(0, Math.min(1, Number(pos ?? 0))), col);
+                }
+                ctx.fillStyle = lg;
+                if ((g.radius || 0) > 0) {
+                  roundRectPath(ctx, g.x, g.y, g.w, g.h, g.radius);
+                  ctx.fill();
+                } else {
+                  ctx.fillRect(g.x, g.y, g.w, g.h);
+                }
               } else if (cmd.stroke_rect) {
                 const r = cmd.stroke_rect;
                 ctx.strokeStyle = r.color;
@@ -456,8 +484,9 @@ fn viewer_html() : Text
             const ns = frame.network_stats || {};
             const netTag = ns.content_encoding ? ` · ${ns.content_encoding} ${ns.wire_bytes}/${ns.decoded_bytes}B` : '';
             const cacheTag = ns.cache_hits > 0 ? ` · ${ns.cache_hits} cached` : '';
-            const pendTag = frame.pending_images > 0 ? ` · loading ${frame.pending_images} img...` : '';
-            statusRight.textContent = `[${frame.status}] ${frame.node_count} nodes · ${frame.rule_count} rules · ${frame.box_count} boxes · ${dl.commands.length} cmds${netTag}${cacheTag}${pendTag}${ov}`;
+            const pendCss = (frame.pending_stylesheets || 0) > 0 ? ` · loading ${frame.pending_stylesheets} css...` : '';
+            const pendImg = frame.pending_images > 0 ? ` · loading ${frame.pending_images} img...` : '';
+            statusRight.textContent = `[${frame.status}] ${frame.node_count} nodes · ${frame.rule_count} rules · ${frame.box_count} boxes · ${dl.commands.length} cmds${netTag}${cacheTag}${pendCss}${pendImg}${ov}`;
             statusLeft.textContent = frame.title || frame.url;
             statusLeft.className = '';
             const sKey = `${frame.active_tab_id}::${frame.url}`;
@@ -470,19 +499,28 @@ fn viewer_html() : Text
             if (inspector.classList.contains('open')) {
               loadInspect();
             }
-            if (frame.pending_images > 0) {
+            const nextEndpoint = (frame.pending_stylesheets || 0) > 0
+              ? '/api/load_stylesheets'
+              : (frame.pending_images > 0 ? '/api/load_images' : null);
+            if (nextEndpoint && !hydrateInFlight && hydrateAttempts < 20) {
               const hKey = `${frame.active_tab_id}::${frame.url}`;
-              if (imageHydrateKey !== hKey) {
-                imageHydrateKey = hKey;
-                fetch('/api/load_images', { method: 'POST' })
-                  .then((r) => (r.ok ? r.json() : null))
-                  .then((nextFrame) => {
-                    if (nextFrame && currentFrame && nextFrame.active_tab_id === currentFrame.active_tab_id && nextFrame.url === currentFrame.url) {
-                      paintDisplayList(nextFrame);
-                    }
-                  })
-                  .catch(() => {});
+              if (hydrateKey !== hKey) {
+                hydrateKey = hKey;
+                hydrateAttempts = 0;
               }
+              hydrateAttempts += 1;
+              hydrateInFlight = true;
+              fetch(nextEndpoint, { method: 'POST' })
+                .then((r) => (r.ok ? r.json() : null))
+                .then((nextFrame) => {
+                  hydrateInFlight = false;
+                  if (nextFrame && currentFrame && nextFrame.active_tab_id === currentFrame.active_tab_id && nextFrame.url === currentFrame.url) {
+                    paintDisplayList(nextFrame);
+                  }
+                })
+                .catch(() => {
+                  hydrateInFlight = false;
+                });
             }
           }
 
@@ -493,7 +531,9 @@ fn viewer_html() : Text
 
           async function apiCall(path, bodyObj) {
             hideFloatingInput();
-            imageHydrateKey = '';
+            hydrateAttempts = 0;
+            hydrateInFlight = false;
+            hydrateKey = '';
             statusLeft.textContent = 'Loading...';
             try {
               const res = await fetch(path, {
@@ -628,6 +668,9 @@ fn viewer_html() : Text
             if (hit.kind.hit_link) {
               canvas.style.cursor = 'pointer';
               statusLeft.textContent = 'Link -> ' + hit.kind.hit_link.href;
+            } else if (hit.kind.hit_toggle_details) {
+              canvas.style.cursor = 'pointer';
+              statusLeft.textContent = (hit.kind.hit_toggle_details['open?'] ? 'Collapse: ' : 'Expand: ') + hit.label;
             } else if (hit.kind.hit_submit) {
               canvas.style.cursor = 'pointer';
               statusLeft.textContent = 'Submit: ' + hit.label;
@@ -711,7 +754,13 @@ fn viewer_html() : Text
 
           btnBack.addEventListener('click', () => { pickedNode = null; apiCall('/api/back', {}); });
           btnFwd.addEventListener('click', () => { pickedNode = null; apiCall('/api/forward', {}); });
-          document.getElementById('btn-reload').addEventListener('click', () => { pickedNode = null; imageHydrateKey = ''; apiCall('/api/reload', {}); });
+          document.getElementById('btn-reload').addEventListener('click', () => {
+            pickedNode = null;
+            hydrateAttempts = 0;
+            hydrateInFlight = false;
+            hydrateKey = '';
+            apiCall('/api/reload', {});
+          });
 
           document.querySelectorAll('[data-url]').forEach((b) => {
             b.addEventListener('click', () => { pickedNode = null; apiCall('/api/navigate', { url: b.dataset.url }); });

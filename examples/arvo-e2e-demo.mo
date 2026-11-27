@@ -53,6 +53,7 @@ api
   delete "/tasks/:id" delete_task
   get "/inertia/tasks" inertia_tasks
   get "/broken-mobile" broken_mobile
+  get "/controls" show_controls
 
   status Unauthenticated = 401
   status BadInput(_) = 422
@@ -408,10 +409,26 @@ fn inertia_tasks(req: Api.Request, member: Member, db: Sqlite.Database) : Result
   if Inertia.check_version(req, cfg) is Some(conflict)
     return Ok(conflict)
   end
-  props = {
+  all_props = {
     "tasks": tasks.map(fn(t) Json.Object({"id": Json.int(t.id), "title": Json.String(t.title)}) end)
-      .to_json
+      .to_json,
+    "stats": Json.Object({"count": Json.int(tasks.size)})
   }
+  partial_keys = case req.header("X-Inertia-Partial-Data")
+    Some(csv): csv.split(",").map(fn(s) s.trim end).filter(fn(s) not s.empty? end)
+    None: []
+  end
+  props = if partial_keys.empty?
+    all_props
+  else
+    var sub = {}
+    for k in partial_keys
+      if all_props.get(k) is Some(v)
+        sub = sub.set(k, v)
+      end
+    end
+    sub
+  end
   Ok(Inertia.render(req, cfg, "Tasks/Index", props, {"auth_email": Json.String(member.email)}))
 end
 
@@ -419,6 +436,40 @@ fn broken_mobile() : Api.Response
   Api.html_response(
     200,
     "<html><body><div class=\"too-wide\" style=\"width: 900px; background: #fee2e2; padding: 12px;\">Wide table breaking 390px viewport</div></body></html>"
+  )
+end
+
+fn show_controls() : Api.Response
+  Api.html_response(
+    200,
+    """
+      <!doctype html>
+      <html>
+        <head>
+          <title>Controls — Arvo Demo</title>
+          <link rel="stylesheet" href="/assets/app.css">
+        </head>
+        <body>
+          <main class="shell">
+            <div class="cards">
+              <div class="card"><h3>Panel A</h3></div>
+              <div class="card"><h3>Panel B</h3></div>
+            </div>
+            <form action="/controls" method="GET">
+              <label for="filter-sel">Filter</label>
+              <select id="filter-sel" name="filter">
+                <option value="all" selected>All Tasks</option>
+                <option value="open">Open Only</option>
+              </select>
+            </form>
+            <details>
+              <summary>Advanced Filters</summary>
+              <p>Archived items hidden by default.</p>
+            </details>
+          </main>
+        </body>
+      </html>
+      """
   )
 end
 
@@ -642,4 +693,38 @@ test "Arvo.post_multipart uploads CSV files with auto-CSRF and enforces CSRF 403
   assert Arvo.visible?(b4, "Imported 2 tasks")
   assert Arvo.visible?(b4, "Decode PNG")
   assert Arvo.visible?(b4, "Render SVG")
+end
+
+test "Arvo v0.5 helpers: select_option, toggle_details, inertia_partial, snapshot/display-list & responsive layout"
+  files = Files.in_memory({"public/assets/app.css": app_css_text()}).read_only
+  sql = Sqlite.in_memory()
+  rng = SecureRandom.seeded(2031)
+  t0 = Time.parse("2026-11-27T01:00:00Z") or stop "t0"
+  clock = Clock.fixed(t0)
+  env = Env.of(test_env())
+  app = ApiTest.start(ArvoE2eDemo, sql, rng, clock, env, files)
+  assert Arvo.visit(Arvo.new(), app, "/login") is Ok(b0)
+  assert Arvo.fill(b0, "Email", "ada@household.local") is Ok(b1)
+  assert Arvo.fill(b1, "Password", "secret-password") is Ok(b2)
+  assert Arvo.submit(b2, app, None) is Ok(b3)
+
+  # Interactive <select>, <details>, responsive layout, display list & snapshot matchers
+  assert Arvo.visit(b3, app, "/controls") is Ok(c0)
+  assert Arvo.assert_responsive_layout(c0, [1100.0, 390.0], Some(".cards")) == Ok(Unit)
+  assert not Arvo.visible?(c0, "Archived items hidden")
+  assert Arvo.toggle_details(c0, "Advanced Filters") is Ok(c1)
+  assert Arvo.visible?(c1, "Archived items hidden")
+  assert Arvo.select_option(c1, "Filter", "Open Only") is Ok(c2)
+  assert Arvo.snapshot_text(c2).contains?("Open Only")
+  assert Arvo.assert_matches_snapshot(c2, Arvo.snapshot_text(c2)) == Ok(Unit)
+  assert Arvo.assert_matches_display_list(c2, c2.view.display_list) == Ok(Unit)
+
+  # Inertia v2 partial reload (X-Inertia-Partial-Component + X-Inertia-Partial-Data)
+  assert Arvo.visit(b3, app, "/inertia/tasks") is Ok(in0)
+  assert Arvo.inertia_page(in0) is Ok(full_p)
+  assert full_p.props.has?("tasks") and full_p.props.has?("stats")
+  in_xhr = Arvo.with_inertia(in0, full_p.version)
+  assert Arvo.inertia_partial(in_xhr, app, "/inertia/tasks", "Tasks/Index", ["stats"]) is Ok(in1)
+  assert Arvo.inertia_page(in1) is Ok(part_p)
+  assert part_p.props.has?("stats") and not part_p.props.has?("tasks")
 end

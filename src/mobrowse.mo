@@ -10,7 +10,7 @@ use Mobrowse.Selector
 use Mobrowse.Session
 
 ## MoBrowse engine version string.
-version = "0.3.0"
+version = "0.4.0"
 
 ## Renders raw HTML and CSS into a full `Session.PageView` without network access.
 fn render_html(html: Text, css: Text, viewport_w: Float, viewport_h: Float) : Session.PageView

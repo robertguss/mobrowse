@@ -146,6 +146,7 @@ struct SimpleSelector
   attrs: List(AttrSelector)
   pseudos: List(Text)
   pseudo_element?: Bool
+  pseudo_elem: Option(Text)
 end
 
 ## Combinator connecting a simple selector to the preceding one.
@@ -1358,6 +1359,10 @@ fn supported_pseudo?(p: Text) : Bool
   end
 end
 
+fn supported_pseudo_elem?(p: Text) : Bool
+  p == "before" or p == "after"
+end
+
 fn selector_possible_in_doc?(
   sel: ComplexSelector,
   present_tags: Set(Text),
@@ -1365,8 +1370,15 @@ fn selector_possible_in_doc?(
   present_ids: Set(Text),
   present_attrs: Set(Text)
 ) : Bool
-  for (_, s) in sel.parts
-    return false if s.pseudo_element?
+  last_idx = sel.parts.size - 1
+  for (idx, (_, s)) in sel.parts.enumerate
+    if s.pseudo_element?
+      return false if idx != last_idx
+      case s.pseudo_elem
+        Some(pe) if supported_pseudo_elem?(pe): Unit
+        Some(_) | None: return false
+      end
+    end
     for p in s.pseudos
       return false if not supported_pseudo?(p)
     end
@@ -1400,8 +1412,9 @@ end
 
 fn supported_layout_text_prop?(prop: Text) : Bool
   case prop
-    "font-size" | "line-height" | "font-weight" | "font-style" | "font-family" | "text-decoration" | "text-decoration-line" | "text-align": true
+    "font-size" | "line-height" | "font-weight" | "font-style" | "font-family" | "text-decoration" | "text-decoration-line" | "text-align" | "text-transform" | "text-overflow": true
     "flex-direction" | "justify-content" | "align-items" | "flex-grow" | "flex-shrink" | "flex" | "flex-wrap" | "opacity" | "white-space" | "visibility": true
+    "float" | "clear" | "content": true
     "gap" | "grid-gap" | "row-gap" | "grid-row-gap" | "column-gap" | "grid-column-gap" | "grid-template-columns" | "grid-template-rows" | "grid-column" | "grid-column-start" | "grid-column-end" | "grid-row" | "grid-row-start" | "grid-row-end": true
     "position" | "top" | "right" | "bottom" | "left" | "inset" | "inset-inline" | "inset-block" | "z-index": true
     _: false
@@ -1696,6 +1709,7 @@ fn parse_simple_selector(
   var attrs = []
   var pseudos = []
   var pseudo_element? = false
+  var pseudo_elem = None
   var i = start
   var consumed = false
 
@@ -1770,9 +1784,9 @@ fn parse_simple_selector(
       consumed = true
     else if b == 58
       i += 1
+      var is_double? = false
       if i < n and (bs.get(i) or 0).to_int == 58
-        return None if doc_filter is Some(_)
-        pseudo_element? = true
+        is_double? = true
         i += 1
       end
       p_start = i
@@ -1800,9 +1814,14 @@ fn parse_simple_selector(
         pname = "#{pname}(#{parg})"
         i += 1
       end
-      if pname == "before" or pname == "after" or pname == "placeholder"
+      if pname == "before" or pname == "after"
+        return None if pseudo_element?
+        pseudo_element? = true
+        pseudo_elem = Some(pname)
+      else if is_double? or pname == "placeholder"
         return None if doc_filter is Some(_)
         pseudo_element? = true
+        pseudo_elem = Some(pname)
       else
         if doc_filter is Some(_)
           return None if not supported_pseudo?(pname)
@@ -1822,7 +1841,8 @@ fn parse_simple_selector(
     classes: classes,
     attrs: attrs,
     pseudos: pseudos,
-    pseudo_element?: pseudo_element?
+    pseudo_element?: pseudo_element?,
+    pseudo_elem: pseudo_elem
   )
   Some((sel, i))
 end
@@ -1834,6 +1854,9 @@ fn compute_specificity(parts: List((Option(Combinator), SimpleSelector))) : (Int
   for (_, s) in parts
     if s.id is Some(_)
       ids += 1
+    end
+    if s.pseudo_element?
+      tags += 1
     end
     cls += s.classes.size + s.attrs.size
     for p in s.pseudos
@@ -1886,6 +1909,9 @@ fn parse_complex_selector_range(
   i = next_i
 
   while i < n
+    if doc_filter is Some(_) and (parts.last.map(fn(p) p.1.pseudo_element? end) or false)
+      return None
+    end
     had_ws = ws_byte?((bs.get(i) or 0).to_int)
     while i < n and ws_byte?((bs.get(i) or 0).to_int)
       i += 1
@@ -2069,6 +2095,26 @@ fn media_matches?(prelude: Text, viewport_w: Float) : Bool
   true
 end
 
+fn keep_pruned_rule?(sels: List(ComplexSelector), decls: List(Declaration)) : Bool
+  return false if decls.empty? or sels.empty?
+  all_pseudo? = sels.all?(fn(s)
+    case s.parts.last
+      Some((_, last_s)): last_s.pseudo_element?
+      None: false
+    end
+  end)
+  return true if not all_pseudo?
+  decls.any?(fn(d)
+    if d.property != "content"
+      false
+    else
+      v = d.value.trim
+      low = v.ascii_lowercase
+      not v.empty? and v != "\"\"" and v != "''" and low != "normal" and low != "none"
+    end
+  end)
+end
+
 fn parse_rules_range(
   bs: Bytes,
   from: Int,
@@ -2159,7 +2205,7 @@ fn parse_rules_range(
     sels = parse_selector_list_range(bs, ps, pe, doc_filter)
     continue if sels.empty?
     decls = parse_declarations_range(bs, body_start, body_end, filter_props?)
-    if not decls.empty?
+    if not decls.empty? and (not filter_props? or keep_pruned_rule?(sels, decls))
       rules = rules.append(Rule(selectors: sels, declarations: decls))
     end
   end
@@ -2276,7 +2322,8 @@ fn parse_selector_list_fast(
                         classes: [cls],
                         attrs: [],
                         pseudos: [],
-                        pseudo_element?: false
+                        pseudo_element?: false,
+                        pseudo_elem: None
                       )
                     )
                   ],
@@ -2362,7 +2409,9 @@ fn parse_rules_fast(
             if not seg.trim.empty?
               cur_decls = cur_decls.concat(parse_declarations_fast(seg, filter_props?))
             end
-            if not cur_decls.empty?
+            if not cur_decls.empty? and (
+              not filter_props? or keep_pruned_rule?(cur_sels, cur_decls)
+            )
               rules = rules.append(Rule(selectors: cur_sels, declarations: cur_decls))
             end
             cur_sels = []
@@ -2537,4 +2586,25 @@ test "CSS parser unwraps @layer/@supports, rem media queries, escaped selectors,
   assert pruned.rules.size == 2
   assert (pruned.rules.get(0) or stop "pruned0").declarations.size == 2
   assert (pruned.rules.get(1) or stop "pruned1").declarations.size == 1
+
+  v04_css = """
+    .tag::before { content: "#"; }
+    .tag:after { content: "!"; }
+    .clearfix::after { content: ""; display: block; clear: both; }
+    .box { float: left; clear: both; text-transform: uppercase; text-overflow: ellipsis; white-space: nowrap; }
+    .inp::placeholder { color: #888; }
+    """
+  v04_pruned = parse_stylesheet_for_doc(
+    v04_css,
+    1280.0,
+    ["span", "div"].to_set,
+    ["tag", "clearfix", "box", "inp"].to_set,
+    Set.empty,
+    Set.empty
+  )
+  # clearfix::after (empty content) and .inp::placeholder (unsupported) pruned; 3 rules kept!
+  assert v04_pruned.rules.size == 3
+  r_bf = v04_pruned.rules.get(0) or stop "bf"
+  s_bf = (r_bf.selectors.first or stop "sbf").parts.first.map(fn(p) p.1 end) or stop "sf"
+  assert s_bf.pseudo_element? and s_bf.pseudo_elem == Some("before")
 end

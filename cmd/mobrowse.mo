@@ -117,7 +117,7 @@ end
 
 fn usage_text() : Text
   """
-    MoBrowse v0.3 — Pure-Mo Web Browser Engine
+    MoBrowse v0.4 — Pure-Mo Web Browser Engine
 
     Usage:
       mo run cmd/mobrowse.mo [--allow-hosts h1,h2] [--width N] [--height N] <command> ...
@@ -125,6 +125,7 @@ fn usage_text() : Text
     Commands:
       fetch <url>              Fetch URL and print page & layout metrics
       text <url>               Render clean plain text (respecting display: none)
+      snapshot <url> [--json]  Emit numbered interactive [ref] snapshot for agents/CLI
       links <url>              List all resolved links on the page
       query <url> <selector>   Query elements using CSS selectors
       layout <url>             Print laid-out box tree & horizontal overflow report
@@ -159,7 +160,7 @@ fn run_repl(
   end
   console.print("MoBrowse REPL — #{view.state.url} (#{view.doc.title})")
   console.print(
-    "Commands: open <url>, text, links, click <n|text>, fill <field> <val>, submit, back, forward, query <sel>, svg <file>, quit"
+    "Commands: open <url>, snapshot, text, links, click <ref|text>, type <ref> <val>, fill <field> <val>, submit, back, forward, query <sel>, svg <file>, quit"
   )
   while true
     line_opt = console.read_line
@@ -172,8 +173,10 @@ fn run_repl(
       break
     else if cmd == "help"
       console.print(
-        "open <url> | text | links | click <n|text> | fill <field> <val> | submit | back | forward | query <sel> | svg <file> | quit"
+        "open <url> | snapshot | text | links | click <ref|text> | type <ref> <val> | fill <field> <val> | submit | back | forward | query <sel> | svg <file> | quit"
       )
+    else if cmd == "snapshot" or cmd == "snap"
+      console.print(Session.format_agent_snapshot(Session.agent_snapshot(view)))
     else if cmd == "open" or cmd == "go"
       target = parts.drop(1).join(" ")
       case Session.navigate(net, view.state, target)
@@ -209,22 +212,36 @@ fn run_repl(
       end
     else if cmd == "click"
       arg = parts.drop(1).join(" ")
-      ls = resolved_links(view)
-      chosen = case arg.to_int
-        Some(idx): ls.find(fn(l) l.index == idx end)
+      snap = Session.agent_snapshot(view)
+      chosen_ref = case arg.to_int
+        Some(idx): snap.refs.find(fn(r) r.ref_id == idx end)
         None:
           low = arg.ascii_lowercase
-          ls.find(fn(l) l.label.ascii_lowercase.contains?(low) end)
+          snap.refs.find(fn(r) r.label.ascii_lowercase.contains?(low) end)
       end
-      case chosen
-        Some(link):
-          case Session.navigate(net, view.state, link.href)
-            Ok(nv):
+      case chosen_ref
+        Some(r):
+          case Session.click_at(net, view, r.x + r.w / 2.0, r.y + r.h / 2.0)
+            Ok((nv, act)):
               view = nv
-              console.print("[#{view.state.status}] #{view.state.url} — #{view.doc.title}")
+              console.print("[#{act} #{view.state.status}] #{view.state.url} — #{view.doc.title}")
             Error(e): console.print("error: #{e}")
           end
-        None: console.print("no link matching '#{arg}'")
+        None: console.print("no ref or link matching '#{arg}'")
+      end
+    else if cmd == "type"
+      ref_s = parts.get(1) or ""
+      val = parts.drop(2).join(" ")
+      snap = Session.agent_snapshot(view)
+      chosen = case ref_s.to_int
+        Some(idx): snap.refs.find(fn(r) r.ref_id == idx end)
+        None: None
+      end
+      case chosen
+        Some(r):
+          view = Session.set_input_value(view, r.node_id, val)
+          console.print("typed [#{r.ref_id}] '#{r.label}' = '#{val}'")
+        None: console.print("no input matching ref '#{ref_s}'")
       end
     else if cmd == "fill"
       field = parts.get(1) or ""
@@ -303,6 +320,13 @@ fn main(args: Args, console: Console, network: Network, files: Files) : Result(U
     )
   else if sub == "text"
     console.print(Paint.to_plain_text(view.doc, view.styles))
+  else if sub == "snapshot" or sub == "snap"
+    snap = Session.agent_snapshot(view)
+    if opts.json?
+      console.print(Json.encode(snap))
+    else
+      console.print(Session.format_agent_snapshot(snap))
+    end
   else if sub == "links"
     print_links(console, view)
   else if sub == "query"
@@ -388,4 +412,10 @@ test "CLI renders text, queries selectors, writes SVG, emits JSON inspect, and r
   c5 = Console.fake_input(["open http://example.org/start", "click 1", "text", "quit"])
   assert main(Args.of(["repl"]), c5, net, f1) == Ok(Unit)
   assert c5.printed.any?(fn(ln) ln.contains?("Arrived") end)
+
+  c6 = Console.fake()
+  assert main(Args.of(["snapshot", "http://example.org/start", "--json"]), c6, net, f1) == Ok(Unit)
+  snap_json = c6.printed.first or stop "snap json"
+  assert Json.decode[Session.AgentSnapshot](snap_json) is Ok(snap)
+  assert snap.title == "CLI Test" and snap.refs.size == 1
 end

@@ -5,14 +5,20 @@ CachedImage(..),
 NetworkStats(..),
 TabState(..),
 PageView(..),
+AgentRef(..),
+AgentSnapshot(..),
 default_tab,
 empty_network_stats,
 render_state,
 render_with_doc,
 about_mobrowse_html,
 about_showcase_html,
+extract_title_fast,
 navigate,
 navigate_with_config,
+find_anchor_y,
+agent_snapshot,
+format_agent_snapshot,
 submit_form,
 submit_form_with_config,
 click_at,
@@ -28,10 +34,12 @@ reload_with_config,
 resize,
 header_value
 use Api
+use Http
 use Mobrowse.Cookie
 use Mobrowse.Css
 use Mobrowse.Dom
 use Mobrowse.Html
+use Mobrowse.Jpeg
 use Mobrowse.Layout
 use Mobrowse.Net
 use Mobrowse.Paint
@@ -52,13 +60,14 @@ struct CachedImage
   asset: Paint.LoadedImage
 end
 
-## Wire/decompression and asset summary for the most recent navigation.
+## Wire/decompression, subresource, and SQLite cache-hit summary for the most recent navigation.
 struct NetworkStats
   wire_bytes: Int
   decoded_bytes: Int
   content_encoding: Text
   stylesheet_count: Int
   image_count: Int
+  cache_hits: Int
 end
 
 ## Returns zeroed `NetworkStats` for synthetic or `about:` pages.
@@ -68,7 +77,8 @@ fn empty_network_stats() : NetworkStats
     decoded_bytes: 0,
     content_encoding: "identity",
     stylesheet_count: 0,
-    image_count: 0
+    image_count: 0,
+    cache_hits: 0
   )
 end
 
@@ -90,6 +100,36 @@ struct TabState
   viewport_w: Float
   viewport_h: Float
   scroll_y: Float
+end
+
+## Numbered interactive element entry emitted in an agent accessibility snapshot.
+struct AgentRef
+  ref_id: Int
+  role: Text
+  label: Text
+  node_id: Int
+  x: Float
+  y: Float
+  w: Float
+  h: Float
+  href: Option(Text)
+  input_type: Option(Text)
+  name: Option(Text)
+  value: Option(Text)
+  checked?: Bool
+  form_node_id: Option(Int)
+end
+
+## Structured page snapshot with numbered interactive element references and rendered plain text.
+struct AgentSnapshot
+  url: Text
+  title: Text
+  status: Int
+  viewport_w: Float
+  viewport_h: Float
+  content_height: Float
+  refs: List(AgentRef)
+  text: Text
 end
 
 ## Rendered view pairing `TabState` with DOM, styles, layout boxes, and display list.
@@ -146,18 +186,18 @@ fn about_mobrowse_html() : Text
                 <circle cx="18" cy="18" r="9" fill="#f8fafc"/>
                 <circle cx="18" cy="18" r="4" fill="#0f172a"/>
               </svg>
-              <h1>MoBrowse v0.3</h1>
+              <h1>MoBrowse v0.4</h1>
             </div>
             <p>A web browser engine built from scratch in pure Mo — zero Chromium, zero FFI, capability-sandboxed.</p>
             <div class="badge-row">
               <img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAHElEQVR4nGOw2PvjP9/Sl/9x0Qz4JEE0w7AwAQDfXrDhGVYEAwAAAABJRU5ErkJggg==" width="16" height="16" alt="PNG"/>
-              <span>Pure-Mo PNG + SVG + Multi-Tab DevTools active</span>
+              <span>Pure-Mo PNG + JPEG + SVG + <code>::before</code>/<code>float</code>/<code>opacity</code> active</span>
             </div>
           </div>
           <div class="grid">
             <div class="card">
               <h2>Pure-Mo Stack</h2>
-              <p>HTTP/1.1 + TLS + gzip/deflate, pure-Mo PNG &amp; SVG, @layer/var()/calc() CSS, Grid + Flexbox + z-index + clip, and Display List.</p>
+              <p>HTTP/1.1 + TLS + gzip + SQLite cache, pure-Mo PNG/JPEG/SVG, floats, opacity compositing, and <code>mo run cmd/mobrowse.mo snapshot</code>.</p>
               <a href="about:showcase">Open Layout &amp; Form Showcase</a>
             </div>
             <div class="card">
@@ -334,6 +374,14 @@ fn render_with_doc(state: TabState, doc: Dom.Document) : PageView
           )
           image_dims = image_dims.set(raw_src, (dec.width, dec.height))
         end
+      else if low.starts_with?("data:image/jpeg") or low.starts_with?("data:image/jpg")
+        if Jpeg.decode_data_uri_jpeg(raw_src, 131072, 160) is Ok(dec)
+          image_map = image_map.set(
+            raw_src,
+            Paint.ImgRaster(width: dec.width, height: dec.height, rgba_b64: dec.rgba_b64)
+          )
+          image_dims = image_dims.set(raw_src, (dec.width, dec.height))
+        end
       else if low.starts_with?("data:image/svg+xml")
         if Svg.decode_data_uri_svg(raw_src) is Some(xml)
           image_map = image_map.set(raw_src, Paint.ImgSvg(xml: xml))
@@ -475,6 +523,66 @@ fn initial_checked_boxes(doc: Dom.Document) : List(Int)
   out
 end
 
+fn find_descendant_box(tree: Layout.LayoutTree, doc: Dom.Document, node_id: Int) : Option(
+  Layout.LayoutBox
+)
+  if Layout.box_for_node(tree, node_id) is Some(lb)
+    return Some(lb)
+  end
+  if doc.nodes.get(node_id) is Some(n)
+    for cid in n.children
+      if find_descendant_box(tree, doc, cid) is Some(cb)
+        return Some(cb)
+      end
+    end
+  end
+  None
+end
+
+## Resolves a `#fragment` anchor id (or `<a name="...">`) to its vertical document `y` coordinate in `view.layout`.
+fn find_anchor_y(view: PageView, raw_fragment: Text) : Option(Float)
+  stripped = if raw_fragment.starts_with?("#")
+    raw_fragment.bytes.slice(1, raw_fragment.bytes.size).decode_utf8 or ""
+  else
+    raw_fragment
+  end
+  frag = (Api.percent_decode(stripped, false) or stripped).trim
+  return None if frag.empty?
+  var target_nid = None
+  for n in view.doc.nodes
+    if Dom.id_attr(view.doc, n.id) == Some(frag)
+      target_nid = Some(n.id)
+      break
+    end
+    if Dom.tag_of(view.doc, n.id) == Some("a") and Dom.attr(view.doc, n.id, "name") == Some(frag)
+      target_nid = Some(n.id)
+      break
+    end
+  end
+  case target_nid
+    Some(nid):
+      case find_descendant_box(view.layout, view.doc, nid)
+        Some(lb): Some(lb.border_box.y)
+        None:
+          var cur = case view.doc.nodes.get(nid)
+            Some(dn): dn.parent
+            None: None
+          end
+          while cur is Some(pid)
+            if Layout.box_for_node(view.layout, pid) is Some(plb)
+              return Some(plb.border_box.y)
+            end
+            cur = case view.doc.nodes.get(pid)
+              Some(dn): dn.parent
+              None: None
+            end
+          end
+          None
+      end
+    None: if frag.ascii_lowercase == "top": Some(0.0) else: None
+  end
+end
+
 fn load_url(
   network: Network,
   base_state: TabState,
@@ -520,7 +628,17 @@ fn load_url(
       viewport_h: base_state.viewport_h,
       scroll_y: 0.0
     )
-    return Ok(render_with_doc(st, doc))
+    view0 = render_with_doc(st, doc)
+    if not target_url.fragment.empty?
+      if find_anchor_y(view0, target_url.fragment) is Some(ay)
+        var upd = view0
+        var ust = upd.state
+        ust.scroll_y = ay
+        upd.state = ust
+        return Ok(upd)
+      end
+    end
+    return Ok(view0)
   end
 
   ref_opt = if base_state.url.starts_with?("http"): Some(base_state.url) else: None
@@ -571,10 +689,15 @@ fn load_url(
     decoded_bytes: resp.body.size,
     content_encoding: resp.content_encoding,
     stylesheet_count: sheets.size,
-    image_count: cached_imgs.size
+    image_count: cached_imgs.size,
+    cache_hits: 0
   )
+  var final_u = resp.final_url
+  if final_u.fragment.empty? and not target_url.fragment.empty?
+    final_u.fragment = target_url.fragment
+  end
   st = TabState(
-    url: Url.to_text(resp.final_url),
+    url: Url.to_text(final_u),
     status: resp.status,
     content_type: ct,
     html: page_html,
@@ -591,7 +714,29 @@ fn load_url(
     viewport_h: base_state.viewport_h,
     scroll_y: 0.0
   )
-  Ok(render_with_doc(st, doc))
+  view0 = render_with_doc(st, doc)
+  if not final_u.fragment.empty?
+    if find_anchor_y(view0, final_u.fragment) is Some(ay)
+      var upd = view0
+      var ust = upd.state
+      ust.scroll_y = ay
+      upd.state = ust
+      return Ok(upd)
+    end
+  end
+  Ok(view0)
+end
+
+fn same_doc_except_fragment?(cur_url_str: Text, target: Url.Url) : Bool
+  return false if cur_url_str.empty? or target.fragment.empty?
+  case Url.parse(cur_url_str)
+    Error(_): false
+    Ok(cur): cur.scheme == target.scheme and
+      cur.host == target.host and
+      cur.port == target.port and
+      cur.path == target.path and
+      cur.query == target.query
+  end
 end
 
 ## Navigates `state` to `raw_url` using custom `Net.FetchConfig` `cfg`.
@@ -621,6 +766,23 @@ fn navigate_with_config(network: Network, state: TabState, raw_url: Text, cfg: N
     end
   else
     try Url.parse("https://#{trimmed}")
+  end
+  if not state.html.empty? and same_doc_except_fragment?(state.url, target)
+    doc = Html.parse(state.html)
+    target_txt = Url.to_text(target)
+    var next_st = state
+    if target_txt != state.url
+      parsed_title = extract_title_fast(state.html)
+      cur_title = if parsed_title.empty?: state.url else: parsed_title
+      next_st.back_stack = state.back_stack.append(HistoryEntry(url: state.url, title: cur_title))
+      next_st.forward_stack = []
+    end
+    next_st.url = target_txt
+    v0 = render_with_doc(next_st, doc)
+    next_st.scroll_y = find_anchor_y(v0, target.fragment) or 0.0
+    var v1 = v0
+    v1.state = next_st
+    return Ok(v1)
   end
   load_url(network, state, target, "GET", None, true, cfg)
 end
@@ -854,6 +1016,151 @@ fn click_at_with_config(network: Network, view: PageView, x: Float, y: Float, cf
   end
 end
 
+## Builds a numbered interactive `AgentSnapshot` (`[1] link ...`, `[2] input ...`, etc.) for agent navigation.
+fn agent_snapshot(view: PageView) : AgentSnapshot
+  base_res = Url.parse(view.state.url)
+  var raw_refs = []
+  var idx_by_nid = {}
+  for hr in view.display_list.hit_regions
+    case idx_by_nid.get(hr.node_id)
+      Some(existing_i):
+        if raw_refs.get(existing_i) is Some(prev)
+          var upd = prev
+          if not hr.label.trim.empty? and not prev.label.contains?(hr.label.trim)
+            upd.label = if prev.label.empty?: hr.label.trim else: "#{prev.label} #{hr.label.trim}"
+          end
+          raw_refs = raw_refs.set(existing_i, upd) or stop "snap set"
+        end
+      None:
+        pos = raw_refs.size
+        idx_by_nid = idx_by_nid.set(hr.node_id, pos)
+        entry = case hr.kind
+          Paint.HitLink(href: raw_h):
+            resolved = case base_res
+              Ok(base):
+                case Url.resolve(base, raw_h)
+                  Ok(u): Url.to_text(u)
+                  Error(_): raw_h
+                end
+              Error(_): raw_h
+            end
+            AgentRef(
+              ref_id: pos + 1,
+              role: "link",
+              label: hr.label.trim,
+              node_id: hr.node_id,
+              x: hr.x,
+              y: hr.y,
+              w: hr.w,
+              h: hr.h,
+              href: Some(resolved),
+              input_type: None,
+              name: None,
+              value: None,
+              checked?: false,
+              form_node_id: None
+            )
+          Paint.HitInput(name: n, input_type: it, value: v, placeholder: ph):
+            lbl = if not ph.empty?: ph else if not n.empty?: n else: it
+            role_n = if it == "select" or it == "textarea": it else: "input"
+            AgentRef(
+              ref_id: pos + 1,
+              role: role_n,
+              label: lbl,
+              node_id: hr.node_id,
+              x: hr.x,
+              y: hr.y,
+              w: hr.w,
+              h: hr.h,
+              href: None,
+              input_type: Some(it),
+              name: if n.empty?: None else: Some(n),
+              value: Some(v),
+              checked?: false,
+              form_node_id: None
+            )
+          Paint.HitCheckbox(name: n, value: v, checked?: ch):
+            lbl = if not n.empty?: n else: hr.label.trim
+            AgentRef(
+              ref_id: pos + 1,
+              role: "checkbox",
+              label: lbl,
+              node_id: hr.node_id,
+              x: hr.x,
+              y: hr.y,
+              w: hr.w,
+              h: hr.h,
+              href: None,
+              input_type: Some("checkbox"),
+              name: if n.empty?: None else: Some(n),
+              value: Some(v),
+              checked?: ch,
+              form_node_id: None
+            )
+          Paint.HitSubmit(form_node_id: fid, name: n, value: v): AgentRef(
+            ref_id: pos + 1,
+            role: "button",
+            label: hr.label.trim,
+            node_id: hr.node_id,
+            x: hr.x,
+            y: hr.y,
+            w: hr.w,
+            h: hr.h,
+            href: None,
+            input_type: Some("submit"),
+            name: if n.empty?: None else: Some(n),
+            value: Some(v),
+            checked?: false,
+            form_node_id: Some(fid)
+          )
+        end
+        raw_refs = raw_refs.append(entry)
+    end
+  end
+  AgentSnapshot(
+    url: view.state.url,
+    title: view.doc.title,
+    status: view.state.status,
+    viewport_w: view.layout.viewport_w,
+    viewport_h: view.layout.viewport_h,
+    content_height: view.layout.content_height,
+    refs: raw_refs,
+    text: Paint.to_plain_text(view.doc, view.styles)
+  )
+end
+
+## Formats `snap` into a concise human/LLM-readable snapshot with numbered `[ref]` controls and rendered text.
+fn format_agent_snapshot(snap: AgentSnapshot) : Text
+  var lines = [
+    "URL: #{snap.url} [#{snap.status}]",
+    "Title: #{snap.title}",
+    "Viewport: #{snap.viewport_w.round}x#{snap.viewport_h.round} (content: #{snap.content_height
+      .round}px)",
+    "",
+    "Refs:"
+  ]
+  if snap.refs.empty?
+    lines = lines.append("  (none)")
+  else
+    for r in snap.refs
+      desc = if r.role == "link"
+        "[#{r.ref_id}] link \"#{r.label}\" -> #{r.href or ""}"
+      else if r.role == "checkbox"
+        mark = if r.checked?: "x" else: " "
+        "[#{r.ref_id}] checkbox [#{mark}] \"#{r.label}\""
+      else if r.role == "button"
+        "[#{r.ref_id}] button \"#{r.label}\""
+      else
+        val_s = r.value or ""
+        "[#{r.ref_id}] #{r.role} \"#{r.label}\" (#{r.input_type or "text"}, value=\"#{val_s}\")"
+      end
+      lines = lines.append("  #{desc}")
+    end
+  end
+  lines = lines.append("").append("Text:").append(snap.text)
+  lines.join("\n")
+end
+
 ## Hit-tests `(x, y)` on `view.display_list` and performs navigation, checkbox toggle, or form submit.
 fn click_at(network: Network, view: PageView, x: Float, y: Float) : Result((PageView, Text), Text)
   click_at_with_config(network, view, x, y, Net.default_config())
@@ -885,4 +1192,33 @@ test "session renders about:mobrowse, submits showcase form, and supports back/f
   backed = back(net, mobile.state)
   assert backed is Ok(v_back)
   assert v_back.state.url == "about:showcase"
+
+  # Agent snapshot emits numbered interactive refs and formats cleanly
+  snap = agent_snapshot(showcase)
+  assert not snap.refs.empty?
+  assert snap.refs.any?(fn(r) r.role == "link" and r.label == "Back to Start" end)
+  assert snap.refs.any?(fn(r) r.role == "button" and r.label == "Submit Form" end)
+  fmt = format_agent_snapshot(snap)
+  assert fmt.contains?("[1]") and fmt.contains?("Submit Form")
+
+  # Fragment anchor resolution & same-document hash navigation (0 HTTP calls)
+  hash_net = Network.fake_scripted([
+    (
+      "GET",
+      "/doc",
+      [
+        Network.Respond(
+          response: Http.reply(
+            200,
+            "<html><body><div style=\"height: 300px;\">Top</div><h2 id=\"sec\">Section</h2></body></html>"
+          )
+        )
+      ]
+    )
+  ])
+  assert navigate(hash_net, v0.state, "http://example.org/doc#sec") is Ok(hv1)
+  assert hv1.state.scroll_y >= 290.0
+  # Jumping to another section on the same page succeeds with zero network responses queued!
+  assert navigate(hash_net, hv1.state, "#sec") is Ok(hv2)
+  assert hv2.state.scroll_y >= 290.0
 end

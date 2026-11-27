@@ -499,6 +499,9 @@ test "creating a task via form submission auto-attaches CSRF and updates SQLite 
   assert Arvo.path(b6) == "/tasks"
   assert Arvo.visible?(b6, "Task created: Ship MoBrowse v0.1")
   assert Arvo.query_all(b6, "table tr").size == 3
+  assert Arvo.assert_no_overlapping_siblings(b6, ".cards") == Ok(Unit)
+  assert Arvo.snapshot_text(b6).contains?("Add Task")
+  assert not Arvo.diff_display_lists(b4, b6).equal?
 end
 
 test "Inertia v2 HTML shell data-page and X-Inertia JSON responses decode cleanly"

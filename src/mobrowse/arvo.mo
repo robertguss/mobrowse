@@ -38,6 +38,13 @@ visible?,
 box_of,
 overflowing_nodes,
 has_horizontal_overflow?,
+boxes_overlap?,
+overlapping_siblings,
+assert_no_overlap,
+assert_no_overlapping_siblings,
+snapshot,
+snapshot_text,
+diff_display_lists,
 inertia_page,
 to_svg
 use Api
@@ -268,7 +275,8 @@ fn send_request(
         decoded_bytes: res.body.size,
         content_encoding: "identity",
         stylesheet_count: sheets.size,
-        image_count: 0
+        image_count: 0,
+        cache_hits: 0
       ),
       cookies: next_jar,
       back_stack: b.view.state.back_stack,
@@ -689,4 +697,141 @@ end
 ## Exports the current browser frame as an SVG string.
 fn to_svg(b: ArvoBrowser) : Text
   Paint.to_svg(b.view.display_list)
+end
+
+fn min_f(a: Float, b: Float) : Float
+  if a < b: a else: b
+end
+
+fn max_f(a: Float, b: Float) : Float
+  if a > b: a else: b
+end
+
+fn rect_overlap_strict?(a: Layout.Rect, b: Layout.Rect) : Bool
+  ox = min_f(a.x + a.w, b.x + b.w) - max_f(a.x, b.x)
+  oy = min_f(a.y + a.h, b.y + b.h) - max_f(a.y, b.y)
+  ox > 1.0 and oy > 1.0
+end
+
+## Returns `true` when the laid-out border boxes for `sel_a` and `sel_b` overlap by more than `1px` on both axes.
+fn boxes_overlap?(b: ArvoBrowser, sel_a: Text, sel_b: Text) : Bool
+  ra = case box_of(b, sel_a)
+    Some(r): r
+    None: return false
+  end
+  rb = case box_of(b, sel_b)
+    Some(r): r
+    None: return false
+  end
+  rect_overlap_strict?(ra, rb)
+end
+
+## Returns pairs of direct visible element children under `parent_selector` whose border boxes overlap strictly (`> 1px`).
+fn overlapping_siblings(b: ArvoBrowser, parent_selector: Text) : List((Int, Int))
+  pid = case query(b, parent_selector)
+    Some(id): id
+    None: return []
+  end
+  parent_node = case b.view.doc.nodes.get(pid)
+    Some(n): n
+    None: return []
+  end
+  var items = []
+  for cid in parent_node.children
+    continue if Dom.tag_of(b.view.doc, cid) is None
+    continue if not Layout.visible?(b.view.doc, b.view.styles, b.view.layout, cid)
+    if Layout.box_for_node(b.view.layout, cid) is Some(lb)
+      bb = lb.border_box
+      if bb.w > 0.0 and bb.h > 0.0
+        items = items.append((cid, bb))
+      end
+    end
+  end
+  var overlaps = []
+  var i = 0
+  while i < items.size
+    (id_a, ba) = items.get(i) or (0, Layout.Rect(x: 0.0, y: 0.0, w: 0.0, h: 0.0))
+    var j = i + 1
+    while j < items.size
+      (id_b, bb) = items.get(j) or (0, Layout.Rect(x: 0.0, y: 0.0, w: 0.0, h: 0.0))
+      if rect_overlap_strict?(ba, bb)
+        overlaps = overlaps.append((id_a, id_b))
+      end
+      j += 1
+    end
+    i += 1
+  end
+  overlaps
+end
+
+## Asserts that `sel_a` and `sel_b` do not overlap horizontally & vertically by more than `1px`.
+fn assert_no_overlap(b: ArvoBrowser, sel_a: Text, sel_b: Text) : Result(Unit, Text)
+  if boxes_overlap?(b, sel_a, sel_b)
+    Error("expected no overlap between '#{sel_a}' and '#{sel_b}'")
+  else
+    Ok(Unit)
+  end
+end
+
+## Asserts that no direct visible element children under `parent_selector` overlap strictly (`> 1px`).
+fn assert_no_overlapping_siblings(b: ArvoBrowser, parent_selector: Text) : Result(Unit, Text)
+  hits = overlapping_siblings(b, parent_selector)
+  case hits.first
+    Some((a, c)): Error("overlapping sibling nodes ##{a} and ##{c} under '#{parent_selector}'")
+    None: Ok(Unit)
+  end
+end
+
+## Returns the numbered `Session.AgentSnapshot` for the current frame.
+fn snapshot(b: ArvoBrowser) : Session.AgentSnapshot
+  Session.agent_snapshot(b.view)
+end
+
+## Returns the formatted numbered accessibility/control snapshot text for the current frame.
+fn snapshot_text(b: ArvoBrowser) : Text
+  Session.format_agent_snapshot(Session.agent_snapshot(b.view))
+end
+
+## Computes a `Paint.DisplayListDiff` comparing `before` and `after` frames.
+fn diff_display_lists(before: ArvoBrowser, after: ArvoBrowser) : Paint.DisplayListDiff
+  Paint.diff_display_lists(before.view.display_list, after.view.display_list)
+end
+
+test "arvo overlap assertions, agent snapshot, and display list diff"
+  var b = new()
+  d0 = Dom.empty()
+  (d1, html_id) = Dom.add_element(d0, d0.root, "html", [])
+  (d2, body_id) = Dom.add_element(d1, html_id, "body", [])
+  (d3, row_id) = Dom.add_element(d2, body_id, "div", [("id", "row")])
+  (d4, a_id) = Dom.add_element(d3, row_id, "a", [("id", "a"), ("href", "/go")])
+  (d5, _) = Dom.add_text(d4, a_id, "Go")
+  (d6, b_id) = Dom.add_element(d5, row_id, "div", [("id", "b")])
+  (d7, _) = Dom.add_text(d6, b_id, "Second")
+  _ = b_id
+  var st = b.view.state
+  st.stylesheets = [
+    ("test.css", "#row { display: flex; gap: 12px; } #a, #b { width: 80px; height: 24px; }")
+  ]
+  b.view = Session.render_with_doc(st, d7)
+  assert assert_no_overlap(b, "#a", "#b") == Ok(Unit)
+  assert assert_no_overlapping_siblings(b, "#row") == Ok(Unit)
+  assert snapshot_text(b).contains?("[1] link \"Go\"")
+  d_same = diff_display_lists(b, b)
+  assert d_same.equal?
+
+  # Induce overlap via negative margin and assert detection
+  var ov = b
+  var ost = ov.view.state
+  ost.stylesheets = [
+    (
+      "ov.css",
+      "#row { display: block; position: relative; } #a { position: absolute; top: 0; left: 0; width: 80px; height: 30px; } #b { width: 80px; height: 30px; }"
+    )
+  ]
+  ov.view = Session.render_with_doc(ost, d7)
+  assert boxes_overlap?(ov, "#a", "#b")
+  assert not overlapping_siblings(ov, "#row").empty?
+  assert assert_no_overlap(ov, "#a", "#b") is Error(_)
+  assert assert_no_overlapping_siblings(ov, "#row") is Error(_)
+  assert not diff_display_lists(b, ov).equal?
 end

@@ -2,17 +2,23 @@
 module Mobrowse.Net
 expose FetchConfig(..),
 FetchResponse(..),
+CachedHttpAsset(..),
+FetchedCss(..),
+FetchedImage(..),
 default_config,
 fetch,
 fetch_with_crc_table,
 fetch_raw,
+fetch_one_stylesheet_conditional,
 fetch_stylesheets,
 fetch_stylesheets_with_crc_table,
+fetch_one_image_conditional,
 fetch_images,
 fetch_images_with_crc_table
 use Http
 use Mobrowse.Cookie
 use Mobrowse.Gzip
+use Mobrowse.Jpeg
 use Mobrowse.Paint
 use Mobrowse.Png
 use Mobrowse.Svg
@@ -46,6 +52,32 @@ struct FetchResponse
   content_encoding: Text
 end
 
+## Metadata + body of a previously cached external stylesheet or image payload for conditional revalidation.
+struct CachedHttpAsset
+  etag: Text
+  last_modified: Text
+  body: Text
+end
+
+## Result of conditional/direct external stylesheet fetching.
+struct FetchedCss
+  url: Text
+  css: Text
+  etag: Text
+  last_modified: Text
+  from_cache?: Bool
+end
+
+## Result of conditional/direct external image fetching and pure-Mo decoding.
+struct FetchedImage
+  src: Text
+  url: Text
+  asset: Paint.LoadedImage
+  etag: Text
+  last_modified: Text
+  from_cache?: Bool
+end
+
 ## Default browser fetch configuration (`5` redirects, `15s` timeout, `2 MiB` body limit, `512 KiB` decompressed cap, `512 KiB`/`1 MiB` stylesheet caps, `8` stylesheets, `6` images).
 fn default_config() : FetchConfig
   FetchConfig(
@@ -61,7 +93,7 @@ fn default_config() : FetchConfig
     max_total_image_bytes: 262144,
     max_image_pixels: 131072,
     max_image_out_dim: 160,
-    user_agent: "MoBrowse/0.3 (Pure-Mo Browser Engine)"
+    user_agent: "MoBrowse/0.4 (Pure-Mo Browser Engine)"
   )
 end
 
@@ -322,6 +354,118 @@ fn fetch_raw(
   Error("exceeded max redirects (#{cfg.max_redirects})")
 end
 
+fn header_ci(headers: List((Text, Text)), name: Text) : Option(Text)
+  low = name.ascii_lowercase
+  for (hk, hv) in headers
+    return Some(hv) if hk.ascii_lowercase == low
+  end
+  None
+end
+
+fn conditional_headers(cached_opt: Option(CachedHttpAsset)) : List((Text, Text))
+  case cached_opt
+    None: []
+    Some(c):
+      var hs = []
+      if not c.etag.trim.empty?
+        hs = hs.append(("If-None-Match", c.etag))
+      end
+      if not c.last_modified.trim.empty?
+        hs = hs.append(("If-Modified-Since", c.last_modified))
+      end
+      hs
+  end
+end
+
+## Fetches and decompresses one stylesheet relative to `base_url`, sending conditional cache headers when `cached_opt` is provided.
+fn fetch_one_stylesheet_conditional(
+  network: Network,
+  jar: Cookie.CookieJar,
+  base_url: Url.Url,
+  href: Text,
+  cached_opt: Option(CachedHttpAsset),
+  cap_bytes: Int,
+  cfg: FetchConfig,
+  crc_tbl: Option(Gzip.CrcTables)
+) : (Result(FetchedCss, Text), Cookie.CookieJar, Option(Gzip.CrcTables))
+  target = case Url.resolve(base_url, href)
+    Error(_): return (Error(href), jar, crc_tbl)
+    Ok(u): u
+  end
+  if target.scheme != "http" and target.scheme != "https"
+    return (Error("skip non-HTTP stylesheet"), jar, crc_tbl)
+  end
+  ref_url = Some(Url.to_request_url(base_url))
+  extra = conditional_headers(cached_opt)
+  (resp, next_jar) = case fetch_raw(
+    network,
+    jar,
+    "GET",
+    target,
+    None,
+    ref_url,
+    extra,
+    cfg,
+    "text/css,*/*;q=0.1"
+  )
+    Error(_): return (Error(Url.to_text(target)), jar, crc_tbl)
+    Ok(v): v
+  end
+  final_s = Url.to_text(resp.final_url)
+  if resp.status == 304
+    if cached_opt is Some(cached)
+      etag_new = (header_ci(resp.headers, "ETag") or cached.etag).trim
+      lm_new = (header_ci(resp.headers, "Last-Modified") or cached.last_modified).trim
+      return (
+        Ok(
+          FetchedCss(
+            url: final_s,
+            css: cached.body,
+            etag: etag_new,
+            last_modified: lm_new,
+            from_cache?: true
+          )
+        ),
+        next_jar,
+        crc_tbl
+      )
+    end
+  end
+  if resp.status < 200 or resp.status >= 300
+    return (Error(final_s), next_jar, crc_tbl)
+  end
+  ce = header_ci(resp.headers, "Content-Encoding")
+  low_ce = (ce or "").trim.ascii_lowercase
+  var too_big? = false
+  if low_ce.empty? or low_ce == "identity"
+    too_big? = resp.body.size > cap_bytes
+  else if low_ce == "gzip" or low_ce == "x-gzip"
+    if Gzip.gzip_isize_hint(resp.body) is Some(hint)
+      too_big? = hint > cap_bytes
+    end
+  end
+  return (Error(final_s), next_jar, crc_tbl) if too_big?
+  case Gzip.decompress_http_with_crc_table(ce, resp.body, cap_bytes, crc_tbl)
+    Error(_): (Error(final_s), next_jar, crc_tbl)
+    Ok((decoded, next_tbl)):
+      etag_v = (header_ci(resp.headers, "ETag") or "").trim
+      lm_v = (header_ci(resp.headers, "Last-Modified") or "").trim
+      (
+        Ok(
+          FetchedCss(
+            url: final_s,
+            css: Url.lossy_utf8(decoded),
+            etag: etag_v,
+            last_modified: lm_v,
+            from_cache?: false
+          )
+        ),
+        next_jar,
+        next_tbl
+      )
+  end
+end
+
 ## Fetches linked stylesheets relative to `base_url`, reusing `crc_tbl` across gzip responses.
 fn fetch_stylesheets_with_crc_table(
   network: Network,
@@ -337,62 +481,31 @@ fn fetch_stylesheets_with_crc_table(
   var cur_tbl = crc_tbl
   var count = 0
   var total_bytes = 0
-  ref_url = Some(Url.to_request_url(base_url))
   for href in hrefs
     break if count >= cfg.max_stylesheets
     rem = cfg.max_total_stylesheet_bytes - total_bytes
     break if rem <= 0
     count += 1
-    case Url.resolve(base_url, href)
-      Error(_): broken = broken.append(href)
-      Ok(target):
-        continue if target.scheme != "http" and target.scheme != "https"
-        case fetch_raw(
-          network,
-          cur_jar,
-          "GET",
-          target,
-          None,
-          ref_url,
-          [],
-          cfg,
-          "text/css,*/*;q=0.1"
-        )
-          Error(_): broken = broken.append(Url.to_text(target))
-          Ok((resp, next_jar)):
-            cur_jar = next_jar
-            if resp.status >= 200 and resp.status < 300
-              cap = if cfg.max_stylesheet_bytes < rem: cfg.max_stylesheet_bytes else: rem
-              var ce = None
-              for (hk, hv) in resp.headers
-                if hk.ascii_lowercase == "content-encoding"
-                  ce = Some(hv)
-                  break
-                end
-              end
-              low_ce = (ce or "").trim.ascii_lowercase
-              var too_big? = false
-              if low_ce.empty? or low_ce == "identity"
-                too_big? = resp.body.size > cap
-              else if low_ce == "gzip" or low_ce == "x-gzip"
-                if Gzip.gzip_isize_hint(resp.body) is Some(hint)
-                  too_big? = hint > cap
-                end
-              end
-              if too_big?
-                broken = broken.append(Url.to_text(resp.final_url))
-              else
-                case Gzip.decompress_http_with_crc_table(ce, resp.body, cap, cur_tbl)
-                  Error(_): broken = broken.append(Url.to_text(resp.final_url))
-                  Ok((decoded, next_tbl)):
-                    cur_tbl = next_tbl
-                    total_bytes += decoded.size
-                    loaded = loaded.append((Url.to_text(resp.final_url), Url.lossy_utf8(decoded)))
-                end
-              end
-            else
-              broken = broken.append(Url.to_text(resp.final_url))
-            end
+    cap = if cfg.max_stylesheet_bytes < rem: cfg.max_stylesheet_bytes else: rem
+    (res, next_jar, next_tbl) = fetch_one_stylesheet_conditional(
+      network,
+      cur_jar,
+      base_url,
+      href,
+      None,
+      cap,
+      cfg,
+      cur_tbl
+    )
+    cur_jar = next_jar
+    cur_tbl = next_tbl
+    case res
+      Ok(fc):
+        total_bytes += fc.css.byte_count
+        loaded = loaded.append((fc.url, fc.css))
+      Error(bad):
+        if bad != "skip non-HTTP stylesheet"
+          broken = broken.append(bad)
         end
     end
   end
@@ -420,9 +533,7 @@ end
 
 fn unsupported_image_ext?(path: Text) : Bool
   low = path.ascii_lowercase
-  low.ends_with?(".jpg") or
-    low.ends_with?(".jpeg") or
-    low.ends_with?(".webp") or
+  low.ends_with?(".webp") or
     low.ends_with?(".gif") or
     low.ends_with?(".avif") or
     low.ends_with?(".ico") or
@@ -431,7 +542,127 @@ end
 
 png_magic = Bytes.from_hex("89504e47") or stop "png_magic"
 
-## Fetches and decodes PNG and SVG `<img>` sources relative to `base_url` within memory and pixel caps.
+fn decode_fetched_image_bytes(decoded: Bytes, ct: Text, path: Text, cfg: FetchConfig) : Option(
+  Paint.LoadedImage
+)
+  if decoded.size >= 8 and decoded.slice(0, 4) == png_magic
+    if Png.decode_png(decoded, cfg.max_image_pixels, cfg.max_image_out_dim) is Ok(dec)
+      return Some(Paint.ImgRaster(width: dec.width, height: dec.height, rgba_b64: dec.rgba_b64))
+    end
+  else if Jpeg.is_jpeg_bytes?(decoded)
+    if Jpeg.decode_jpeg(decoded, cfg.max_image_pixels, cfg.max_image_out_dim) is Ok(dec)
+      return Some(Paint.ImgRaster(width: dec.width, height: dec.height, rgba_b64: dec.rgba_b64))
+    end
+  else if (ct.contains?("svg") or path.ascii_lowercase.ends_with?(".svg")) and decoded.size <= 32768
+    return Some(Paint.ImgSvg(xml: Url.lossy_utf8(decoded)))
+  else if decoded.size <= 32768
+    txt_head = Url.lossy_utf8(decoded.slice(0, if decoded.size < 256: decoded.size else: 256))
+      .trim_start.ascii_lowercase
+    if txt_head.starts_with?("<svg") or (
+      txt_head.starts_with?("<?xml") and txt_head.contains?("<svg")
+    )
+      return Some(Paint.ImgSvg(xml: Url.lossy_utf8(decoded)))
+    end
+  end
+  None
+end
+
+## Fetches and decodes one PNG, JPEG, or SVG image source relative to `base_url`, supporting conditional cache validation.
+fn fetch_one_image_conditional(
+  network: Network,
+  jar: Cookie.CookieJar,
+  base_url: Url.Url,
+  raw_src: Text,
+  cached_asset_opt: Option((CachedHttpAsset, Paint.LoadedImage)),
+  cap_bytes: Int,
+  cfg: FetchConfig,
+  crc_tbl: Option(Gzip.CrcTables)
+) : (Result((FetchedImage, Int), Text), Cookie.CookieJar, Option(Gzip.CrcTables))
+  src = raw_src.trim
+  target = case Url.resolve(base_url, src)
+    Error(_): return (Error(src), jar, crc_tbl)
+    Ok(u): u
+  end
+  if (target.scheme != "http" and target.scheme != "https") or unsupported_image_ext?(target.path)
+    return (Error("skip unsupported image"), jar, crc_tbl)
+  end
+  ref_url = Some(Url.to_request_url(base_url))
+  extra = case cached_asset_opt
+    Some((ca, _)): conditional_headers(Some(ca))
+    None: []
+  end
+  (resp, next_jar) = case fetch_raw(
+    network,
+    jar,
+    "GET",
+    target,
+    None,
+    ref_url,
+    extra,
+    cfg,
+    "image/png,image/jpeg,image/svg+xml,*/*;q=0.5"
+  )
+    Error(_): return (Error(src), jar, crc_tbl)
+    Ok(v): v
+  end
+  final_s = Url.to_text(resp.final_url)
+  if resp.status == 304
+    if cached_asset_opt is Some((ca, img_asset))
+      etag_new = (header_ci(resp.headers, "ETag") or ca.etag).trim
+      lm_new = (header_ci(resp.headers, "Last-Modified") or ca.last_modified).trim
+      return (
+        Ok((
+          FetchedImage(
+            src: src,
+            url: final_s,
+            asset: img_asset,
+            etag: etag_new,
+            last_modified: lm_new,
+            from_cache?: true
+          ),
+          0
+        )),
+        next_jar,
+        crc_tbl
+      )
+    end
+  end
+  if resp.status < 200 or resp.status >= 300
+    return (Error(src), next_jar, crc_tbl)
+  end
+  ce = header_ci(resp.headers, "Content-Encoding")
+  ct = (header_ci(resp.headers, "Content-Type") or "").ascii_lowercase
+  if resp.body.size > cap_bytes
+    return (Error("image body too large"), next_jar, crc_tbl)
+  end
+  case Gzip.decompress_http_with_crc_table(ce, resp.body, cap_bytes, crc_tbl)
+    Error(_): (Error("skip undecodable image"), next_jar, crc_tbl)
+    Ok((decoded, next_tbl)):
+      case decode_fetched_image_bytes(decoded, ct, target.path, cfg)
+        None: (Error("skip unsupported decoded image"), next_jar, next_tbl)
+        Some(asset):
+          etag_v = (header_ci(resp.headers, "ETag") or "").trim
+          lm_v = (header_ci(resp.headers, "Last-Modified") or "").trim
+          (
+            Ok((
+              FetchedImage(
+                src: src,
+                url: final_s,
+                asset: asset,
+                etag: etag_v,
+                last_modified: lm_v,
+                from_cache?: false
+              ),
+              decoded.size
+            )),
+            next_jar,
+            next_tbl
+          )
+      end
+  end
+end
+
+## Fetches and decodes PNG, JPEG, and SVG `<img>` sources relative to `base_url` within memory and pixel caps.
 fn fetch_images_with_crc_table(
   network: Network,
   jar: Cookie.CookieJar,
@@ -446,7 +677,6 @@ fn fetch_images_with_crc_table(
   var cur_tbl = crc_tbl
   var count = 0
   var total_bytes = 0
-  ref_url = Some(Url.to_request_url(base_url))
 
   for raw_src in img_srcs
     src = raw_src.trim
@@ -454,6 +684,14 @@ fn fetch_images_with_crc_table(
     low_src = src.ascii_lowercase
     if low_src.starts_with?("data:image/png")
       if Png.decode_data_uri_png(src, cfg.max_image_pixels, cfg.max_image_out_dim) is Ok(dec)
+        loaded = loaded.append((
+          src,
+          Paint.ImgRaster(width: dec.width, height: dec.height, rgba_b64: dec.rgba_b64)
+        ))
+      end
+      continue
+    else if low_src.starts_with?("data:image/jpeg") or low_src.starts_with?("data:image/jpg")
+      if Jpeg.decode_data_uri_jpeg(src, cfg.max_image_pixels, cfg.max_image_out_dim) is Ok(dec)
         loaded = loaded.append((
           src,
           Paint.ImgRaster(width: dec.width, height: dec.height, rgba_b64: dec.rgba_b64)
@@ -470,77 +708,32 @@ fn fetch_images_with_crc_table(
     break if count >= cfg.max_images
     rem = cfg.max_total_image_bytes - total_bytes
     break if rem <= 0
-    case Url.resolve(base_url, src)
-      Error(_): broken = broken.append(src)
-      Ok(target):
-        continue if target.scheme != "http" and target.scheme != "https"
-        continue if unsupported_image_ext?(target.path)
+    cap = if cfg.max_image_bytes < rem: cfg.max_image_bytes else: rem
+    (res, next_jar, next_tbl) = fetch_one_image_conditional(
+      network,
+      cur_jar,
+      base_url,
+      src,
+      None,
+      cap,
+      cfg,
+      cur_tbl
+    )
+    cur_jar = next_jar
+    cur_tbl = next_tbl
+    case res
+      Ok((fi, decoded_len)):
         count += 1
-        case fetch_raw(
-          network,
-          cur_jar,
-          "GET",
-          target,
-          None,
-          ref_url,
-          [],
-          cfg,
-          "image/png,image/svg+xml,*/*;q=0.5"
-        )
-          Error(_): broken = broken.append(src)
-          Ok((resp, next_jar)):
-            cur_jar = next_jar
-            if resp.status >= 200 and resp.status < 300
-              cap = if cfg.max_image_bytes < rem: cfg.max_image_bytes else: rem
-              var ce = None
-              var ct = ""
-              for (hk, hv) in resp.headers
-                lk = hk.ascii_lowercase
-                if lk == "content-encoding"
-                  ce = Some(hv)
-                else if lk == "content-type"
-                  ct = hv.ascii_lowercase
-                end
-              end
-              if resp.body.size <= cap
-                case Gzip.decompress_http_with_crc_table(ce, resp.body, cap, cur_tbl)
-                  Error(_): Unit
-                  Ok((decoded, next_tbl)):
-                    cur_tbl = next_tbl
-                    if decoded.size >= 8 and decoded.slice(0, 4) == png_magic
-                      if Png.decode_png(decoded, cfg.max_image_pixels, cfg.max_image_out_dim) is
-                        Ok(dec)
-                        total_bytes += decoded.size
-                        loaded = loaded.append((
-                          src,
-                          Paint.ImgRaster(
-                            width: dec.width,
-                            height: dec.height,
-                            rgba_b64: dec.rgba_b64
-                          )
-                        ))
-                      end
-                    else if ct.contains?("svg") or target.path.ascii_lowercase.ends_with?(".svg")
-                      if decoded.size <= 32768
-                        total_bytes += decoded.size
-                        loaded = loaded.append((src, Paint.ImgSvg(xml: Url.lossy_utf8(decoded))))
-                      end
-                    else if decoded.size <= 32768
-                      txt_head = Url.lossy_utf8(
-                        decoded.slice(0, if decoded.size < 256: decoded.size else: 256)
-                      ).trim_start.ascii_lowercase
-                      if txt_head.starts_with?("<svg") or (
-                        txt_head.starts_with?("<?xml") and txt_head.contains?("<svg")
-                      )
-                        total_bytes += decoded.size
-                        loaded = loaded.append((src, Paint.ImgSvg(xml: Url.lossy_utf8(decoded))))
-                      end
-                    end
-                end
-              end
-            else
-              broken = broken.append(src)
-            end
+        total_bytes += decoded_len
+        loaded = loaded.append((fi.src, fi.asset))
+      Error(bad):
+        if bad == "skip unsupported image"
+          Unit
+        else if bad.starts_with?("skip ") or bad == "image body too large"
+          count += 1
+        else
+          count += 1
+          broken = broken.append(bad)
         end
     end
   end
@@ -711,4 +904,74 @@ test "fetcher advertises Accept-Encoding and decompresses gzip HTML, gzip CSS, a
   assert first_call.headers.any?(fn(kv)
     kv.0.ascii_lowercase == "accept-encoding" and kv.1 == "gzip, deflate, identity"
   end)
+end
+
+test "fetcher decodes external JPEG images and handles 304 Not Modified conditional cache revalidation"
+  jpg_bytes = Bytes.from_hex(
+    "ffd8ffe000104a46494600010100000000000000ffdb0043000201010101010201010102020202020403020202020504040304060506060605060606070908060709070606080b08090a0a0a0a0a06080b0c0b0a0c090a0a0affdb004301020202020202050303050a0706070a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0affc00011080008000803011100021101031101ffc40014000100000000000000000000000000000007ffc40014100100000000000000000000000000000000ffc4001501010100000000000000000000000000000809ffc40014110100000000000000000000000000000000ffda000c03010002110311003f000f1dd481ffd9"
+  ) or
+    stop "jpg hex"
+  net = Network.fake_scripted([
+    (
+      "GET",
+      "/photo.jpg",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "image/jpeg"), ("ETag", "\"v1\"")],
+            body: jpg_bytes
+          )
+        )
+      ]
+    ),
+    (
+      "GET",
+      "/app.css",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "text/css"), ("ETag", "\"css-1\"")],
+            body: "body { color: #222; }".bytes
+          )
+        ),
+        Network.Respond(
+          response: Http.Response(status: 304, headers: [("ETag", "\"css-1\"")], body: "".bytes)
+        )
+      ]
+    )
+  ])
+  cfg = default_config()
+  assert Url.parse("http://example.org/") is Ok(base_url)
+  (imgs, broken_i, jar1) = fetch_images(net, Cookie.empty(), base_url, ["/photo.jpg"], cfg)
+  assert broken_i.empty?
+  assert imgs.size == 1
+  assert (imgs.first or stop "img").1 is Paint.ImgRaster(width: 8, height: 8, rgba_b64: _)
+
+  # Initial CSS fetch returns ETag; second conditional fetch hits 304 Not Modified!
+  (res1, jar2, tbl1) = fetch_one_stylesheet_conditional(
+    net,
+    jar1,
+    base_url,
+    "/app.css",
+    None,
+    65536,
+    cfg,
+    None
+  )
+  assert res1 is Ok(css1)
+  assert css1.etag == "\"css-1\"" and not css1.from_cache?
+  (res2, _, _) = fetch_one_stylesheet_conditional(
+    net,
+    jar2,
+    base_url,
+    "/app.css",
+    Some(CachedHttpAsset(etag: css1.etag, last_modified: css1.last_modified, body: css1.css)),
+    65536,
+    cfg,
+    tbl1
+  )
+  assert res2 is Ok(css2)
+  assert css2.from_cache? and css2.css == "body { color: #222; }"
 end

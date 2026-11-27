@@ -1,4 +1,4 @@
-## Thin zero-dependency Canvas viewer HTML for MoBrowse v0.3.
+## Thin zero-dependency Canvas viewer HTML for MoBrowse v0.4.
 ## Renders ONLY MoBrowse's computed DisplayList commands — untrusted website HTML/CSS/JS never enters the host browser DOM.
 module Ui
 expose viewer_html
@@ -47,6 +47,11 @@ fn viewer_html() : Text
           .insp-tab.active { color: #38bdf8; border-bottom: 2px solid #38bdf8; }
           .insp-body { flex: 1; overflow: auto; padding: 12px; font-family: ui-monospace, monospace; font-size: 12px; white-space: pre-wrap; word-break: break-word; color: #cbd5e1; }
           .status-bar { display: flex; justify-content: space-between; gap: 12px; padding: 5px 14px; background: #020617; border-top: 1px solid #1e293b; font-size: 12px; color: #94a3b8; font-family: ui-monospace, monospace; }
+          .find-bar { display: none; align-items: center; gap: 8px; padding: 6px 14px; background: #0f172a; border-bottom: 1px solid #1e293b; font-size: 12px; }
+          .find-bar.open { display: flex; }
+          .find-input { width: 220px; background: #020617; color: #f8fafc; border: 1px solid #334155; border-radius: 5px; padding: 4px 8px; font-size: 12px; font-family: ui-monospace, monospace; }
+          .find-input:focus { outline: none; border-color: #38bdf8; }
+          .find-count { color: #94a3b8; font-family: ui-monospace, monospace; min-width: 72px; }
           .err { color: #fca5a5; }
         </style>
       </head>
@@ -72,9 +77,18 @@ fn viewer_html() : Text
             <button class="btn" id="vp-tablet" data-w="768" data-h="800">Tablet</button>
             <button class="btn" id="vp-mobile" data-w="390" data-h="844">Mobile</button>
           </div>
+          <button class="btn" id="btn-find" title="Find in page (Ctrl+F)">Find</button>
           <button class="btn" id="btn-pick" title="Pick element on canvas">Pick</button>
           <button class="btn" id="btn-inspector">Inspector</button>
           <a class="btn" id="btn-svg" href="/api/svg" download="mobrowse-page.svg" style="text-decoration:none">SVG</a>
+        </div>
+        <div class="find-bar" id="find-bar">
+          <span style="color:#94a3b8">Find:</span>
+          <input class="find-input" id="find-input" type="text" placeholder="Text in page..." spellcheck="false" />
+          <span class="find-count" id="find-count">0 / 0</span>
+          <button class="btn" id="find-prev" type="button">&uarr;</button>
+          <button class="btn" id="find-next" type="button">&darr;</button>
+          <button class="btn" id="find-close" type="button">&times;</button>
         </div>
         <div class="main">
           <div class="viewport-wrap" id="viewport-wrap">
@@ -113,6 +127,11 @@ fn viewer_html() : Text
           const inspector = document.getElementById('inspector');
           const inspBody = document.getElementById('insp-body');
           const floatingInput = document.getElementById('floating-input');
+          const viewportWrap = document.getElementById('viewport-wrap');
+          const btnFind = document.getElementById('btn-find');
+          const findBar = document.getElementById('find-bar');
+          const findInput = document.getElementById('find-input');
+          const findCount = document.getElementById('find-count');
 
           let currentFrame = null;
           let currentInspect = null;
@@ -122,6 +141,10 @@ fn viewer_html() : Text
           let activeInputNodeId = null;
           let activeFormNodeId = null;
           let imageHydrateKey = '';
+          let lastScrollKey = '';
+          let findQuery = '';
+          let findMatches = [];
+          let findIdx = 0;
           const imgCache = new Map();
 
           function getOffscreenRgbaCanvas(imgW, imgH, rgbaB64) {
@@ -196,6 +219,70 @@ fn viewer_html() : Text
             tabBar.appendChild(addBtn);
           }
 
+          function computeFindMatches() {
+            findMatches = [];
+            const q = (findQuery || '').trim().toLowerCase();
+            if (!q || !currentFrame) {
+              findCount.textContent = '0 / 0';
+              return;
+            }
+            ctx.save();
+            for (const cmd of currentFrame.display_list.commands) {
+              if (!cmd.draw_text) continue;
+              const t = cmd.draw_text;
+              const hay = (t.text || '').toLowerCase();
+              let pos = hay.indexOf(q);
+              if (pos < 0) continue;
+              const style = t['italic?'] ? 'italic ' : '';
+              const weight = t['bold?'] ? 'bold ' : '';
+              const fam = t['monospace?'] ? 'ui-monospace, monospace' : 'system-ui, -apple-system, sans-serif';
+              ctx.font = `${style}${weight}${t.font_size}px ${fam}`;
+              while (pos >= 0) {
+                const preW = pos > 0 ? ctx.measureText(t.text.slice(0, pos)).width : 0;
+                const matW = Math.max(6, ctx.measureText(t.text.slice(pos, pos + q.length)).width);
+                findMatches.push({ x: t.x + preW, y: t.y, w: matW, h: t.font_size * 1.3 });
+                pos = hay.indexOf(q, pos + q.length);
+              }
+            }
+            ctx.restore();
+            if (findMatches.length === 0) {
+              findIdx = 0;
+              findCount.textContent = '0 / 0';
+            } else {
+              if (findIdx >= findMatches.length) findIdx = 0;
+              findCount.textContent = `${findIdx + 1} / ${findMatches.length}`;
+            }
+          }
+
+          function drawFindHighlights() {
+            if (!findMatches.length) return;
+            ctx.save();
+            for (let i = 0; i < findMatches.length; i++) {
+              const m = findMatches[i];
+              if (i === findIdx) {
+                ctx.fillStyle = 'rgba(249, 115, 22, 0.45)';
+                ctx.fillRect(m.x - 1, m.y, m.w + 2, m.h);
+                ctx.strokeStyle = '#ea580c';
+                ctx.lineWidth = 1.5;
+                ctx.strokeRect(m.x - 1, m.y, m.w + 2, m.h);
+              } else {
+                ctx.fillStyle = 'rgba(250, 204, 21, 0.38)';
+                ctx.fillRect(m.x - 1, m.y, m.w + 2, m.h);
+              }
+            }
+            ctx.restore();
+          }
+
+          function stepFind(delta) {
+            if (!findMatches.length) return;
+            findIdx = (findIdx + delta + findMatches.length) % findMatches.length;
+            if (currentFrame) paintDisplayList(currentFrame);
+            const m = findMatches[findIdx];
+            if (m) {
+              viewportWrap.scrollTo({ top: Math.max(0, m.y - 140), behavior: 'smooth' });
+            }
+          }
+
           function drawPickedOverlay() {
             if (!pickedNode || !pickedNode['found?']) return;
             const mb = pickedNode.margin_box;
@@ -230,19 +317,29 @@ fn viewer_html() : Text
             ctx.fillStyle = dl.bg_color || '#ffffff';
             ctx.fillRect(0, 0, w, h);
 
-            let clipDepth = 0;
+            let saveDepth = 0;
             for (const cmd of dl.commands) {
               if (cmd === 'pop_clip' || (cmd && cmd.pop_clip !== undefined)) {
-                if (clipDepth > 0) {
+                if (saveDepth > 0) {
                   ctx.restore();
-                  clipDepth--;
+                  saveDepth--;
                 }
+              } else if (cmd === 'pop_opacity' || (cmd && cmd.pop_opacity !== undefined)) {
+                if (saveDepth > 0) {
+                  ctx.restore();
+                  saveDepth--;
+                }
+              } else if (cmd.push_opacity) {
+                const o = cmd.push_opacity;
+                ctx.save();
+                ctx.globalAlpha = ctx.globalAlpha * Math.max(0, Math.min(1, Number(o.alpha ?? 1)));
+                saveDepth++;
               } else if (cmd.push_clip) {
                 const c = cmd.push_clip;
                 ctx.save();
                 roundRectPath(ctx, c.x, c.y, c.w, c.h, c.radius || 0);
                 ctx.clip();
-                clipDepth++;
+                saveDepth++;
               } else if (cmd.box_shadow) {
                 const s = cmd.box_shadow;
                 ctx.save();
@@ -342,11 +439,13 @@ fn viewer_html() : Text
                 }
               }
             }
-            while (clipDepth > 0) {
+            while (saveDepth > 0) {
               ctx.restore();
-              clipDepth--;
+              saveDepth--;
             }
 
+            computeFindMatches();
+            drawFindHighlights();
             drawPickedOverlay();
             renderTabBar(frame);
             urlInput.value = frame.url;
@@ -356,10 +455,18 @@ fn viewer_html() : Text
             const ov = frame.overflow_count > 0 ? ` | OVERFLOW: ${frame.overflow_count}` : '';
             const ns = frame.network_stats || {};
             const netTag = ns.content_encoding ? ` · ${ns.content_encoding} ${ns.wire_bytes}/${ns.decoded_bytes}B` : '';
+            const cacheTag = ns.cache_hits > 0 ? ` · ${ns.cache_hits} cached` : '';
             const pendTag = frame.pending_images > 0 ? ` · loading ${frame.pending_images} img...` : '';
-            statusRight.textContent = `[${frame.status}] ${frame.node_count} nodes · ${frame.rule_count} rules · ${frame.box_count} boxes · ${dl.commands.length} cmds${netTag}${pendTag}${ov}`;
+            statusRight.textContent = `[${frame.status}] ${frame.node_count} nodes · ${frame.rule_count} rules · ${frame.box_count} boxes · ${dl.commands.length} cmds${netTag}${cacheTag}${pendTag}${ov}`;
             statusLeft.textContent = frame.title || frame.url;
             statusLeft.className = '';
+            const sKey = `${frame.active_tab_id}::${frame.url}`;
+            if (sKey !== lastScrollKey) {
+              lastScrollKey = sKey;
+              if ((frame.scroll_y || 0) > 0) {
+                viewportWrap.scrollTo({ top: Math.max(0, frame.scroll_y - 16), behavior: 'smooth' });
+              }
+            }
             if (inspector.classList.contains('open')) {
               loadInspect();
             }
@@ -473,7 +580,8 @@ fn viewer_html() : Text
                 `Decoded bytes: ${ns.decoded_bytes || 0} B (${ratio} of decoded)\n\n` +
                 `=== SUBRESOURCES ===\n` +
                 `Stylesheets loaded: ${ns.stylesheet_count || 0}\n` +
-                `Images decoded (PNG/SVG): ${ns.image_count || 0}\n` +
+                `Images decoded (PNG/JPEG/SVG): ${ns.image_count || 0}\n` +
+                `SQLite cache hits: ${ns.cache_hits || 0}\n` +
                 `Broken / failed assets: ${(currentFrame.broken_assets || []).length}` +
                 (broken ? `\n  ${broken}` : '');
               return;
@@ -636,11 +744,57 @@ fn viewer_html() : Text
             t.addEventListener('click', () => selectInspectorTab(t.dataset.tab));
           });
 
+          btnFind.addEventListener('click', () => {
+            findBar.classList.add('open');
+            btnFind.classList.add('active');
+            findInput.focus();
+            findInput.select();
+          });
+
+          findInput.addEventListener('input', () => {
+            findQuery = findInput.value;
+            findIdx = 0;
+            if (currentFrame) paintDisplayList(currentFrame);
+            if (findMatches.length) {
+              viewportWrap.scrollTo({ top: Math.max(0, findMatches[0].y - 140), behavior: 'smooth' });
+            }
+          });
+
+          findInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              stepFind(e.shiftKey ? -1 : 1);
+            } else if (e.key === 'Escape') {
+              e.preventDefault();
+              findBar.classList.remove('open');
+              btnFind.classList.remove('active');
+              findQuery = '';
+              findMatches = [];
+              if (currentFrame) paintDisplayList(currentFrame);
+            }
+          });
+
+          document.getElementById('find-prev').addEventListener('click', () => stepFind(-1));
+          document.getElementById('find-next').addEventListener('click', () => stepFind(1));
+          document.getElementById('find-close').addEventListener('click', () => {
+            findBar.classList.remove('open');
+            btnFind.classList.remove('active');
+            findQuery = '';
+            findMatches = [];
+            if (currentFrame) paintDisplayList(currentFrame);
+          });
+
           window.addEventListener('keydown', (e) => {
             if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'l') {
               e.preventDefault();
               urlInput.focus();
               urlInput.select();
+            } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+              e.preventDefault();
+              findBar.classList.add('open');
+              btnFind.classList.add('active');
+              findInput.focus();
+              findInput.select();
             }
           });
 

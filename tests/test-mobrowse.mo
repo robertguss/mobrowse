@@ -310,7 +310,7 @@ test "v0.2 Pillar 1: transparent HTTP gzip HTML, deflate external CSS, Accept-En
 end
 
 test "v0.2 Pillar 2 & 3: @layer, @supports, var(), calc(), CSS Grid, position, z-index, and version"
-  assert Mobrowse.version == "0.3.0"
+  assert Mobrowse.version == "0.4.0"
 
   html = """
     <html>
@@ -485,7 +485,7 @@ test "v0.3: pure-Mo PNG & SVG rendering, overflow clipping, flex-wrap/shrink, mi
         w: _,
         h: _,
         radius: _
-      ) | Paint.PopClip | Paint.BoxShadow(
+      ) | Paint.PopClip | Paint.PushOpacity(alpha: _) | Paint.PopOpacity | Paint.BoxShadow(
         x: _,
         y: _,
         w: _,
@@ -529,6 +529,7 @@ test "v0.3: pure-Mo PNG & SVG rendering, overflow clipping, flex-wrap/shrink, mi
     case cmd
       Paint.PushClip(x: _, y: _, w: _, h: _, radius: _): pushes += 1
       Paint.PopClip: pops += 1
+      Paint.PushOpacity(alpha: _) | Paint.PopOpacity: Unit
       Paint.BoxShadow(x: _, y: _, w: _, h: _, radius: _, dx: _, dy: _, blur: _, color: _): saw_shadow? =
       true
       Paint.DrawImage(x: _, y: _, w: _, h: _, img_w: iw, img_h: ih, rgba_b64: _, alt: _):
@@ -574,4 +575,121 @@ test "v0.3: pure-Mo PNG & SVG rendering, overflow clipping, flex-wrap/shrink, mi
     out_svg.contains?("<clipPath") and
     out_svg.contains?("#0ea5e9") and
     out_svg.contains?("#16a34a")
+end
+
+test "v0.4: baseline JPEG, inline chrome, float/clear, opacity, ::before/::after, text-transform, ellipsis, diff, snapshot, and #fragment"
+  jpg_bytes = Bytes.from_hex(
+    "ffd8ffe000104a46494600010100000000000000ffdb0043000201010101010201010102020202020403020202020504040304060506060605060606070908060709070606080b08090a0a0a0a0a06080b0c0b0a0c090a0a0affdb004301020202020202050303050a0706070a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0affc00011080008000803011100021101031101ffc40014000100000000000000000000000000000007ffc40014100100000000000000000000000000000000ffc4001501010100000000000000000000000000000809ffc40014110100000000000000000000000000000000ffda000c03010002110311003f000f1dd481ffd9"
+  ) or
+    stop "jpg"
+  net = Network.fake_scripted([
+    (
+      "GET",
+      "/v04",
+      [
+        Network.Respond(
+          response: Http.reply(
+            200,
+            """
+            <html>
+              <head>
+                <title>v0.4 Showcase</title>
+                <style>
+                  body { margin: 0; }
+                  .thumb { float: right; width: 40px; height: 40px; }
+                  .note { clear: both; opacity: 0.6; }
+                  .badge::before { content: "["; }
+                  .badge::after { content: "]"; }
+                  .ell { width: 110px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-transform: uppercase; }
+                </style>
+              </head>
+              <body>
+                <img class="thumb" src="/pic.jpg" alt="Pic"/>
+                <p>Use <code>mo test</code> and <span class="badge">v04</span>.</p>
+                <div id="sec" class="note">Cleared translucent section</div>
+                <div id="clipme" class="ell">truncate this long title</div>
+                <a href="/next">Continue</a>
+              </body>
+            </html>
+            """
+          )
+        )
+      ]
+    ),
+    (
+      "GET",
+      "/pic.jpg",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "image/jpeg")],
+            body: jpg_bytes
+          )
+        )
+      ]
+    )
+  ])
+
+  v0 = Session.default_tab(600.0, 400.0)
+  assert Session.navigate(net, v0.state, "http://example.org/v04#sec") is Ok(v1)
+  assert v1.state.broken_assets.empty?
+  assert v1.state.scroll_y >= 40.0
+  assert v1.display_list.commands.any?(fn(c)
+    c is Paint.DrawImage(x: _, y: _, w: _, h: _, img_w: 8, img_h: 8, rgba_b64: _, alt: "Pic")
+  end)
+  assert v1.display_list.commands.contains?(Paint.PushOpacity(alpha: 0.6))
+  assert v1.display_list.commands.contains?(Paint.PopOpacity)
+  assert v1.display_list.commands.any?(fn(c)
+    case c
+      Paint.DrawText(
+        x: _,
+        y: _,
+        text: t,
+        color: _,
+        font_size: _,
+        bold?: _,
+        italic?: _,
+        monospace?: _,
+        underline?: _
+      ): t.contains?("TRUNCATE") and t.ends_with?("…")
+      Paint.FillRect(x: _, y: _, w: _, h: _, color: _, radius: _) | Paint.StrokeRect(
+        x: _,
+        y: _,
+        w: _,
+        h: _,
+        color: _,
+        line_width: _,
+        radius: _
+      ) | Paint.DrawLine(x1: _, y1: _, x2: _, y2: _, color: _, line_width: _) | Paint.PushClip(
+        x: _,
+        y: _,
+        w: _,
+        h: _,
+        radius: _
+      ) | Paint.PopClip | Paint.PushOpacity(alpha: _) | Paint.PopOpacity | Paint.BoxShadow(
+        x: _,
+        y: _,
+        w: _,
+        h: _,
+        radius: _,
+        dx: _,
+        dy: _,
+        blur: _,
+        color: _
+      ) | Paint.FillCircle(cx: _, cy: _, r: _, color: _) | Paint.StrokeCircle(
+        cx: _,
+        cy: _,
+        r: _,
+        color: _,
+        line_width: _
+      ) | Paint.DrawPolyline(points: _, fill_color: _, stroke_color: _, line_width: _, closed?: _) | Paint
+        .DrawImage(x: _, y: _, w: _, h: _, img_w: _, img_h: _, rgba_b64: _, alt: _): false
+    end
+  end)
+  svg = Paint.to_svg(v1.display_list)
+  assert svg.contains?("<g opacity=\"0.6\">")
+  snap = Session.agent_snapshot(v1)
+  assert snap.refs.any?(fn(r) r.label == "Continue" end)
+  assert Paint.diff_display_lists(v0.display_list, v1.display_list).added_count > 0
 end

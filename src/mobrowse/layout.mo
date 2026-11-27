@@ -99,6 +99,7 @@ struct InlineItem
   space_before?: Bool
   space_w: Float
   break_before?: Bool
+  nowrap?: Bool
 end
 
 zero_edges = Style.zero_edges()
@@ -109,6 +110,59 @@ end
 
 fn max_f(a: Float, b: Float) : Float
   if a > b: a else: b
+end
+
+upper_ascii_table = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".bytes
+
+fn capitalize_text(raw: Text) : Text
+  return raw if raw.empty?
+  bs = raw.bytes
+  var out = []
+  var cap_next? = true
+  var i = 0
+  while i < bs.size
+    b = bs.get(i) or zero_u8
+    bi = b.to_int
+    if bi == 32 or bi == 9 or bi == 10 or bi == 13 or bi == 12
+      cap_next? = true
+      out = out.append(b)
+    else
+      if cap_next? and bi >= 97 and bi <= 122
+        out = out.append(upper_ascii_table.get(bi - 97) or b)
+      else
+        out = out.append(b)
+      end
+      cap_next? = false
+    end
+    i += 1
+  end
+  Bytes.from_list(out).decode_utf8 or raw
+end
+
+zero_u8 = 0.to_byte or stop "layout zero_u8"
+
+fn apply_text_transform(raw: Text, mode: Style.TextTransform) : Text
+  case mode
+    Style.TransformNone: raw
+    Style.TransformUppercase: raw.ascii_uppercase
+    Style.TransformLowercase: raw.ascii_lowercase
+    Style.TransformCapitalize: capitalize_text(raw)
+  end
+end
+
+fn inline_has_chrome?(st: Style.ComputedStyle) : Bool
+  return false if st.display != Style.DisplayInline and st.display != Style.DisplayInlineBlock
+  st.bg_color is Some(_) or
+    st.padding.left > 0.0 or
+    st.padding.right > 0.0 or
+    st.padding.top > 0.0 or
+    st.padding.bottom > 0.0 or
+    st.border_width.left > 0.0 or
+    st.border_width.right > 0.0 or
+    st.border_width.top > 0.0 or
+    st.border_width.bottom > 0.0 or
+    st.margin.left > 0.0 or
+    st.margin.right > 0.0
 end
 
 ## Estimates horizontal text advance width using Unicode display width and font metrics.
@@ -562,6 +616,196 @@ fn ascii_ws_byte?(b: Int) : Bool
   b == 32 or b == 9 or b == 10 or b == 13 or b == 12 or b == 11
 end
 
+fn emit_inline_text_items(
+  node_id: Int,
+  st: Style.ComputedStyle,
+  raw_txt: Text,
+  apply_chrome?: Bool,
+  out_in: List(InlineItem)
+) : List(InlineItem)
+  return out_in if raw_txt.empty?
+  transformed = if st.text_transform == Style.TransformNone
+    raw_txt
+  else
+    apply_text_transform(raw_txt, st.text_transform)
+  end
+  var out = out_in
+  line_h = st.font_size * st.line_height
+  factor = if st.monospace?
+    0.60
+  else if st.bold?
+    0.57
+  else
+    0.53
+  end
+  char_w = st.font_size * factor
+  nowrap? = st.white_space_nowrap?
+  has_chr? = apply_chrome? and inline_has_chrome?(st)
+  ml0 = if has_chr?: st.margin.left else: 0.0
+  mr0 = if has_chr?: st.margin.right else: 0.0
+  px0 = if has_chr?: st.padding.left + st.padding.right else: 0.0
+  py0 = if has_chr?: st.padding.top + st.padding.bottom else: 0.0
+  bx0 = if has_chr?: st.border_width.left + st.border_width.right else: 0.0
+  by0 = if has_chr?: st.border_width.top + st.border_width.bottom else: 0.0
+  var used_chr? = false
+
+  if st.white_space_pre?
+    tokens = split_text_tokens(transformed, true)
+    for tok in tokens
+      if tok == "\n"
+        out = out.append(
+          InlineItem(
+            node_id: node_id,
+            kind: BoxText(text: ""),
+            w: 0.0,
+            h: line_h,
+            margin_left: 0.0,
+            margin_right: 0.0,
+            padding_x: 0.0,
+            padding_y: 0.0,
+            border_x: 0.0,
+            border_y: 0.0,
+            space_before?: false,
+            space_w: 0.0,
+            break_before?: true,
+            nowrap?: nowrap?
+          )
+        )
+      else
+        w = measure_text_width(tok, st.font_size, st.bold?, st.monospace?)
+        add_c? = has_chr? and not used_chr?
+        used_chr? = true
+        out = out.append(
+          InlineItem(
+            node_id: node_id,
+            kind: BoxText(text: tok),
+            w: w,
+            h: line_h,
+            margin_left: if add_c?: ml0 else: 0.0,
+            margin_right: if add_c?: mr0 else: 0.0,
+            padding_x: if add_c?: px0 else: 0.0,
+            padding_y: if add_c?: py0 else: 0.0,
+            border_x: if add_c?: bx0 else: 0.0,
+            border_y: if add_c?: by0 else: 0.0,
+            space_before?: false,
+            space_w: 0.0,
+            break_before?: false,
+            nowrap?: nowrap?
+          )
+        )
+      end
+    end
+  else
+    ws = transformed.words
+    if ws.empty?
+      out = out.append(
+        InlineItem(
+          node_id: node_id,
+          kind: BoxText(text: " "),
+          w: char_w,
+          h: line_h,
+          margin_left: if has_chr?: ml0 else: 0.0,
+          margin_right: if has_chr?: mr0 else: 0.0,
+          padding_x: if has_chr?: px0 else: 0.0,
+          padding_y: if has_chr?: py0 else: 0.0,
+          border_x: if has_chr?: bx0 else: 0.0,
+          border_y: if has_chr?: by0 else: 0.0,
+          space_before?: false,
+          space_w: 0.0,
+          break_before?: false,
+          nowrap?: nowrap?
+        )
+      )
+    else
+      rbs = transformed.bytes
+      raw_ascii? = transformed.byte_count == transformed.char_count
+      lead_ws? = ascii_ws_byte?((rbs.get(0) or 0).to_int)
+      trail_ws? = ascii_ws_byte?((rbs.get(rbs.size - 1) or 0).to_int)
+      var first_w? = true
+      if not has_chr?
+        for tok in ws
+          tw = if raw_ascii? or tok.byte_count == tok.char_count
+            tok.byte_count.to_float * char_w
+          else
+            Unicode16.display_width(tok).to_float * char_w
+          end
+          sp_before? = not first_w? or lead_ws?
+          first_w? = false
+          out = out.append(
+            InlineItem(
+              node_id: node_id,
+              kind: BoxText(text: tok),
+              w: tw,
+              h: line_h,
+              margin_left: 0.0,
+              margin_right: 0.0,
+              padding_x: 0.0,
+              padding_y: 0.0,
+              border_x: 0.0,
+              border_y: 0.0,
+              space_before?: sp_before?,
+              space_w: if sp_before?: char_w else: 0.0,
+              break_before?: false,
+              nowrap?: nowrap?
+            )
+          )
+        end
+      else
+        for tok in ws
+          tw = if raw_ascii? or tok.byte_count == tok.char_count
+            tok.byte_count.to_float * char_w
+          else
+            Unicode16.display_width(tok).to_float * char_w
+          end
+          sp_before? = not first_w? or lead_ws?
+          first_w? = false
+          add_c? = not used_chr?
+          used_chr? = true
+          out = out.append(
+            InlineItem(
+              node_id: node_id,
+              kind: BoxText(text: tok),
+              w: tw,
+              h: line_h,
+              margin_left: if add_c?: ml0 else: 0.0,
+              margin_right: if add_c?: mr0 else: 0.0,
+              padding_x: if add_c?: px0 else: 0.0,
+              padding_y: if add_c?: py0 else: 0.0,
+              border_x: if add_c?: bx0 else: 0.0,
+              border_y: if add_c?: by0 else: 0.0,
+              space_before?: sp_before?,
+              space_w: if sp_before?: char_w else: 0.0,
+              break_before?: false,
+              nowrap?: nowrap?
+            )
+          )
+        end
+      end
+      if trail_ws?
+        out = out.append(
+          InlineItem(
+            node_id: node_id,
+            kind: BoxText(text: " "),
+            w: char_w,
+            h: line_h,
+            margin_left: 0.0,
+            margin_right: 0.0,
+            padding_x: 0.0,
+            padding_y: 0.0,
+            border_x: 0.0,
+            border_y: 0.0,
+            space_before?: false,
+            space_w: 0.0,
+            break_before?: false,
+            nowrap?: nowrap?
+          )
+        )
+      end
+    end
+  end
+  out
+end
+
 fn collect_inline_into(
   ctx: LayoutCtx,
   parent_box_id: Int,
@@ -590,132 +834,7 @@ fn collect_inline_into(
     end
     case n.kind
       Dom.NodeComment(text: _) | Dom.NodeDocument: Unit
-      Dom.NodeText(text: raw_txt):
-        continue if raw_txt.empty?
-        line_h = st.font_size * st.line_height
-        factor = if st.monospace?
-          0.60
-        else if st.bold?
-          0.57
-        else
-          0.53
-        end
-        char_w = st.font_size * factor
-        if st.white_space_pre?
-          tokens = split_text_tokens(raw_txt, true)
-          for tok in tokens
-            if tok == "\n"
-              out = out.append(
-                InlineItem(
-                  node_id: node_id,
-                  kind: BoxText(text: ""),
-                  w: 0.0,
-                  h: line_h,
-                  margin_left: 0.0,
-                  margin_right: 0.0,
-                  padding_x: 0.0,
-                  padding_y: 0.0,
-                  border_x: 0.0,
-                  border_y: 0.0,
-                  space_before?: false,
-                  space_w: 0.0,
-                  break_before?: true
-                )
-              )
-            else
-              w = measure_text_width(tok, st.font_size, st.bold?, st.monospace?)
-              out = out.append(
-                InlineItem(
-                  node_id: node_id,
-                  kind: BoxText(text: tok),
-                  w: w,
-                  h: line_h,
-                  margin_left: 0.0,
-                  margin_right: 0.0,
-                  padding_x: 0.0,
-                  padding_y: 0.0,
-                  border_x: 0.0,
-                  border_y: 0.0,
-                  space_before?: false,
-                  space_w: 0.0,
-                  break_before?: false
-                )
-              )
-            end
-          end
-        else
-          ws = raw_txt.words
-          if ws.empty?
-            out = out.append(
-              InlineItem(
-                node_id: node_id,
-                kind: BoxText(text: " "),
-                w: char_w,
-                h: line_h,
-                margin_left: 0.0,
-                margin_right: 0.0,
-                padding_x: 0.0,
-                padding_y: 0.0,
-                border_x: 0.0,
-                border_y: 0.0,
-                space_before?: false,
-                space_w: 0.0,
-                break_before?: false
-              )
-            )
-          else
-            rbs = raw_txt.bytes
-            raw_ascii? = raw_txt.byte_count == raw_txt.char_count
-            lead_ws? = ascii_ws_byte?((rbs.get(0) or 0).to_int)
-            trail_ws? = ascii_ws_byte?((rbs.get(rbs.size - 1) or 0).to_int)
-            var first_w? = true
-            for tok in ws
-              tw = if raw_ascii? or tok.byte_count == tok.char_count
-                tok.byte_count.to_float * char_w
-              else
-                Unicode16.display_width(tok).to_float * char_w
-              end
-              sp_before? = not first_w? or lead_ws?
-              first_w? = false
-              out = out.append(
-                InlineItem(
-                  node_id: node_id,
-                  kind: BoxText(text: tok),
-                  w: tw,
-                  h: line_h,
-                  margin_left: 0.0,
-                  margin_right: 0.0,
-                  padding_x: 0.0,
-                  padding_y: 0.0,
-                  border_x: 0.0,
-                  border_y: 0.0,
-                  space_before?: sp_before?,
-                  space_w: if sp_before?: char_w else: 0.0,
-                  break_before?: false
-                )
-              )
-            end
-            if trail_ws?
-              out = out.append(
-                InlineItem(
-                  node_id: node_id,
-                  kind: BoxText(text: " "),
-                  w: char_w,
-                  h: line_h,
-                  margin_left: 0.0,
-                  margin_right: 0.0,
-                  padding_x: 0.0,
-                  padding_y: 0.0,
-                  border_x: 0.0,
-                  border_y: 0.0,
-                  space_before?: false,
-                  space_w: 0.0,
-                  break_before?: false
-                )
-              )
-            end
-          end
-        end
+      Dom.NodeText(text: raw_txt): out = emit_inline_text_items(node_id, st, raw_txt, true, out)
       Dom.NodeElement(tag: tag, attrs: attrs):
         if tag == "input"
           var hidden_inp? = false
@@ -726,6 +845,9 @@ fn collect_inline_into(
             end
           end
           continue if hidden_inp?
+        end
+        if st.before_content is Some(bt)
+          out = emit_inline_text_items(node_id, st, bt, n.children.empty?, out)
         end
         if tag == "br"
           line_h = st.font_size * st.line_height
@@ -743,7 +865,8 @@ fn collect_inline_into(
               border_y: 0.0,
               space_before?: false,
               space_w: 0.0,
-              break_before?: true
+              break_before?: true,
+              nowrap?: st.white_space_nowrap?
             )
           )
         else if form_or_img_tag?(tag)
@@ -762,7 +885,8 @@ fn collect_inline_into(
               border_y: st.border_width.top + st.border_width.bottom,
               space_before?: false,
               space_w: 0.0,
-              break_before?: false
+              break_before?: false,
+              nowrap?: st.white_space_nowrap?
             )
           )
         else if not n.children.empty?
@@ -778,6 +902,9 @@ fn collect_inline_into(
           out = next_out
           p_abs = next_abs
           p_fix = next_fix
+        end
+        if st.after_content is Some(at)
+          out = emit_inline_text_items(node_id, st, at, false, out)
         end
     end
   end
@@ -813,6 +940,75 @@ fn flush_text_run(merged: List(InlineItem), pending: Option((InlineItem, List(Te
   end
 end
 
+fn apply_ellipsis_truncation(ctx: LayoutCtx, merged: List(InlineItem), avail_w: Float) : (
+  List(InlineItem),
+  Float
+)
+  var out = []
+  var used_w = 0.0
+  for item in merged
+    chrome_w = item.margin_left + item.border_x + item.padding_x + item.margin_right
+    item_full_w = chrome_w + item.w
+    if used_w + item_full_w <= avail_w + 0.01
+      out = out.append(item)
+      used_w += item_full_w
+      continue
+    end
+    case item.kind
+      BoxText(text: txt):
+        ist = Style.style_of(ctx.styles, item.node_id)
+        ell_w = measure_text_width("…", ist.font_size, ist.bold?, ist.monospace?)
+        budget_txt = max_f(avail_w - used_w - chrome_w - ell_w, 0.0)
+        factor = if ist.monospace?
+          0.60
+        else if ist.bold?
+          0.57
+        else
+          0.53
+        end
+        char_w = max_f(ist.font_size * factor, 1.0)
+        keep_chars = case (budget_txt / char_w).round.to_decimal
+          Some(d):
+            v = d.to_int or 0
+            if v < 0: 0 else: v
+          None: 0
+        end
+        var prefix = ""
+        if keep_chars > 0 and txt.byte_count == txt.char_count
+          take_n = if keep_chars < txt.byte_count: keep_chars else: txt.byte_count
+          prefix = (txt.bytes.slice(0, take_n).decode_utf8 or "").trim_end
+        else if keep_chars > 0
+          bs_t = txt.bytes
+          var cut = if keep_chars < bs_t.size: keep_chars else: bs_t.size
+          while cut > 0
+            cb = (bs_t.get(cut) or 0).to_int
+            break if cb < 128 or cb >= 192
+            cut -= 1
+          end
+          prefix = (bs_t.slice(0, cut).decode_utf8 or "").trim_end
+        end
+        truncated = "#{prefix}…"
+        tw = measure_text_width(truncated, ist.font_size, ist.bold?, ist.monospace?)
+        var upd = item
+        upd.kind = BoxText(text: truncated)
+        upd.w = tw
+        out = out.append(upd)
+        used_w += chrome_w + tw
+      BoxInline | BoxBlock | BoxFlex | BoxGrid | BoxTable | BoxTableRow | BoxTableCell | BoxInput(
+        input_type: _,
+        name: _,
+        value: _,
+        placeholder: _,
+        checked?: _
+      ) | BoxButton(label: _, form_id: _, name: _, value: _) | BoxImage(alt: _, src: _) | BoxSvg(
+        node_id: _
+      ) | BoxHr | BoxListMarker(marker: _): Unit
+    end
+    break
+  end
+  (out, used_w)
+end
+
 fn flush_inline_line(
   ctx: LayoutCtx,
   next_id: Int,
@@ -820,7 +1016,8 @@ fn flush_inline_line(
   start_x: Float,
   y: Float,
   avail_w: Float,
-  text_align: Style.TextAlign
+  text_align: Style.TextAlign,
+  ellipsis?: Bool
 ) : (List(LayoutBox), Float)
   return ([], y) if line.empty?
   var end_idx = line.size
@@ -846,8 +1043,9 @@ fn flush_inline_line(
     case item.kind
       BoxText(text: t):
         piece = if item.space_before?: " #{t}" else: t
+        extra_c = item.margin_left + item.border_x + item.padding_x + item.margin_right
         pw = item.space_w + item.w
-        total_w += pw
+        total_w += pw + extra_c
         ih = item.h + item.padding_y + item.border_y
         if ih > line_h
           line_h = ih
@@ -883,31 +1081,57 @@ fn flush_inline_line(
   end
   merged = flush_text_run(merged, pending)
 
+  (final_merged, final_w) = if ellipsis? and avail_w > 0.0 and total_w > avail_w + 0.01
+    apply_ellipsis_truncation(ctx, merged, avail_w)
+  else
+    (merged, total_w)
+  end
+
   offset_x = case text_align
     Style.AlignLeft: 0.0
-    Style.AlignTextCenter: max_f((avail_w - total_w) / 2.0, 0.0)
-    Style.AlignRight: max_f(avail_w - total_w, 0.0)
+    Style.AlignTextCenter: max_f((avail_w - final_w) / 2.0, 0.0)
+    Style.AlignRight: max_f(avail_w - final_w, 0.0)
   end
 
   var out_boxes = []
   var bid = next_id
   var cx = start_x + offset_x
-  for item in merged
+  for item in final_merged
     item_h = item.h + item.padding_y + item.border_y
     cy = y + (line_h - item_h) / 2.0
     lb = case item.kind
       BoxText(text: _):
-        r = Rect(x: cx, y: cy, w: item.w, h: item.h)
-        LayoutBox(
-          id: bid,
-          node_id: item.node_id,
-          kind: item.kind,
-          content: r,
-          padding_box: r,
-          border_box: r,
-          margin_box: r,
-          children: []
-        )
+        if item.padding_x > 0.0 or
+          item.padding_y > 0.0 or
+          item.border_x > 0.0 or
+          item.border_y > 0.0 or
+          item.margin_left > 0.0 or
+          item.margin_right > 0.0
+          ist = Style.style_of(ctx.styles, item.node_id)
+          c_x = cx + item.margin_left + ist.border_width.left + ist.padding.left
+          c_y = cy + ist.border_width.top + ist.padding.top
+          make_box(
+            bid,
+            item.node_id,
+            item.kind,
+            Rect(x: c_x, y: c_y, w: item.w, h: item.h),
+            ist.padding,
+            ist.border_width,
+            ist.margin
+          )
+        else
+          r = Rect(x: cx, y: cy, w: item.w, h: item.h)
+          LayoutBox(
+            id: bid,
+            node_id: item.node_id,
+            kind: item.kind,
+            content: r,
+            padding_box: r,
+            border_box: r,
+            margin_box: r,
+            children: []
+          )
+        end
       BoxInline | BoxBlock | BoxFlex | BoxGrid | BoxTable | BoxTableRow | BoxTableCell | BoxInput(
         input_type: _,
         name: _,
@@ -937,17 +1161,40 @@ fn flush_inline_line(
   (out_boxes, y + line_h)
 end
 
-fn layout_inline_run(
+fn float_insets_at(lefts: List((Float, Float)), rights: List((Float, Float)), y: Float) : (
+  Float,
+  Float
+)
+  var li = 0.0
+  for (by, edge_x) in lefts
+    if by > y + 0.1 and edge_x > li
+      li = edge_x
+    end
+  end
+  var ri = 0.0
+  for (by, edge_x) in rights
+    if by > y + 0.1 and edge_x > ri
+      ri = edge_x
+    end
+  end
+  (li, ri)
+end
+
+fn layout_inline_items_band(
   ctx: LayoutCtx,
   next_id: Int,
-  parent_box_id: Int,
-  inline_node_ids: List(Int),
+  items: List(InlineItem),
+  p_abs: List((Int, Int)),
+  p_fix: List(Int),
   start_x: Float,
   start_y: Float,
   avail_w: Float,
-  text_align: Style.TextAlign
+  text_align: Style.TextAlign,
+  nowrap?: Bool,
+  ellipsis?: Bool,
+  left_floats: List((Float, Float)),
+  right_floats: List((Float, Float))
 ) : (SubLayout, Float)
-  (items, p_abs, p_fix) = collect_inline_items_run(ctx, parent_box_id, inline_node_ids, avail_w)
   if items.empty?
     return (
       SubLayout(
@@ -961,22 +1208,34 @@ fn layout_inline_run(
     )
   end
 
+  has_floats? = not left_floats.empty? or not right_floats.empty?
   var out_boxes = []
   var direct_kids = []
   var cur_next = next_id
   var cur_y = start_y
   var line = []
   var line_w = 0.0
+  init_insets = if has_floats?
+    float_insets_at(left_floats, right_floats, cur_y)
+  else
+    (0.0, 0.0)
+  end
+  cur_li = init_insets.0
+  cur_ri = init_insets.1
+  var cur_x = start_x + cur_li
+  var cur_w = if has_floats?: max_f(avail_w - cur_li - cur_ri, 20.0) else: avail_w
+
   for item in items
     if item.break_before?
       (line_boxes, next_y) = flush_inline_line(
         ctx,
         cur_next,
         line,
-        start_x,
+        cur_x,
         cur_y,
-        avail_w,
-        text_align
+        cur_w,
+        text_align,
+        ellipsis?
       )
       for lb in line_boxes
         direct_kids = direct_kids.append(lb.id)
@@ -986,10 +1245,16 @@ fn layout_inline_run(
       cur_y = if line.empty?: cur_y + item.h else: next_y
       line = []
       line_w = 0.0
+      if has_floats?
+        (nli, nri) = float_insets_at(left_floats, right_floats, cur_y)
+        cur_x = start_x + nli
+        cur_w = max_f(avail_w - nli - nri, 20.0)
+      end
       continue
     end
     item_base_w = item.margin_left + item.border_x + item.padding_x + item.w + item.margin_right
     needed_w = item.space_w + item_base_w
+    suppress_wrap? = nowrap? or item.nowrap?
     if line.empty?
       if item.kind is BoxText(text: t) and t == " "
         continue
@@ -1001,7 +1266,7 @@ fn layout_inline_run(
       end
       line = line.append(first_item)
       line_w = item_base_w
-    else if line_w + needed_w <= avail_w + 0.01 or avail_w <= 0.0
+    else if suppress_wrap? or line_w + needed_w <= cur_w + 0.01 or cur_w <= 0.0
       line = line.append(item)
       line_w += needed_w
     else
@@ -1009,10 +1274,11 @@ fn layout_inline_run(
         ctx,
         cur_next,
         line,
-        start_x,
+        cur_x,
         cur_y,
-        avail_w,
-        text_align
+        cur_w,
+        text_align,
+        ellipsis?
       )
       for lb in line_boxes
         direct_kids = direct_kids.append(lb.id)
@@ -1020,6 +1286,11 @@ fn layout_inline_run(
       out_boxes = append_boxes(out_boxes, line_boxes)
       cur_next += line_boxes.size
       cur_y = next_y
+      if has_floats?
+        (nli, nri) = float_insets_at(left_floats, right_floats, cur_y)
+        cur_x = start_x + nli
+        cur_w = max_f(avail_w - nli - nri, 20.0)
+      end
       if item.kind is BoxText(text: t) and t == " "
         line = []
         line_w = 0.0
@@ -1038,10 +1309,11 @@ fn layout_inline_run(
     ctx,
     cur_next,
     line,
-    start_x,
+    cur_x,
     cur_y,
-    avail_w,
-    text_align
+    cur_w,
+    text_align,
+    ellipsis?
   )
   for lb in last_boxes
     direct_kids = direct_kids.append(lb.id)
@@ -1056,6 +1328,34 @@ fn layout_inline_run(
       pending_rel_shifts: []
     ),
     final_y
+  )
+end
+
+fn layout_inline_run(
+  ctx: LayoutCtx,
+  next_id: Int,
+  parent_box_id: Int,
+  inline_node_ids: List(Int),
+  start_x: Float,
+  start_y: Float,
+  avail_w: Float,
+  text_align: Style.TextAlign
+) : (SubLayout, Float)
+  (items, p_abs, p_fix) = collect_inline_items_run(ctx, parent_box_id, inline_node_ids, avail_w)
+  layout_inline_items_band(
+    ctx,
+    next_id,
+    items,
+    p_abs,
+    p_fix,
+    start_x,
+    start_y,
+    avail_w,
+    text_align,
+    false,
+    false,
+    [],
+    []
   )
 end
 
@@ -1111,7 +1411,8 @@ fn measure_min_max_width(ctx: LayoutCtx, node_id: Int, avail_w: Float) : Float
           else
             trimmed.words.join(" ")
           end
-          measure_text_width(normalized, st.font_size, st.bold?, st.monospace?)
+          transformed = apply_text_transform(normalized, st.text_transform)
+          measure_text_width(transformed, st.font_size, st.bold?, st.monospace?)
         Dom.NodeComment(text: _) | Dom.NodeDocument: 0.0
         Dom.NodeElement(tag: tag, attrs: _):
           if resolve_length(st.width, avail_w, st.font_size) is Some(ew)
@@ -1530,7 +1831,17 @@ fn layout_node_inner(
   else if st.display == Style.DisplayTable
     layout_table_box(ctx, child_next, node_id, content_x, content_y, content_w)
   else
-    layout_flow_children(ctx, child_next, my_id, st, children_ids, content_x, content_y, content_w)
+    layout_flow_children(
+      ctx,
+      child_next,
+      my_id,
+      node_id,
+      st,
+      children_ids,
+      content_x,
+      content_y,
+      content_w
+    )
   end
 
   intrinsic_h = max_f(end_y - content_y, 0.0)
@@ -2021,10 +2332,65 @@ fn layout_grid_box(
   )
 end
 
+fn clear_floats_y(
+  lefts: List((Float, Float)),
+  rights: List((Float, Float)),
+  cur_y: Float,
+  mode: Style.ClearMode
+) : Float
+  return cur_y if mode == Style.ClearNone
+  var out_y = cur_y
+  if mode == Style.ClearLeft or mode == Style.ClearBoth
+    for (by, _) in lefts
+      if by > out_y
+        out_y = by
+      end
+    end
+  end
+  if mode == Style.ClearRight or mode == Style.ClearBoth
+    for (by, _) in rights
+      if by > out_y
+        out_y = by
+      end
+    end
+  end
+  out_y
+end
+
+fn next_float_drop_y(lefts: List((Float, Float)), rights: List((Float, Float)), cur_y: Float) : Option(
+  Float
+)
+  var best = None
+  for (by, _) in lefts
+    if by > cur_y + 0.1
+      case best
+        None: best = Some(by)
+        Some(prev):
+          if by < prev
+            best = Some(by)
+          end
+      end
+    end
+  end
+  for (by, _) in rights
+    if by > cur_y + 0.1
+      case best
+        None: best = Some(by)
+        Some(prev):
+          if by < prev
+            best = Some(by)
+          end
+      end
+    end
+  end
+  best
+end
+
 fn layout_flow_children(
   ctx: LayoutCtx,
   next_id: Int,
   parent_box_id: Int,
+  container_node_id: Int,
   st: Style.ComputedStyle,
   children_ids: List(Int),
   content_x: Float,
@@ -2039,6 +2405,13 @@ fn layout_flow_children(
   var cur_next = next_id
   var cursor_y = content_y
   var inline_run = []
+  var left_floats = []
+  var right_floats = []
+  var has_floats? = false
+  nowrap? = st.white_space_nowrap?
+  ellipsis? = st.overflow_hidden? and st.text_overflow_ellipsis?
+  var extra_before_opt = st.before_content
+
   for cid in children_ids
     cn = case ctx.doc.nodes.get(cid)
       Some(v): v
@@ -2051,6 +2424,99 @@ fn layout_flow_children(
       continue
     else if cst.position == Css.PosAbsolute
       p_abs = p_abs.append((parent_box_id, cid))
+      continue
+    end
+    if cst.float_mode != Style.FloatNone and cn.kind is Dom.NodeElement(tag: _, attrs: _)
+      if not inline_run.empty? or extra_before_opt is Some(_)
+        (run_items0, r_abs, r_fix) = collect_inline_items_run(
+          ctx,
+          parent_box_id,
+          inline_run,
+          content_w
+        )
+        run_items = case extra_before_opt
+          Some(bt): emit_inline_text_items(container_node_id, st, bt, false, []).concat(run_items0)
+          None: run_items0
+        end
+        extra_before_opt = None
+        (sub_in, next_y) = layout_inline_items_band(
+          ctx,
+          cur_next,
+          run_items,
+          r_abs,
+          r_fix,
+          content_x,
+          cursor_y,
+          content_w,
+          st.text_align,
+          nowrap?,
+          ellipsis?,
+          left_floats,
+          right_floats
+        )
+        cur_next += sub_in.boxes.size
+        boxes = append_boxes(boxes, sub_in.boxes)
+        direct_kids = append_ints(direct_kids, sub_in.direct_kids)
+        p_abs = append_pairs(p_abs, sub_in.pending_abs)
+        p_fix = append_ints(p_fix, sub_in.pending_fixed)
+        cursor_y = next_y
+        inline_run = []
+      end
+      if cst.clear_mode != Style.ClearNone and has_floats?
+        cursor_y = clear_floats_y(left_floats, right_floats, cursor_y, cst.clear_mode)
+      end
+      f_chrome = cst.padding.left +
+        cst.padding.right +
+        cst.border_width.left +
+        cst.border_width.right +
+        cst.margin.left +
+        cst.margin.right
+      raw_fw = case resolve_length(cst.width, content_w, cst.font_size)
+        Some(ew):
+          if cst.box_sizing == Style.BorderBox
+            ew + cst.margin.left + cst.margin.right
+          else
+            ew + f_chrome
+          end
+        None: measure_min_max_width(ctx, cid, content_w)
+      end
+      fw = min_f(max_f(raw_fw, 16.0), max_f(content_w, 16.0))
+      var fy = cursor_y
+      var fi_loop = 0
+      while has_floats? and fi_loop < 32
+        (li, ri) = float_insets_at(left_floats, right_floats, fy)
+        break if (li == 0.0 and ri == 0.0) or li + ri + fw <= content_w + 0.5
+        case next_float_drop_y(left_floats, right_floats, fy)
+          Some(ny): fy = ny
+          None: break
+        end
+        fi_loop += 1
+      end
+      (fl_li, fl_ri) = if has_floats?: float_insets_at(left_floats, right_floats, fy) else: (
+        0.0,
+        0.0
+      )
+      fx = if cst.float_mode == Style.FloatLeft
+        content_x + fl_li
+      else
+        max_f(content_x + content_w - fl_ri - fw, content_x + fl_li)
+      end
+      sub_f = layout_node(ctx, cur_next, cid, fx, fy, fw)
+      cur_next += sub_f.boxes.size
+      if sub_f.boxes.first is Some(fb)
+        mb = fb.margin_box
+        if cst.float_mode == Style.FloatLeft
+          left_floats = left_floats.append((mb.y + mb.h, fl_li + mb.w))
+        else
+          right_floats = right_floats.append((mb.y + mb.h, fl_ri + mb.w))
+        end
+        has_floats? = true
+      end
+      boxes = append_boxes(boxes, sub_f.boxes)
+      direct_kids = append_ints(direct_kids, sub_f.direct_kids)
+      p_abs = append_pairs(p_abs, sub_f.pending_abs)
+      p_fix = append_ints(p_fix, sub_f.pending_fixed)
+      p_rel = append_rel_shifts(p_rel, sub_f.pending_rel_shifts)
       continue
     end
     is_in? = case cn.kind
@@ -2072,16 +2538,32 @@ fn layout_flow_children(
     if is_in?
       inline_run = inline_run.append(cid)
     else
-      if not inline_run.empty?
-        (sub_in, next_y) = layout_inline_run(
+      if not inline_run.empty? or extra_before_opt is Some(_)
+        (run_items0, r_abs, r_fix) = collect_inline_items_run(
           ctx,
-          cur_next,
           parent_box_id,
           inline_run,
+          content_w
+        )
+        run_items = case extra_before_opt
+          Some(bt): emit_inline_text_items(container_node_id, st, bt, false, []).concat(run_items0)
+          None: run_items0
+        end
+        extra_before_opt = None
+        (sub_in, next_y) = layout_inline_items_band(
+          ctx,
+          cur_next,
+          run_items,
+          r_abs,
+          r_fix,
           content_x,
           cursor_y,
           content_w,
-          st.text_align
+          st.text_align,
+          nowrap?,
+          ellipsis?,
+          left_floats,
+          right_floats
         )
         cur_next += sub_in.boxes.size
         boxes = append_boxes(boxes, sub_in.boxes)
@@ -2091,7 +2573,23 @@ fn layout_flow_children(
         cursor_y = next_y
         inline_run = []
       end
-      sub_blk = layout_node(ctx, cur_next, cid, content_x, cursor_y, content_w)
+      if cst.clear_mode != Style.ClearNone and has_floats?
+        cursor_y = clear_floats_y(left_floats, right_floats, cursor_y, cst.clear_mode)
+      end
+      (blk_x, blk_w) = if has_floats?
+        (bli, bri) = float_insets_at(left_floats, right_floats, cursor_y)
+        rem_w = content_w - bli - bri
+        req_w = resolve_length(cst.width, content_w, cst.font_size) or 0.0
+        if (bli > 0.0 or bri > 0.0) and (rem_w < 60.0 or (req_w > 0.0 and req_w > rem_w + 0.5))
+          cursor_y = clear_floats_y(left_floats, right_floats, cursor_y, Style.ClearBoth)
+          (content_x, content_w)
+        else
+          (content_x + bli, max_f(rem_w, 40.0))
+        end
+      else
+        (content_x, content_w)
+      end
+      sub_blk = layout_node(ctx, cur_next, cid, blk_x, cursor_y, blk_w)
       cur_next += sub_blk.boxes.size
       if sub_blk.boxes.first is Some(cb)
         cursor_y = max_f(cb.margin_box.y + cb.margin_box.h, cursor_y)
@@ -2103,22 +2601,38 @@ fn layout_flow_children(
       p_rel = append_rel_shifts(p_rel, sub_blk.pending_rel_shifts)
     end
   end
-  if not inline_run.empty?
-    (sub_in, next_y) = layout_inline_run(
+  if not inline_run.empty? or extra_before_opt is Some(_) or st.after_content is Some(_)
+    (run_items0, r_abs, r_fix) = collect_inline_items_run(ctx, parent_box_id, inline_run, content_w)
+    var run_items = case extra_before_opt
+      Some(bt): emit_inline_text_items(container_node_id, st, bt, false, []).concat(run_items0)
+      None: run_items0
+    end
+    if st.after_content is Some(at)
+      run_items = emit_inline_text_items(container_node_id, st, at, false, run_items)
+    end
+    (sub_in, next_y) = layout_inline_items_band(
       ctx,
       cur_next,
-      parent_box_id,
-      inline_run,
+      run_items,
+      r_abs,
+      r_fix,
       content_x,
       cursor_y,
       content_w,
-      st.text_align
+      st.text_align,
+      nowrap?,
+      ellipsis?,
+      left_floats,
+      right_floats
     )
     boxes = append_boxes(boxes, sub_in.boxes)
     direct_kids = append_ints(direct_kids, sub_in.direct_kids)
     p_abs = append_pairs(p_abs, sub_in.pending_abs)
     p_fix = append_ints(p_fix, sub_in.pending_fixed)
     cursor_y = next_y
+  end
+  if has_floats?
+    cursor_y = clear_floats_y(left_floats, right_floats, cursor_y, Style.ClearBoth)
   end
   (
     SubLayout(
@@ -2907,4 +3421,66 @@ test "position relative, absolute containing block, and fixed viewport placement
   # Fixed is positioned relative to 800x600 viewport
   assert fix_b.border_box.x == 800.0 - 20.0 - 80.0
   assert fix_b.border_box.y == 600.0 - 10.0 - 24.0
+end
+
+test "layout handles inline box chrome, floats/clear, ::before/::after content, text-transform, and ellipsis"
+  d0 = Dom.empty()
+  (d1, html_id) = Dom.add_element(d0, d0.root, "html", [])
+  (d2, body_id) = Dom.add_element(d1, html_id, "body", [])
+  (d3, p_code) = Dom.add_element(d2, body_id, "p", [])
+  (d4, code_id) = Dom.add_element(d3, p_code, "code", [])
+  (d5, code_txt) = Dom.add_text(d4, code_id, "mo test")
+  (d6, fl_id) = Dom.add_element(d5, body_id, "div", [("id", "fl")])
+  (d7, _) = Dom.add_text(d6, fl_id, "Float")
+  (d8, fr_id) = Dom.add_element(d7, body_id, "div", [("id", "fr")])
+  (d9, _) = Dom.add_text(d8, fr_id, "Right")
+  (d10, mid_p) = Dom.add_element(d9, body_id, "p", [("id", "mid")])
+  (d11, _) = Dom.add_text(d10, mid_p, "Between floats")
+  (d12, clr_id) = Dom.add_element(d11, body_id, "div", [("id", "clr")])
+  (d13, _) = Dom.add_text(d12, clr_id, "Cleared")
+  (d14, ell_id) = Dom.add_element(d13, body_id, "div", [("id", "ell")])
+  (d15, ell_txt) = Dom.add_text(d14, ell_id, "very long heading that overflows")
+  (d16, badge_id) = Dom.add_element(d15, body_id, "span", [("id", "badge")])
+  (d17, _) = Dom.add_text(d16, badge_id, "tag")
+
+  sheet = Css.parse_stylesheet(
+    """
+    body { margin: 0; }
+    #fl { float: left; width: 100px; height: 80px; }
+    #fr { float: right; width: 120px; height: 90px; }
+    #mid { margin: 0; }
+    #clr { clear: both; height: 20px; }
+    #ell { width: 120px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-transform: uppercase; }
+    #badge::before { content: "#"; }
+    #badge::after { content: "!"; }
+    """
+  )
+  st = Style.compute_styles(d17, [sheet])
+  tree = compute_layout(d17, st, 600.0, 600.0)
+
+  # Inline <code> keeps UA padding (1px 4px) in border_box vs content box
+  code_b = box_for_node(tree, code_txt) or stop "code_b"
+  assert code_b.border_box.w > code_b.content.w
+  assert code_b.border_box.h > code_b.content.h
+
+  # Floats sit left and right on same y, #mid fits between them, #clr drops below both (90px)
+  fl_b = box_for_node(tree, fl_id) or stop "fl_b"
+  fr_b = box_for_node(tree, fr_id) or stop "fr_b"
+  mid_b = box_for_node(tree, mid_p) or stop "mid_b"
+  clr_b = box_for_node(tree, clr_id) or stop "clr_b"
+  assert fl_b.border_box.x == 0.0 and fl_b.border_box.y == fr_b.border_box.y
+  assert fr_b.border_box.x == 600.0 - 120.0
+  assert mid_b.content.x == 100.0
+  assert mid_b.content.w == 600.0 - 100.0 - 120.0
+  assert clr_b.border_box.y >= fl_b.border_box.y + 90.0
+
+  # Ellipsis + uppercase transforms and truncates to <= 120px
+  ell_b = box_for_node(tree, ell_txt) or stop "ell_b"
+  assert ell_b.border_box.w <= 120.01
+  assert ell_b.kind is BoxText(text: et) and et.contains?("VERY") and et.ends_with?("…")
+
+  # Pseudo-elements emit "#" and "!" text boxes alongside "tag"
+  has_hash = tree.boxes.any?(fn(lb) lb.kind is BoxText(text: t) and t == "#" end)
+  has_bang = tree.boxes.any?(fn(lb) lb.kind is BoxText(text: t) and t == "!" end)
+  assert has_hash and has_bang
 end

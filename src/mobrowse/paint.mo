@@ -5,13 +5,16 @@ HitKind(..),
 HitRegion(..),
 LoadedImage(..),
 DisplayList(..),
+DisplayListDiff(..),
 paint,
 paint_with_images,
 hit_test,
+diff_display_lists,
 to_svg,
 to_plain_text
 use Mobrowse.Css
 use Mobrowse.Dom
+use Mobrowse.Jpeg
 use Mobrowse.Layout
 use Mobrowse.Png
 use Mobrowse.Style
@@ -41,6 +44,8 @@ enum PaintCmd
   DrawLine(x1: Float, y1: Float, x2: Float, y2: Float, color: Text, line_width: Float)
   PushClip(x: Float, y: Float, w: Float, h: Float, radius: Float)
   PopClip
+  PushOpacity(alpha: Float)
+  PopOpacity
   BoxShadow(
     x: Float,
     y: Float,
@@ -99,6 +104,21 @@ struct DisplayList
   bg_color: Text
   commands: List(PaintCmd)
   hit_regions: List(HitRegion)
+end
+
+## Structural diff between two `DisplayList` frames for regression testing and snapshot inspection.
+struct DisplayListDiff
+  equal?: Bool
+  before_cmd_count: Int
+  after_cmd_count: Int
+  added_count: Int
+  removed_count: Int
+  text_added: List(Text)
+  text_removed: List(Text)
+  rect_delta: Int
+  image_delta: Int
+  hit_region_delta: Int
+  summary: Text
 end
 
 fn min_f(a: Float, b: Float) : Float
@@ -270,6 +290,10 @@ fn resolve_inline_image(src: Text, images: Map(Text, LoadedImage)) : Option(Load
     if Png.decode_data_uri_png(src, 131072, 160) is Ok(dec)
       return Some(ImgRaster(width: dec.width, height: dec.height, rgba_b64: dec.rgba_b64))
     end
+  else if low.starts_with?("data:image/jpeg") or low.starts_with?("data:image/jpg")
+    if Jpeg.decode_data_uri_jpeg(src, 131072, 160) is Ok(dec)
+      return Some(ImgRaster(width: dec.width, height: dec.height, rgba_b64: dec.rgba_b64))
+    end
   else if low.starts_with?("data:image/svg+xml")
     if Svg.decode_data_uri_svg(src) is Some(xml)
       return Some(ImgSvg(xml: xml))
@@ -296,6 +320,30 @@ fn emit_box_self(
 
   case lb.kind
     Layout.BoxText(text: txt):
+      has_inline_chrome? = (
+        st.display == Style.DisplayInline or st.display == Style.DisplayInlineBlock
+      ) and (
+        st.bg_color is Some(_) or
+          st.border_width.top > 0.0 or
+          st.border_width.right > 0.0 or
+          st.border_width.bottom > 0.0 or
+          st.border_width.left > 0.0
+      )
+      if has_inline_chrome? and bb.w > 0.0 and bb.h > 0.0
+        if st.bg_color is Some(bg)
+          out_cmds = out_cmds.append(
+            FillRect(
+              x: bb.x,
+              y: bb.y,
+              w: bb.w,
+              h: bb.h,
+              color: Css.color_to_css(bg),
+              radius: st.border_radius
+            )
+          )
+        end
+        out_cmds = paint_borders(bb, st, out_cmds)
+      end
       if not txt.trim.empty?
         col = Css.color_to_css(st.color)
         out_cmds = out_cmds.append(
@@ -312,13 +360,17 @@ fn emit_box_self(
           )
         )
         if (node_links.get(lb.node_id) or None) is Some((aid, href))
+          hx = if has_inline_chrome?: bb.x else: lb.content.x
+          hy = if has_inline_chrome?: bb.y else: lb.content.y
+          hw = if has_inline_chrome?: bb.w else: lb.content.w
+          hh = if has_inline_chrome?: bb.h else: lb.content.h
           out_hits = out_hits.append(
             HitRegion(
               node_id: aid,
-              x: lb.content.x,
-              y: lb.content.y,
-              w: max_f(lb.content.w, 8.0),
-              h: max_f(lb.content.h, 14.0),
+              x: hx,
+              y: hy,
+              w: max_f(hw, 8.0),
+              h: max_f(hh, 14.0),
               kind: HitLink(href: href),
               label: txt.trim
             )
@@ -671,6 +723,7 @@ fn paint_stacking_context(
   end
 
   (self_cmds, self_hits) = emit_box_self(doc, styles, node_links, images, lb)
+  opacity_layer? = lb.node_id != 0 and st.opacity > 0.0 and st.opacity < 1.0
   clip? = st.overflow_hidden? and
     lb.node_id != 0 and
     lb.padding_box.w > 0.0 and
@@ -709,10 +762,9 @@ fn paint_stacking_context(
       else
         pos_scs = pos_scs.append((z, cid))
       end
-    else if cst.overflow_hidden? and
-      cb.node_id != 0 and
-      cb.padding_box.w > 0.0 and
-      cb.padding_box.h > 0.0
+    else if (
+      cst.overflow_hidden? and cb.node_id != 0 and cb.padding_box.w > 0.0 and cb.padding_box.h > 0.0
+    ) or (cb.node_id != 0 and cst.opacity > 0.0 and cst.opacity < 1.0)
       (sub_c, sub_h) = paint_stacking_context(doc, styles, node_links, images, tree, cid)
       pos_auto? = in_pos_auto? or cst.position != Css.PosStatic
       if pos_auto?
@@ -758,7 +810,11 @@ fn paint_stacking_context(
     end
   end
 
-  var out_cmds = self_cmds
+  var out_cmds = if opacity_layer?
+    [PushOpacity(alpha: st.opacity)].concat(self_cmds)
+  else
+    self_cmds
+  end
   var out_hits = self_hits
   if clip?
     pb = lb.padding_box
@@ -803,6 +859,9 @@ fn paint_stacking_context(
 
   if clip?
     out_cmds = out_cmds.append(PopClip)
+  end
+  if opacity_layer?
+    out_cmds = out_cmds.append(PopOpacity)
   end
 
   (out_cmds, out_hits)
@@ -855,6 +914,187 @@ fn escape_xml(s: Text) : Text
   )
 end
 
+fn paint_cmd_sig(cmd: PaintCmd) : Text
+  case cmd
+    FillRect(x: x, y: y, w: w, h: h, color: c, radius: r): "FR:#{x.round}:#{y.round}:#{w.round}:#{h
+      .round}:#{c}:#{r.round}"
+    StrokeRect(x: x, y: y, w: w, h: h, color: c, line_width: lw, radius: r): "SR:#{x.round}:#{y
+      .round}:#{w.round}:#{h.round}:#{c}:#{lw}:#{r.round}"
+    DrawText(
+      x: x,
+      y: y,
+      text: t,
+      color: c,
+      font_size: fs,
+      bold?: bo,
+      italic?: it,
+      monospace?: mo,
+      underline?: un
+    ): "DT:#{x.round}:#{y.round}:#{t}:#{c}:#{fs}:#{bo}:#{it}:#{mo}:#{un}"
+    DrawLine(x1: x1, y1: y1, x2: x2, y2: y2, color: c, line_width: lw): "DL:#{x1.round}:#{y1.round}:#{x2
+      .round}:#{y2.round}:#{c}:#{lw}"
+    PushClip(x: x, y: y, w: w, h: h, radius: r): "PC:#{x.round}:#{y.round}:#{w.round}:#{h.round}:#{r
+      .round}"
+    PopClip: "PX"
+    PushOpacity(alpha: a): "PO:#{a}"
+    PopOpacity: "PY"
+    BoxShadow(x: x, y: y, w: w, h: h, radius: r, dx: dx, dy: dy, blur: bl, color: c): "BS:#{x.round}:#{y
+      .round}:#{w.round}:#{h.round}:#{r.round}:#{dx}:#{dy}:#{bl}:#{c}"
+    FillCircle(cx: cx, cy: cy, r: r, color: c): "FC:#{cx.round}:#{cy.round}:#{r.round}:#{c}"
+    StrokeCircle(cx: cx, cy: cy, r: r, color: c, line_width: lw): "SC:#{cx.round}:#{cy.round}:#{r
+      .round}:#{c}:#{lw}"
+    DrawPolyline(points: pts, fill_color: fc, stroke_color: sc, line_width: lw, closed?: cl): "DP:#{pts
+      .size}:#{fc or ""}:#{sc or ""}:#{lw}:#{cl}"
+    DrawImage(x: x, y: y, w: w, h: h, img_w: iw, img_h: ih, rgba_b64: _, alt: alt): "DI:#{x.round}:#{y
+      .round}:#{w.round}:#{h.round}:#{iw}x#{ih}:#{alt}"
+  end
+end
+
+fn count_cmd_map(cmds: List(PaintCmd)) : Map(Text, Int)
+  var m = {}
+  for c in cmds
+    k = paint_cmd_sig(c)
+    m = m.update(k, 0, fn(n) n + 1 end)
+  end
+  m
+end
+
+fn count_rects_and_imgs(cmds: List(PaintCmd)) : (Int, Int)
+  var rects = 0
+  var imgs = 0
+  for c in cmds
+    case c
+      FillRect(x: _, y: _, w: _, h: _, color: _, radius: _) | StrokeRect(
+        x: _,
+        y: _,
+        w: _,
+        h: _,
+        color: _,
+        line_width: _,
+        radius: _
+      ): rects += 1
+      DrawImage(x: _, y: _, w: _, h: _, img_w: _, img_h: _, rgba_b64: _, alt: _): imgs += 1
+      DrawText(
+        x: _,
+        y: _,
+        text: _,
+        color: _,
+        font_size: _,
+        bold?: _,
+        italic?: _,
+        monospace?: _,
+        underline?: _
+      ) | DrawLine(x1: _, y1: _, x2: _, y2: _, color: _, line_width: _) | PushClip(
+        x: _,
+        y: _,
+        w: _,
+        h: _,
+        radius: _
+      ) | PopClip | PushOpacity(alpha: _) | PopOpacity | BoxShadow(
+        x: _,
+        y: _,
+        w: _,
+        h: _,
+        radius: _,
+        dx: _,
+        dy: _,
+        blur: _,
+        color: _
+      ) | FillCircle(cx: _, cy: _, r: _, color: _) | StrokeCircle(
+        cx: _,
+        cy: _,
+        r: _,
+        color: _,
+        line_width: _
+      ) | DrawPolyline(points: _, fill_color: _, stroke_color: _, line_width: _, closed?: _): Unit
+    end
+  end
+  (rects, imgs)
+end
+
+## Computes a structural diff (`added_count`, `removed_count`, changed texts, rect/image deltas) between two `DisplayList`s.
+fn diff_display_lists(before: DisplayList, after: DisplayList) : DisplayListDiff
+  bm = count_cmd_map(before.commands)
+  am = count_cmd_map(after.commands)
+  var added = 0
+  var removed = 0
+  var text_added = []
+  var text_removed = []
+
+  var rem_before = bm
+  for cmd in after.commands
+    k = paint_cmd_sig(cmd)
+    cnt = rem_before.get(k) or 0
+    if cnt > 0
+      rem_before = rem_before.set(k, cnt - 1)
+    else
+      added += 1
+      if cmd is
+        DrawText(
+          x: _,
+          y: _,
+          text: t,
+          color: _,
+          font_size: _,
+          bold?: _,
+          italic?: _,
+          monospace?: _,
+          underline?: _
+        )
+        text_added = text_added.append(t)
+      end
+    end
+  end
+
+  var rem_after = am
+  for cmd in before.commands
+    k = paint_cmd_sig(cmd)
+    cnt = rem_after.get(k) or 0
+    if cnt > 0
+      rem_after = rem_after.set(k, cnt - 1)
+    else
+      removed += 1
+      if cmd is
+        DrawText(
+          x: _,
+          y: _,
+          text: t,
+          color: _,
+          font_size: _,
+          bold?: _,
+          italic?: _,
+          monospace?: _,
+          underline?: _
+        )
+        text_removed = text_removed.append(t)
+      end
+    end
+  end
+
+  (r_b, i_b) = count_rects_and_imgs(before.commands)
+  (r_a, i_a) = count_rects_and_imgs(after.commands)
+  hr_delta = after.hit_regions.size - before.hit_regions.size
+  eq? = added == 0 and removed == 0 and before.bg_color == after.bg_color and hr_delta == 0
+  summary = if eq?
+    "no visual changes (#{after.commands.size} cmds)"
+  else
+    "+#{added}/-#{removed} cmds (rects #{r_a - r_b}, imgs #{i_a - i_b}, hits #{hr_delta})"
+  end
+  DisplayListDiff(
+    equal?: eq?,
+    before_cmd_count: before.commands.size,
+    after_cmd_count: after.commands.size,
+    added_count: added,
+    removed_count: removed,
+    text_added: text_added,
+    text_removed: text_removed,
+    rect_delta: r_a - r_b,
+    image_delta: i_a - i_b,
+    hit_region_delta: hr_delta,
+    summary: summary
+  )
+end
+
 ## Exports `dl` as a standalone SVG document string.
 fn to_svg(dl: DisplayList) : Text
   var lines = [
@@ -865,7 +1105,7 @@ fn to_svg(dl: DisplayList) : Text
     )}\"/>"
   ]
   var clip_seq = 0
-  var clip_depth = 0
+  var group_depth = 0
   for cmd in dl.commands
     case cmd
       FillRect(x: x, y: y, w: w, h: h, color: c, radius: r): lines = lines.append(
@@ -883,14 +1123,22 @@ fn to_svg(dl: DisplayList) : Text
       )
       PushClip(x: x, y: y, w: w, h: h, radius: r):
         clip_seq += 1
-        clip_depth += 1
+        group_depth += 1
         cid = "clip-#{clip_seq}"
         lines = lines.append(
           "  <defs><clipPath id=\"#{cid}\"><rect x=\"#{x}\" y=\"#{y}\" width=\"#{w}\" height=\"#{h}\" rx=\"#{r}\"/></clipPath></defs>"
         ).append("  <g clip-path=\"url(##{cid})\">")
       PopClip:
-        if clip_depth > 0
-          clip_depth -= 1
+        if group_depth > 0
+          group_depth -= 1
+          lines = lines.append("  </g>")
+        end
+      PushOpacity(alpha: a):
+        group_depth += 1
+        lines = lines.append("  <g opacity=\"#{a}\">")
+      PopOpacity:
+        if group_depth > 0
+          group_depth -= 1
           lines = lines.append("  </g>")
         end
       BoxShadow(x: x, y: y, w: w, h: h, radius: r, dx: dx, dy: dy, blur: _, color: c): lines = lines
@@ -958,8 +1206,8 @@ fn to_svg(dl: DisplayList) : Text
         )
     end
   end
-  while clip_depth > 0
-    clip_depth -= 1
+  while group_depth > 0
+    group_depth -= 1
     lines = lines.append("  </g>")
   end
   lines = lines.append("</svg>")
@@ -1132,19 +1380,81 @@ test "z-index stacking order governs both PaintCmd draw order and HitRegion hit 
         w: _,
         h: _,
         radius: _
-      ) | PopClip | BoxShadow(x: _, y: _, w: _, h: _, radius: _, dx: _, dy: _, blur: _, color: _) | FillCircle(
+      ) | PopClip | PushOpacity(alpha: _) | PopOpacity | BoxShadow(
+        x: _,
+        y: _,
+        w: _,
+        h: _,
+        radius: _,
+        dx: _,
+        dy: _,
+        blur: _,
+        color: _
+      ) | FillCircle(cx: _, cy: _, r: _, color: _) | StrokeCircle(
         cx: _,
         cy: _,
         r: _,
-        color: _
-      ) | StrokeCircle(cx: _, cy: _, r: _, color: _, line_width: _) | DrawPolyline(
-        points: _,
-        fill_color: _,
-        stroke_color: _,
-        line_width: _,
-        closed?: _
-      ) | DrawImage(x: _, y: _, w: _, h: _, img_w: _, img_h: _, rgba_b64: _, alt: _): None
+        color: _,
+        line_width: _
+      ) | DrawPolyline(points: _, fill_color: _, stroke_color: _, line_width: _, closed?: _) | DrawImage(
+        x: _,
+        y: _,
+        w: _,
+        h: _,
+        img_w: _,
+        img_h: _,
+        rgba_b64: _,
+        alt: _
+      ): None
     end
   end)
   assert rect_colors == ["#e2ddd2", "#b85c2b", "#1f3a33"]
+end
+
+test "paint emits inline chrome, real PushOpacity/PopOpacity layers, DisplayList diff, and JPEG data URI"
+  d0 = Dom.empty()
+  (d1, html_id) = Dom.add_element(d0, d0.root, "html", [])
+  (d2, body_id) = Dom.add_element(d1, html_id, "body", [])
+  (d3, code_id) = Dom.add_element(d2, body_id, "code", [])
+  (d4, _) = Dom.add_text(d3, code_id, "mo test")
+  (d5, fade_id) = Dom.add_element(d4, body_id, "div", [("id", "fade")])
+  (d6, _) = Dom.add_text(d5, fade_id, "Translucent")
+  jpg_bytes = Bytes.from_hex(
+    "ffd8ffe000104a46494600010100000000000000ffdb0043000201010101010201010102020202020403020202020504040304060506060605060606070908060709070606080b08090a0a0a0a0a06080b0c0b0a0c090a0a0affdb004301020202020202050303050a0706070a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0affc00011080008000803011100021101031101ffc40014000100000000000000000000000000000007ffc40014100100000000000000000000000000000000ffc4001501010100000000000000000000000000000809ffc40014110100000000000000000000000000000000ffda000c03010002110311003f000f1dd481ffd9"
+  ) or
+    stop "jpg hex"
+  jpg_uri = "data:image/jpeg;base64,#{Png.rgba_to_base64(jpg_bytes)}"
+  (d7, img_id) = Dom.add_element(d6, body_id, "img", [("src", jpg_uri), ("alt", "JPG")])
+  _ = img_id
+
+  s1 = Css.parse_stylesheet("#fade { opacity: 0.4; background-color: #0284c7; color: #fff; }")
+  st1 = Style.compute_styles(d7, [s1])
+  t1 = Layout.compute_layout(d7, st1, 600.0, 400.0)
+  dl1 = paint(d7, st1, t1)
+
+  # Inline <code> has #f3f4f6 FillRect pill before DrawText
+  assert dl1.commands.any?(fn(c)
+    c is FillRect(x: _, y: _, w: _, h: _, color: "#f3f4f6", radius: _)
+  end)
+  # Opacity emits PushOpacity(0.4) and PopOpacity + SVG <g opacity="0.4">
+  assert dl1.commands.contains?(PushOpacity(alpha: 0.4))
+  assert dl1.commands.contains?(PopOpacity)
+  # Inline JPEG data URI decodes as DrawImage
+  assert dl1.commands.any?(fn(c)
+    c is DrawImage(x: _, y: _, w: _, h: _, img_w: 8, img_h: 8, rgba_b64: _, alt: "JPG")
+  end)
+  svg = to_svg(dl1)
+  assert svg.contains?("<g opacity=\"0.4\">") and svg.contains?("data:image/png;base64,")
+
+  # diff_display_lists reports equal for identical, and delta when modified
+  d_eq = diff_display_lists(dl1, dl1)
+  assert d_eq.equal? and d_eq.added_count == 0 and d_eq.removed_count == 0
+
+  (d8, p2_id) = Dom.add_element(d7, body_id, "p", [])
+  (d9, _) = Dom.add_text(d8, p2_id, "Added Line")
+  st2 = Style.compute_styles(d9, [s1])
+  t2 = Layout.compute_layout(d9, st2, 600.0, 400.0)
+  dl2 = paint(d9, st2, t2)
+  d_ch = diff_display_lists(dl1, dl2)
+  assert not d_ch.equal? and d_ch.added_count > 0 and d_ch.text_added.contains?("Added Line")
 end

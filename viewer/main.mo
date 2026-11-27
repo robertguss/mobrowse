@@ -66,6 +66,7 @@ struct ViewerFrame
   viewport_w: Float
   viewport_h: Float
   content_height: Float
+  scroll_y: Float
   broken_assets: List(Text)
   node_count: Int
   rule_count: Int
@@ -159,7 +160,7 @@ fn viewer_fetch_config() : Net.FetchConfig
     max_total_image_bytes: 131072,
     max_image_pixels: 32768,
     max_image_out_dim: 128,
-    user_agent: "MoBrowse/0.3 (Pure-Mo Browser Engine)"
+    user_agent: "MoBrowse/0.4 (Pure-Mo Browser Engine)"
   )
 end
 
@@ -174,18 +175,16 @@ fn viewer_image_config() : Net.FetchConfig
     max_stylesheets: 6,
     max_images: 4,
     max_image_bytes: 65536,
-    max_total_image_bytes: 131072,
-    max_image_pixels: 32768,
-    max_image_out_dim: 128,
-    user_agent: "MoBrowse/0.3 (Pure-Mo Browser Engine)"
+    max_total_image_bytes: 98304,
+    max_image_pixels: 65536,
+    max_image_out_dim: 96,
+    user_agent: "MoBrowse/0.4 (Pure-Mo Browser Engine)"
   )
 end
 
 fn unsupported_ext?(path: Text) : Bool
   low = path.ascii_lowercase
-  low.ends_with?(".jpg") or
-    low.ends_with?(".jpeg") or
-    low.ends_with?(".webp") or
+  low.ends_with?(".webp") or
     low.ends_with?(".gif") or
     low.ends_with?(".avif") or
     low.ends_with?(".ico") or
@@ -206,7 +205,8 @@ fn collect_pending_image_srcs(doc: Dom.Document, st: Session.TabState) : List(Te
   for b in st.broken_assets
     skip_map = skip_map.set(b, true)
   end
-  var out = []
+  var rasters = []
+  var svgs = []
   for raw_src in Dom.image_srcs(doc)
     src = raw_src.trim
     continue if src.empty? or skip_map.has?(src)
@@ -216,10 +216,14 @@ fn collect_pending_image_srcs(doc: Dom.Document, st: Session.TabState) : List(Te
       continue if target.scheme != "http" and target.scheme != "https"
       continue if unsupported_ext?(target.path)
       skip_map = skip_map.set(src, true)
-      out = out.append(src)
+      if target.path.ascii_lowercase.ends_with?(".svg")
+        svgs = svgs.append(src)
+      else
+        rasters = rasters.append(src)
+      end
     end
   end
-  out
+  rasters.concat(svgs)
 end
 
 fn count_pending_images(doc: Dom.Document, st: Session.TabState) : Int
@@ -236,11 +240,15 @@ fn ensure_schema(db: Sqlite.Database) : Result(Unit, ViewerError)
     "CREATE TABLE IF NOT EXISTS browser_tab_cache (id TEXT PRIMARY KEY, tabs_sig TEXT NOT NULL, frame_json TEXT NOT NULL, inspect_json TEXT NOT NULL) STRICT",
     []
   ).map_error(fn(e) ServerError(reason: "#{e}") end)
-  _3 = db.run(
+  _3 = try db.run(
     "CREATE TABLE IF NOT EXISTS browser_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT",
     []
   ).map_error(fn(e) ServerError(reason: "#{e}") end)
-  _3
+  _4 = db.run(
+    "CREATE TABLE IF NOT EXISTS browser_http_cache (url TEXT PRIMARY KEY, kind TEXT NOT NULL, etag TEXT NOT NULL, last_modified TEXT NOT NULL, body_text TEXT NOT NULL, seq INTEGER NOT NULL) STRICT",
+    []
+  ).map_error(fn(e) ServerError(reason: "#{e}") end)
+  _4
 end
 
 fn sql_text(val: Option(Sqlite.Value)) : Option(Text)
@@ -277,6 +285,70 @@ fn alloc_tab_seq(db: Sqlite.Database) : Result(Int, ViewerError)
   Ok(seq)
 end
 
+fn cache_get(db: Sqlite.Database, url: Text, want_kind: Text) : Result(
+  Option(Net.CachedHttpAsset),
+  ViewerError
+)
+  rows = try db.query(
+    "SELECT kind, etag, last_modified, body_text FROM browser_http_cache WHERE url = ?",
+    [Sqlite.String(url)]
+  ).map_error(fn(e) ServerError(reason: "#{e}") end)
+  case rows.rows.first
+    None: Ok(None)
+    Some(row):
+      k = sql_text(row.get(0)) or ""
+      if k != want_kind
+        Ok(None)
+      else
+        Ok(
+          Some(
+            Net.CachedHttpAsset(
+              etag: sql_text(row.get(1)) or "",
+              last_modified: sql_text(row.get(2)) or "",
+              body: sql_text(row.get(3)) or ""
+            )
+          )
+        )
+      end
+  end
+end
+
+fn cache_put(
+  db: Sqlite.Database,
+  url: Text,
+  kind: Text,
+  etag: Text,
+  last_modified: Text,
+  body_text: Text
+) : Result(Unit, ViewerError)
+  return Ok(Unit) if body_text.byte_count > 131072
+  cur_s = (try get_meta(db, "cache_seq")) or "1"
+  seq = case cur_s.to_int
+    Some(n) if n > 0: n
+    Some(_) | None: 1
+  end
+  try set_meta(db, "cache_seq", "#{seq + 1}")
+  _1 = try db.run(
+    "INSERT INTO browser_http_cache (url, kind, etag, last_modified, body_text, seq) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(url) DO UPDATE SET kind = excluded.kind, etag = excluded.etag, last_modified = excluded.last_modified, body_text = excluded.body_text, seq = excluded.seq",
+    [
+      Sqlite.String(url),
+      Sqlite.String(kind),
+      Sqlite.String(etag),
+      Sqlite.String(last_modified),
+      Sqlite.String(body_text),
+      Sqlite.Integer(seq)
+    ]
+  ).map_error(fn(e) ServerError(reason: "#{e}") end)
+  if seq > 200 and seq.floor_mod(20) == 0
+    _2 = try db.run("DELETE FROM browser_http_cache WHERE seq < ?", [Sqlite.Integer(seq - 200)])
+      .map_error(fn(e) ServerError(reason: "#{e}") end)
+  end
+  if kind == "img"
+    try set_meta(db, "has_img_cache", "1")
+  end
+  Ok(Unit)
+end
+
 fn list_tab_summaries(db: Sqlite.Database, active_id: Text) : Result(List(TabSummary), ViewerError)
   rows = try db.query("SELECT id, title, url FROM browser_tabs ORDER BY sort_order ASC, id ASC", [])
     .map_error(fn(e) ServerError(reason: "#{e}") end)
@@ -311,6 +383,7 @@ fn to_frame(active_id: Text, tabs: List(TabSummary), view: Session.PageView, pen
     viewport_w: view.layout.viewport_w,
     viewport_h: view.layout.viewport_h,
     content_height: view.layout.content_height,
+    scroll_y: view.state.scroll_y,
     broken_assets: view.state.broken_assets,
     node_count: view.doc.nodes.size,
     rule_count: view.styles.rule_count,
@@ -375,6 +448,8 @@ fn encode_paint_cmd_json(cmd: Paint.PaintCmd) : Text
     )},\"line_width\":#{lw}}}"
     Paint.PushClip(x: x, y: y, w: w, h: h, radius: r): "{\"push_clip\":{\"x\":#{x},\"y\":#{y},\"w\":#{w},\"h\":#{h},\"radius\":#{r}}}"
     Paint.PopClip: "\"pop_clip\""
+    Paint.PushOpacity(alpha: a): "{\"push_opacity\":{\"alpha\":#{a}}}"
+    Paint.PopOpacity: "\"pop_opacity\""
     Paint.BoxShadow(x: x, y: y, w: w, h: h, radius: r, dx: dx, dy: dy, blur: bl, color: c): "{\"box_shadow\":{\"x\":#{x},\"y\":#{y},\"w\":#{w},\"h\":#{h},\"radius\":#{r},\"dx\":#{dx},\"dy\":#{dy},\"blur\":#{bl},\"color\":#{jq(
       c
     )}}}"
@@ -430,7 +505,8 @@ fn encode_frame_json(f: ViewerFrame) : Text
   ns = f.network_stats
   ns_j = "{\"wire_bytes\":#{ns.wire_bytes},\"decoded_bytes\":#{ns.decoded_bytes},\"content_encoding\":#{jq(
     ns.content_encoding
-  )},\"stylesheet_count\":#{ns.stylesheet_count},\"image_count\":#{ns.image_count}}"
+  )},\"stylesheet_count\":#{ns.stylesheet_count},\"image_count\":#{ns.image_count},\"cache_hits\":#{ns
+    .cache_hits}}"
   dl = f.display_list
   var cs = []
   for cmd in dl.commands
@@ -445,9 +521,9 @@ fn encode_frame_json(f: ViewerFrame) : Text
   "{\"active_tab_id\":#{jq(f.active_tab_id)},\"tabs\":[#{ts.join(",")}],\"url\":#{jq(f.url)},\"title\":#{jq(
     f.title
   )},\"status\":#{f.status},\"can_back?\":#{jb(f.can_back?)},\"can_forward?\":#{jb(f.can_forward?)},\"viewport_w\":#{f
-    .viewport_w},\"viewport_h\":#{f.viewport_h},\"content_height\":#{f.content_height},\"broken_assets\":[#{bs
-    .join(",")}],\"node_count\":#{f.node_count},\"rule_count\":#{f.rule_count},\"box_count\":#{f
-    .box_count},\"overflow_count\":#{f.overflow_count},\"network_stats\":#{ns_j},\"pending_images\":#{f
+    .viewport_w},\"viewport_h\":#{f.viewport_h},\"content_height\":#{f.content_height},\"scroll_y\":#{f
+    .scroll_y},\"broken_assets\":[#{bs.join(",")}],\"node_count\":#{f.node_count},\"rule_count\":#{f
+    .rule_count},\"box_count\":#{f.box_count},\"overflow_count\":#{f.overflow_count},\"network_stats\":#{ns_j},\"pending_images\":#{f
     .pending_images},\"display_list\":#{dl_j}}"
 end
 
@@ -661,13 +737,235 @@ fn empty_tab_state(viewport_w: Float, viewport_h: Float) : Session.TabState
   )
 end
 
+fn resolve_viewer_url(base_raw: Text, raw_url: Text) : Result(Url.Url, Text)
+  trimmed = raw_url.trim
+  return Error("empty URL") if trimmed.empty?
+  if trimmed.starts_with?("http://") or
+    trimmed.starts_with?("https://") or
+    trimmed.starts_with?("about:")
+    Url.parse(trimmed)
+  else if base_raw.starts_with?("http://") or base_raw.starts_with?("https://")
+    if trimmed.starts_with?("/") or
+      trimmed.starts_with?("?") or
+      trimmed.starts_with?("#") or
+      trimmed.starts_with?("./") or
+      trimmed.starts_with?("../")
+      base = try Url.parse(base_raw)
+      Url.resolve(base, trimmed)
+    else if trimmed.contains?(".")
+      Url.parse("https://#{trimmed}")
+    else
+      base = try Url.parse(base_raw)
+      Url.resolve(base, trimmed)
+    end
+  else
+    Url.parse("https://#{trimmed}")
+  end
+end
+
+fn same_viewer_doc_fragment?(cur_raw: Text, target: Url.Url) : Bool
+  return false if cur_raw.empty? or target.fragment.empty?
+  case Url.parse(cur_raw)
+    Error(_): false
+    Ok(cur): cur.scheme == target.scheme and
+      cur.host == target.host and
+      cur.port == target.port and
+      cur.path == target.path and
+      cur.query == target.query
+  end
+end
+
+fn viewer_navigate(
+  db: Sqlite.Database,
+  network: Network,
+  base_state: Session.TabState,
+  raw_url: Text,
+  push_history?: Bool,
+  revalidate?: Bool
+) : Result(Session.PageView, ViewerError)
+  try ensure_schema(db)
+  target = try resolve_viewer_url(base_state.url, raw_url).map_error(fn(e) BadAction(reason: e) end)
+  if target.scheme == "about" or (
+    not revalidate? and
+      not base_state.html.empty? and
+      same_viewer_doc_fragment?(base_state.url, target)
+  )
+    return Session.navigate_with_config(network, base_state, raw_url, viewer_fetch_config())
+      .map_error(fn(e) BadAction(reason: e) end)
+  end
+
+  cfg = viewer_fetch_config()
+  var next_back = base_state.back_stack
+  var next_fwd = base_state.forward_stack
+  if push_history? and not base_state.url.empty?
+    prev_title = Session.extract_title_fast(base_state.html)
+    cur_t = if prev_title.empty?: base_state.url else: prev_title
+    next_back = next_back.append(Session.HistoryEntry(url: base_state.url, title: cur_t))
+    next_fwd = []
+  end
+
+  ref_opt = if base_state.url.starts_with?("http"): Some(base_state.url) else: None
+  (resp, jar1, crc_tbl) = try Net.fetch_with_crc_table(
+    network,
+    base_state.cookies,
+    "GET",
+    target,
+    None,
+    ref_opt,
+    [],
+    cfg,
+    None
+  ).map_error(fn(e) BadAction(reason: e) end)
+  var final_u = resp.final_url
+  if final_u.fragment.empty? and not target.fragment.empty?
+    final_u.fragment = target.fragment
+  end
+  ct = (Session.header_value(resp.headers, "Content-Type") or "text/html").ascii_lowercase
+  raw_text = Url.lossy_utf8(resp.body)
+  is_html = ct.contains?("html") or
+    ct.contains?("xhtml") or
+    ct.contains?("xml") or
+    raw_text.trim_start.starts_with?("<")
+  page_html = if is_html
+    raw_text
+  else
+    "<html><head><title>#{Url.to_text(final_u)}</title></head><body><pre>#{raw_text}</pre></body></html>"
+  end
+  doc = Html.parse(page_html)
+
+  var sheets = []
+  var broken_css = []
+  var cur_jar = jar1
+  var cur_tbl = crc_tbl
+  var total_css_bytes = 0
+  var css_count = 0
+  var cache_hits = 0
+
+  for href in Dom.stylesheet_hrefs(doc)
+    break if css_count >= cfg.max_stylesheets
+    rem = cfg.max_total_stylesheet_bytes - total_css_bytes
+    break if rem <= 0
+    case Url.resolve(final_u, href)
+      Error(_): broken_css = broken_css.append(href)
+      Ok(css_u):
+        continue if css_u.scheme != "http" and css_u.scheme != "https"
+        css_count += 1
+        abs_css = Url.to_text(css_u)
+        cached_opt = try cache_get(db, abs_css, "css")
+        served_direct? = case cached_opt
+          Some(_) if not revalidate?: true
+          Some(_) | None: false
+        end
+        if served_direct?
+          ce = cached_opt or Net.CachedHttpAsset(etag: "", last_modified: "", body: "")
+          total_css_bytes += ce.body.byte_count
+          sheets = sheets.append((abs_css, ce.body))
+          cache_hits += 1
+        else
+          cap = if cfg.max_stylesheet_bytes < rem: cfg.max_stylesheet_bytes else: rem
+          (f_res, nj, ntbl) = Net.fetch_one_stylesheet_conditional(
+            network,
+            cur_jar,
+            final_u,
+            href,
+            cached_opt,
+            cap,
+            cfg,
+            cur_tbl
+          )
+          cur_jar = nj
+          cur_tbl = ntbl
+          case f_res
+            Ok(fc):
+              total_css_bytes += fc.css.byte_count
+              sheets = sheets.append((fc.url, fc.css))
+              if fc.from_cache?
+                cache_hits += 1
+              end
+              _ = try cache_put(db, abs_css, "css", fc.etag, fc.last_modified, fc.css)
+            Error(bad):
+              if bad != "skip non-HTTP stylesheet"
+                broken_css = broken_css.append(bad)
+              end
+          end
+        end
+    end
+  end
+
+  # Attach any already-cached external images synchronously in Phase 1 (0 network, 0 decode)!
+  var cached_imgs = []
+  var seen_img_srcs = {}
+  has_img_cache? = if is_html: (try get_meta(db, "has_img_cache")) == Some("1") else: false
+  if is_html and has_img_cache?
+    var probed = 0
+    for raw_src in Dom.image_srcs(doc)
+      break if cached_imgs.size >= 4 or probed >= 12
+      src = raw_src.trim
+      continue if src.empty? or seen_img_srcs.has?(src)
+      low_s = src.ascii_lowercase
+      continue if low_s.starts_with?("data:")
+      if Url.resolve(final_u, src) is Ok(img_u)
+        continue if img_u.scheme != "http" and img_u.scheme != "https"
+        continue if unsupported_ext?(img_u.path)
+        seen_img_srcs = seen_img_srcs.set(src, true)
+        probed += 1
+        abs_img = Url.to_text(img_u)
+        if (try cache_get(db, abs_img, "img")) is Some(ca)
+          if Json.decode[Paint.LoadedImage](ca.body) is Ok(asset)
+            cached_imgs = cached_imgs.append(Session.CachedImage(src: src, asset: asset))
+            cache_hits += 1
+          end
+        end
+      end
+    end
+  end
+
+  stats = Session.NetworkStats(
+    wire_bytes: resp.wire_bytes,
+    decoded_bytes: resp.body.size,
+    content_encoding: resp.content_encoding,
+    stylesheet_count: sheets.size,
+    image_count: cached_imgs.size,
+    cache_hits: cache_hits
+  )
+  next_st = Session.TabState(
+    url: Url.to_text(final_u),
+    status: resp.status,
+    content_type: ct,
+    html: page_html,
+    stylesheets: sheets,
+    images: cached_imgs,
+    broken_assets: broken_css,
+    network_stats: stats,
+    cookies: cur_jar,
+    back_stack: next_back,
+    forward_stack: next_fwd,
+    form_values: {},
+    checked_boxes: [],
+    viewport_w: base_state.viewport_w,
+    viewport_h: base_state.viewport_h,
+    scroll_y: 0.0
+  )
+  view0 = Session.render_with_doc(next_st, doc)
+  if not final_u.fragment.empty?
+    if Session.find_anchor_y(view0, final_u.fragment) is Some(ay)
+      var upd = view0
+      var ust = upd.state
+      ust.scroll_y = ay
+      upd.state = ust
+      return Ok(upd)
+    end
+  end
+  Ok(view0)
+end
+
 ## Creates a new tab (up to 12 open tabs), switches to it, and navigates to optional `input.url`.
 fn post_tab_new(db: Sqlite.Database, network: Network, input: NewTabInput) : Result(
   Api.Response,
   ViewerError
 )
-  cur_active = try ensure_active_tab(db)
-  existing = try list_tab_summaries(db, cur_active)
+  try ensure_schema(db)
+  existing = try list_tab_summaries(db, "")
   if existing.size >= 12
     return Error(BadAction(reason: "maximum 12 open tabs allowed"))
   end
@@ -678,12 +976,14 @@ fn post_tab_new(db: Sqlite.Database, network: Network, input: NewTabInput) : Res
     Some(_) | None: false
   end
   next_view = case input.url
-    Some(raw) if not raw.trim.empty?: try Session.navigate_with_config(
+    Some(raw) if not raw.trim.empty?: try viewer_navigate(
+      db,
       network,
       empty_tab_state(1100.0, 800.0),
       raw,
-      viewer_fetch_config()
-    ).map_error(fn(e) BadAction(reason: e) end)
+      false,
+      false
+    )
     Some(_) | None: Session.default_tab(1100.0, 800.0)
   end
   save_tab_view_for(db, new_id, next_view, hydrate?)
@@ -719,9 +1019,7 @@ fn post_navigate(db: Sqlite.Database, network: Network, input: NavInput) : Resul
 )
   active_id = try ensure_active_tab(db)
   st = try load_tab_state_for(db, active_id)
-  view = try Session.navigate_with_config(network, st, input.url, viewer_fetch_config()).map_error(
-    fn(e) BadAction(reason: e) end
-  )
+  view = try viewer_navigate(db, network, st, input.url, true, false)
   save_tab_view_for(db, active_id, view, true)
 end
 
@@ -740,9 +1038,7 @@ fn post_click(db: Sqlite.Database, network: Network, input: ClickInput) : Result
         Some(hr):
           case hr.kind
             Paint.HitLink(href: href):
-              next_view = try Session.navigate_with_config(network, st, href, cfg).map_error(
-                fn(e) BadAction(reason: e) end
-              )
+              next_view = try viewer_navigate(db, network, st, href, true, false)
               return save_tab_view_for(db, active_id, next_view, true)
             Paint.HitInput(name: _, input_type: _, value: _, placeholder: _): return get_state(db)
             Paint.HitCheckbox(name: _, value: _, checked?: _) | Paint.HitSubmit(
@@ -809,18 +1105,23 @@ fn post_forward(db: Sqlite.Database, network: Network) : Result(Api.Response, Vi
   save_tab_view_for(db, active_id, next_view, true)
 end
 
-## Reloads the active tab URL.
+## Reloads the active tab URL with conditional cache revalidation (`304 Not Modified`).
 fn post_reload(db: Sqlite.Database, network: Network) : Result(Api.Response, ViewerError)
   active_id = try ensure_active_tab(db)
   st = try load_tab_state_for(db, active_id)
-  next_view = try Session.reload_with_config(network, st, viewer_fetch_config()).map_error(
-    fn(e) BadAction(reason: e) end
-  )
+  next_view = if st.url.starts_with?("http")
+    try viewer_navigate(db, network, st, st.url, false, true)
+  else
+    try Session.reload_with_config(network, st, viewer_fetch_config()).map_error(
+      fn(e) BadAction(reason: e) end
+    )
+  end
   save_tab_view_for(db, active_id, next_view, true)
 end
 
-## Hydrates deferred external PNG/SVG images for the active tab from cached HTML/styles.
+## Hydrates deferred external PNG/JPEG/SVG images for the active tab using SQLite HTTP cache & conditional fetch.
 fn post_load_images(db: Sqlite.Database, network: Network) : Result(Api.Response, ViewerError)
+  try ensure_schema(db)
   active_id = try ensure_active_tab(db)
   st = try load_tab_state_for(db, active_id)
   if not st.url.starts_with?("http")
@@ -832,27 +1133,85 @@ fn post_load_images(db: Sqlite.Database, network: Network) : Result(Api.Response
   if pending_srcs.empty?
     return save_tab_view_for(db, active_id, Session.render_with_doc(st, doc), false)
   end
-  (img_pairs, broken_imgs, next_jar, _) = Net.fetch_images_with_crc_table(
-    network,
-    st.cookies,
-    base_url,
-    pending_srcs,
-    viewer_image_config(),
-    None
-  )
-  new_imgs = img_pairs.map(fn(kv) Session.CachedImage(src: kv.0, asset: kv.1) end)
+
+  cfg = viewer_image_config()
+  var new_imgs = []
+  var broken_imgs = []
+  var cur_jar = st.cookies
+  var cur_tbl = None
+  var fetched_cnt = 0
+  var heavy_raster = 0
+  var total_dec = 0
+  var new_cache_hits = 0
+
+  for raw_src in pending_srcs
+    break if new_imgs.size >= cfg.max_images
+    src = raw_src.trim
+    if Url.resolve(base_url, src) is Ok(img_u)
+      abs_img = Url.to_text(img_u)
+      cached_opt = try cache_get(db, abs_img, "img")
+      if cached_opt is Some(ca)
+        if Json.decode[Paint.LoadedImage](ca.body) is Ok(asset)
+          new_imgs = new_imgs.append(Session.CachedImage(src: src, asset: asset))
+          new_cache_hits += 1
+          continue
+        end
+      end
+      break if fetched_cnt >= cfg.max_images or
+        heavy_raster >= 1 or (fetched_cnt >= 1 and total_dec >= 12000)
+      rem = cfg.max_total_image_bytes - total_dec
+      break if rem <= 0
+      cap = if cfg.max_image_bytes < rem: cfg.max_image_bytes else: rem
+      (f_res, nj, ntbl) = Net.fetch_one_image_conditional(
+        network,
+        cur_jar,
+        base_url,
+        src,
+        None,
+        cap,
+        cfg,
+        cur_tbl
+      )
+      cur_jar = nj
+      cur_tbl = ntbl
+      case f_res
+        Ok((fi, dec_len)):
+          fetched_cnt += 1
+          total_dec += dec_len
+          case fi.asset
+            Paint.ImgRaster(width: rw, height: rh, rgba_b64: _):
+              if rw * rh >= 3000
+                heavy_raster += 1
+              end
+            Paint.ImgSvg(xml: _): Unit
+          end
+          new_imgs = new_imgs.append(Session.CachedImage(src: src, asset: fi.asset))
+          _ = try cache_put(db, abs_img, "img", fi.etag, fi.last_modified, Json.encode(fi.asset))
+        Error(bad):
+          if not bad.starts_with?("skip ") and bad != "image body too large"
+            broken_imgs = broken_imgs.append(src)
+          else
+            fetched_cnt += 1
+          end
+      end
+    else
+      broken_imgs = broken_imgs.append(src)
+    end
+  end
+
   all_imgs = st.images.concat(new_imgs)
   all_broken = st.broken_assets.concat(broken_imgs)
   var next_st = st
   next_st.images = all_imgs
   next_st.broken_assets = all_broken
-  next_st.cookies = next_jar
+  next_st.cookies = cur_jar
   next_st.network_stats = Session.NetworkStats(
     wire_bytes: st.network_stats.wire_bytes,
     decoded_bytes: st.network_stats.decoded_bytes,
     content_encoding: st.network_stats.content_encoding,
     stylesheet_count: st.network_stats.stylesheet_count,
-    image_count: all_imgs.size
+    image_count: all_imgs.size,
+    cache_hits: st.network_stats.cache_hits + new_cache_hits
   )
   next_view = Session.render_with_doc(next_st, doc)
   save_tab_view_for(db, active_id, next_view, false)
@@ -1069,6 +1428,10 @@ test "canvas viewer API supports multi-tab navigation, inspect_at, clicks, resiz
     2,
     Bytes.from_hex("ff0000ff00ff00ff0000ffffffffffff") or Bytes.empty
   )
+  jpg_bytes = Bytes.from_hex(
+    "ffd8ffe000104a46494600010100000000000000ffdb0043000201010101010201010102020202020403020202020504040304060506060605060606070908060709070606080b08090a0a0a0a0a06080b0c0b0a0c090a0a0affdb004301020202020202050303050a0706070a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0affc00011080008000803011100021101031101ffc40014000100000000000000000000000000000007ffc40014100100000000000000000000000000000000ffc4001501010100000000000000000000000000000809ffc40014110100000000000000000000000000000000ffda000c03010002110311003f000f1dd481ffd9"
+  ) or
+    Bytes.empty
   net = Network.fake_scripted([
     (
       "GET",
@@ -1078,9 +1441,25 @@ test "canvas viewer API supports multi-tab navigation, inspect_at, clicks, resiz
           response: Http.Response(
             status: 200,
             headers: [("Content-Type", "text/html")],
-            body: "<html><head><title>Fake Site</title></head><body><h1 id=\"hero\">Hello World</h1><img src=\"/logo.png\" alt=\"Logo\" width=\"20\" height=\"20\"/><svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\"><circle cx=\"8\" cy=\"8\" r=\"6\" fill=\"#0284c7\"/></svg><a href=\"/two\">Go Two</a></body></html>"
+            body: "<html><head><title>Fake Site</title><link rel=\"stylesheet\" href=\"/app.css\"></head><body><h1 id=\"hero\">Hello World</h1><img src=\"/logo.png\" alt=\"Logo\" width=\"20\" height=\"20\"/><img src=\"/photo.jpg\" alt=\"Photo\" width=\"16\" height=\"16\"/><svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\"><circle cx=\"8\" cy=\"8\" r=\"6\" fill=\"#0284c7\"/></svg><a href=\"/two\">Go Two</a></body></html>"
               .bytes
           )
+        )
+      ]
+    ),
+    (
+      "GET",
+      "/app.css",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "text/css"), ("ETag", "\"app-1\"")],
+            body: "h1 { opacity: 0.75; }".bytes
+          )
+        ),
+        Network.Respond(
+          response: Http.Response(status: 304, headers: [("ETag", "\"app-1\"")], body: "".bytes)
         )
       ]
     ),
@@ -1091,8 +1470,21 @@ test "canvas viewer API supports multi-tab navigation, inspect_at, clicks, resiz
         Network.Respond(
           response: Http.Response(
             status: 200,
-            headers: [("Content-Type", "image/png")],
+            headers: [("Content-Type", "image/png"), ("ETag", "\"png-1\"")],
             body: logo_png
+          )
+        )
+      ]
+    ),
+    (
+      "GET",
+      "/photo.jpg",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "image/jpeg"), ("ETag", "\"jpg-1\"")],
+            body: jpg_bytes
           )
         )
       ]
@@ -1105,7 +1497,15 @@ test "canvas viewer API supports multi-tab navigation, inspect_at, clicks, resiz
           response: Http.Response(
             status: 200,
             headers: [("Content-Type", "text/html")],
-            body: "<html><head><title>Page Two</title></head><body><p>Arrived</p></body></html>"
+            body: "<html><head><title>Page Two</title><link rel=\"stylesheet\" href=\"/app.css\"></head><body><img src=\"/logo.png\" alt=\"Logo\"/><div style=\"height: 300px;\">Spacer</div><h2 id=\"bottom\">Bottom</h2></body></html>"
+              .bytes
+          )
+        ),
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "text/html")],
+            body: "<html><head><title>Page Two</title><link rel=\"stylesheet\" href=\"/app.css\"></head><body><p>Reloaded</p></body></html>"
               .bytes
           )
         )
@@ -1136,18 +1536,22 @@ test "canvas viewer API supports multi-tab navigation, inspect_at, clicks, resiz
   assert f_t2.tabs.size == 2
   assert f_t2.active_tab_id != f0.active_tab_id
   assert f_t2.network_stats.decoded_bytes > 0
-  assert f_t2.pending_images == 1
+  assert f_t2.pending_images == 2
+  assert f_t2.display_list.commands.contains?(Paint.PushOpacity(alpha: 0.75))
 
-  # Hydrate deferred PNG image via /api/load_images
+  # Hydrate deferred PNG + JPEG images via /api/load_images
   img_res = app.send(Api.post("/api/load_images"))
   assert img_res.status == 200
   assert Json.decode[ViewerFrame](img_res.text) is Ok(f_img)
   assert f_img.pending_images == 0
-  assert f_img.network_stats.image_count == 1
+  assert f_img.network_stats.image_count == 2
   has_draw_img = f_img.display_list.commands.any?(fn(c)
     c is Paint.DrawImage(x: _, y: _, w: _, h: _, img_w: 2, img_h: 2, rgba_b64: _, alt: _)
   end)
-  assert has_draw_img
+  has_draw_jpg = f_img.display_list.commands.any?(fn(c)
+    c is Paint.DrawImage(x: _, y: _, w: _, h: _, img_w: 8, img_h: 8, rgba_b64: _, alt: _)
+  end)
+  assert has_draw_img and has_draw_jpg
 
   # Inspect at the #hero heading
   h_hr = f_t2.display_list.commands.find(fn(c)
@@ -1177,7 +1581,7 @@ test "canvas viewer API supports multi-tab navigation, inspect_at, clicks, resiz
         w: _,
         h: _,
         radius: _
-      ) | Paint.PopClip | Paint.BoxShadow(
+      ) | Paint.PopClip | Paint.PushOpacity(alpha: _) | Paint.PopOpacity | Paint.BoxShadow(
         x: _,
         y: _,
         w: _,
@@ -1216,7 +1620,7 @@ test "canvas viewer API supports multi-tab navigation, inspect_at, clicks, resiz
   assert Json.decode[NodeInspectInfo](iat_res.text) is Ok(info)
   assert info.found? and info.tag == "h1" and info.id_attr == "hero"
 
-  # Click the link hit region on the display list in tab 2
+  # Click the link hit region to /two: hits SQLite HTTP cache for BOTH /app.css and /logo.png (cache_hits == 2, 0 pending images)!
   link_hr = f_t2.display_list.hit_regions.find(fn(hr) hr.label == "Go Two" end) or stop "link hr"
   clk_res = app.send(
     Api.post("/api/click").with_json(ClickInput(x: link_hr.x + 2.0, y: link_hr.y + 2.0))
@@ -1224,6 +1628,20 @@ test "canvas viewer API supports multi-tab navigation, inspect_at, clicks, resiz
   assert clk_res.status == 200
   assert Json.decode[ViewerFrame](clk_res.text) is Ok(f2)
   assert f2.title == "Page Two"
+  assert f2.network_stats.cache_hits == 2
+  assert f2.pending_images == 0
+
+  # Same-document #fragment jump scrolls to #bottom with 0 network calls!
+  frag_res = app.send(Api.post("/api/navigate").with_json(NavInput(url: "#bottom")))
+  assert frag_res.status == 200
+  assert Json.decode[ViewerFrame](frag_res.text) is Ok(f_frag)
+  assert f_frag.scroll_y >= 290.0
+
+  # Reload triggers conditional 304 Not Modified revalidation for /app.css
+  rel_res = app.send(Api.post("/api/reload").with_json(NavInput(url: "")))
+  assert rel_res.status == 200
+  assert Json.decode[ViewerFrame](rel_res.text) is Ok(f_rel)
+  assert f_rel.network_stats.cache_hits >= 1
 
   # Switch back to tab 1, then close tab 2
   sw_res = app.send(Api.post("/api/tabs/switch").with_json(TabIdInput(id: f0.active_tab_id)))

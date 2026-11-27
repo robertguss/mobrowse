@@ -67,21 +67,33 @@ fn max_f(a: Float, b: Float) : Float
   if a > b: a else: b
 end
 
-fn enclosing_link_href(doc: Dom.Document, node_id: Int) : Option((Int, Text))
-  var cur = Some(node_id)
-  while cur is Some(id)
-    if Dom.tag_of(doc, id) == Some("a")
-      if Dom.attr(doc, id, "href") is Some(href)
-        trimmed = href.trim
-        return Some((id, trimmed)) if not trimmed.empty?
-      end
-    end
-    cur = case doc.nodes.get(id)
-      Some(n): n.parent
+fn compute_node_links(doc: Dom.Document) : List(Option((Int, Text)))
+  var out = []
+  for n in doc.nodes
+    inherited = case n.parent
+      Some(pid): out.get(pid) or None
       None: None
     end
+    link_info = case n.kind
+      Dom.NodeElement(tag: tag, attrs: attrs) if tag == "a":
+        var found = None
+        for (ak, av) in attrs
+          if ak == "href"
+            tr = av.trim
+            if not tr.empty?
+              found = Some((n.id, tr))
+            end
+            break
+          end
+        end
+        if found is Some(_): found else: inherited
+      Dom.NodeDocument | Dom.NodeElement(tag: _, attrs: _) | Dom.NodeText(text: _) | Dom.NodeComment(
+        text: _
+      ): inherited
+    end
+    out = out.append(link_info)
   end
-  None
+  out
 end
 
 fn root_canvas_bg(doc: Dom.Document, styles: Style.StyleTree) : Text
@@ -167,25 +179,18 @@ fn paint_borders(bb: Layout.Rect, st: Style.ComputedStyle, cmds: List(PaintCmd))
   out
 end
 
-fn paint_box(
-  doc: Dom.Document,
+fn emit_box_self(
   styles: Style.StyleTree,
-  tree: Layout.LayoutTree,
-  box_id: Int,
-  cmds: List(PaintCmd),
-  hits: List(HitRegion)
+  node_links: List(Option((Int, Text))),
+  lb: Layout.LayoutBox
 ) : (List(PaintCmd), List(HitRegion))
-  lb = case tree.boxes.get(box_id)
-    Some(b): b
-    None: return (cmds, hits)
-  end
   st = Style.style_of(styles, lb.node_id)
   if st.visibility_hidden? or st.opacity <= 0.0
-    return (cmds, hits)
+    return ([], [])
   end
 
-  var out_cmds = cmds
-  var out_hits = hits
+  var out_cmds = []
+  var out_hits = []
   bb = lb.border_box
 
   case lb.kind
@@ -205,7 +210,7 @@ fn paint_box(
             underline?: st.underline?
           )
         )
-        if enclosing_link_href(doc, lb.node_id) is Some((aid, href))
+        if (node_links.get(lb.node_id) or None) is Some((aid, href))
           out_hits = out_hits.append(
             HitRegion(
               node_id: aid,
@@ -395,7 +400,7 @@ fn paint_box(
           )
         )
         None:
-          if enclosing_link_href(doc, lb.node_id) is Some((aid, href))
+          if (node_links.get(lb.node_id) or None) is Some((aid, href))
             out_hits = out_hits.append(
               HitRegion(
                 node_id: aid,
@@ -437,7 +442,7 @@ fn paint_box(
           )
         )
       end
-      if enclosing_link_href(doc, lb.node_id) is Some((aid, href))
+      if (node_links.get(lb.node_id) or None) is Some((aid, href))
         out_hits = out_hits.append(
           HitRegion(
             node_id: aid,
@@ -450,8 +455,8 @@ fn paint_box(
           )
         )
       end
-    Layout.BoxBlock | Layout.BoxInline | Layout.BoxFlex | Layout.BoxTable | Layout.BoxTableRow | Layout
-      .BoxTableCell:
+    Layout.BoxBlock | Layout.BoxInline | Layout.BoxFlex | Layout.BoxGrid | Layout.BoxTable | Layout
+      .BoxTableRow | Layout.BoxTableCell:
       if lb.node_id != 0 and bb.w > 0.0 and bb.h > 0.0
         if st.bg_color is Some(bg)
           out_cmds = out_cmds.append(
@@ -468,19 +473,133 @@ fn paint_box(
         out_cmds = paint_borders(bb, st, out_cmds)
       end
   end
+  (out_cmds, out_hits)
+end
 
-  for cid in lb.children
-    (next_cmds, next_hits) = paint_box(doc, styles, tree, cid, out_cmds, out_hits)
-    out_cmds = next_cmds
-    out_hits = next_hits
+fn paint_stacking_context(
+  styles: Style.StyleTree,
+  node_links: List(Option((Int, Text))),
+  tree: Layout.LayoutTree,
+  sc_box_id: Int
+) : (List(PaintCmd), List(HitRegion))
+  lb = case tree.boxes.get(sc_box_id)
+    Some(b): b
+    None: return ([], [])
   end
+  st = Style.style_of(styles, lb.node_id)
+  if st.visibility_hidden? or st.opacity <= 0.0
+    return ([], [])
+  end
+
+  (self_cmds, self_hits) = emit_box_self(styles, node_links, lb)
+
+  var neg_scs = []
+  var pos_scs = []
+  var norm_cmds = []
+  var norm_hits = []
+  var auto_cmds = []
+  var auto_hits = []
+
+  var work = []
+  var ci = lb.children.size - 1
+  while ci >= 0
+    if lb.children.get(ci) is Some(cid)
+      work = work.append((cid, false))
+    end
+    ci -= 1
+  end
+
+  while not work.empty?
+    (cid, in_pos_auto?) = work.last or (0, false)
+    work = work.take(work.size - 1)
+    cb = case tree.boxes.get(cid)
+      Some(b): b
+      None: continue
+    end
+    cst = Style.style_of(styles, cb.node_id)
+    if cst.visibility_hidden? or cst.opacity <= 0.0
+      continue
+    end
+    if cst.position != Css.PosStatic and cst.z_index is Some(z)
+      if z < 0
+        neg_scs = neg_scs.append((z, cid))
+      else
+        pos_scs = pos_scs.append((z, cid))
+      end
+    else
+      (c2, h2) = emit_box_self(styles, node_links, cb)
+      pos_auto? = in_pos_auto? or cst.position != Css.PosStatic
+      if pos_auto?
+        for c in c2
+          auto_cmds = auto_cmds.append(c)
+        end
+        for h in h2
+          auto_hits = auto_hits.append(h)
+        end
+      else
+        for c in c2
+          norm_cmds = norm_cmds.append(c)
+        end
+        for h in h2
+          norm_hits = norm_hits.append(h)
+        end
+      end
+      var gj = cb.children.size - 1
+      while gj >= 0
+        if cb.children.get(gj) is Some(gcid)
+          work = work.append((gcid, pos_auto?))
+        end
+        gj -= 1
+      end
+    end
+  end
+
+  var out_cmds = self_cmds
+  var out_hits = self_hits
+
+  neg_sorted = neg_scs.sort_by(fn(p) p.0 end)
+  for (_, child_sc) in neg_sorted
+    (nc, nh) = paint_stacking_context(styles, node_links, tree, child_sc)
+    for c in nc
+      out_cmds = out_cmds.append(c)
+    end
+    for h in nh
+      out_hits = out_hits.append(h)
+    end
+  end
+
+  for c in norm_cmds
+    out_cmds = out_cmds.append(c)
+  end
+  for h in norm_hits
+    out_hits = out_hits.append(h)
+  end
+  for c in auto_cmds
+    out_cmds = out_cmds.append(c)
+  end
+  for h in auto_hits
+    out_hits = out_hits.append(h)
+  end
+
+  pos_sorted = pos_scs.sort_by(fn(p) p.0 end)
+  for (_, child_sc) in pos_sorted
+    (nc, nh) = paint_stacking_context(styles, node_links, tree, child_sc)
+    for c in nc
+      out_cmds = out_cmds.append(c)
+    end
+    for h in nh
+      out_hits = out_hits.append(h)
+    end
+  end
+
   (out_cmds, out_hits)
 end
 
 ## Generates a `DisplayList` and clickable `HitRegion` list from `doc`, `styles`, and `layout`.
 fn paint(doc: Dom.Document, styles: Style.StyleTree, layout: Layout.LayoutTree) : DisplayList
   bg = root_canvas_bg(doc, styles)
-  (cmds, hits) = paint_box(doc, styles, layout, layout.root, [], [])
+  node_links = compute_node_links(doc)
+  (cmds, hits) = paint_stacking_context(styles, node_links, layout, layout.root)
   DisplayList(
     width: layout.viewport_w,
     height: layout.content_height,
@@ -611,6 +730,8 @@ fn render_plain_node(doc: Dom.Document, styles: Style.StyleTree, node_id: Int, p
       is_blk = block_break_tag?(tag) or
         st.display == Style.DisplayBlock or
         st.display == Style.DisplayFlex or
+        st.display == Style.DisplayGrid or
+        st.display == Style.DisplayInlineGrid or
         st.display == Style.DisplayTable or
         st.display == Style.DisplayTableRow or
         st.display == Style.DisplayListItem
@@ -678,4 +799,52 @@ test "paint emits display list, clickable link hit regions, SVG, and plain text"
   assert plain.contains?("Welcome") and
     plain.contains?("Continue") and
     not plain.contains?("Secret")
+end
+
+test "z-index stacking order governs both PaintCmd draw order and HitRegion hit testing"
+  d0 = Dom.empty()
+  (d1, html_id) = Dom.add_element(d0, d0.root, "html", [])
+  (d2, body_id) = Dom.add_element(d1, html_id, "body", [])
+  (d3, high_id) = Dom.add_element(d2, body_id, "div", [("id", "high")])
+  (d4, a_high) = Dom.add_element(d3, high_id, "a", [("href", "/high")])
+  (d5, _) = Dom.add_text(d4, a_high, "TopLayer")
+  (d6, low_id) = Dom.add_element(d5, body_id, "div", [("id", "low")])
+  (d7, a_low) = Dom.add_element(d6, low_id, "a", [("href", "/low")])
+  (d8, _) = Dom.add_text(d7, a_low, "BackLayer")
+  (d9, neg_id) = Dom.add_element(d8, body_id, "div", [("id", "neg")])
+  (d10, _) = Dom.add_text(d9, neg_id, "Behind")
+
+  sheet = Css.parse_stylesheet(
+    """
+    body { margin: 0; }
+    #high { position: fixed; top: 10px; left: 10px; width: 120px; height: 40px; background: #1f3a33; z-index: 50; }
+    #low { position: fixed; top: 10px; left: 10px; width: 120px; height: 40px; background: #b85c2b; z-index: 10; }
+    #neg { position: fixed; top: 10px; left: 10px; width: 120px; height: 40px; background: #e2ddd2; z-index: -1; }
+    """
+  )
+  st = Style.compute_styles(d10, [sheet])
+  tree = Layout.compute_layout(d10, st, 800.0, 600.0)
+  dl = paint(d10, st, tree)
+
+  # Hit testing at (20, 20) must hit /high (z-index 50) even though #low (z-index 10) came later in DOM!
+  assert hit_test(dl, 20.0, 20.0).map(fn(h) h.kind end) == Some(HitLink(href: "/high"))
+
+  # Paint commands must draw #e2ddd2 (z:-1) before #b85c2b (z:10) before #1f3a33 (z:50)
+  rect_colors = dl.commands.filter_map(fn(cmd)
+    case cmd
+      FillRect(x: _, y: _, w: _, h: _, color: c, radius: _): Some(c)
+      StrokeRect(x: _, y: _, w: _, h: _, color: _, line_width: _, radius: _) | DrawText(
+        x: _,
+        y: _,
+        text: _,
+        color: _,
+        font_size: _,
+        bold?: _,
+        italic?: _,
+        monospace?: _,
+        underline?: _
+      ) | DrawLine(x1: _, y1: _, x2: _, y2: _, color: _, line_width: _): None
+    end
+  end)
+  assert rect_colors == ["#e2ddd2", "#b85c2b", "#1f3a33"]
 end

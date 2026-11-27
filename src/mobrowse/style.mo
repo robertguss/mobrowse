@@ -9,9 +9,12 @@ BoxSizing(..),
 Edges(..),
 ComputedStyle(..),
 StyleTree(..),
+DocSummary(..),
 zero_edges,
 default_style,
 ua_stylesheet,
+analyze_doc,
+compute_styles_with_summary,
 compute_styles,
 style_of
 use Mobrowse.Css
@@ -24,6 +27,8 @@ enum Display
   DisplayInline
   DisplayInlineBlock
   DisplayFlex
+  DisplayGrid
+  DisplayInlineGrid
   DisplayTable
   DisplayTableRow
   DisplayTableCell
@@ -103,17 +108,41 @@ struct ComputedStyle
   justify_content: JustifyContent
   align_items: AlignItems
   gap: Float
+  row_gap: Float
+  column_gap: Float
   flex_grow: Float
   flex_shrink: Float
+  grid_template_columns: List(Css.GridTrack)
+  grid_template_rows: List(Css.GridTrack)
+  grid_column: Css.GridPlacement
+  grid_row: Css.GridPlacement
+  position: Css.Position
+  top: Option(Css.Length)
+  right: Option(Css.Length)
+  bottom: Option(Css.Length)
+  left: Option(Css.Length)
+  z_index: Option(Int)
   opacity: Float
   white_space_pre?: Bool
   visibility_hidden?: Bool
+  custom_props: Map(Text, Text)
 end
 
 ## Parallel list of computed styles indexed by `Dom.Node.id`.
 struct StyleTree
   styles: List(ComputedStyle)
   rule_count: Int
+end
+
+## Precomputed DOM summary and node-level tag/class/id arrays used to prune CSS rules and fast-match selectors.
+struct DocSummary
+  present_tags: Set(Text)
+  present_classes: Set(Text)
+  present_ids: Set(Text)
+  present_attrs: Set(Text)
+  node_tags: List(Option(Text))
+  node_classes: List(List(Text))
+  node_ids: List(Option(Text))
 end
 
 struct IndexedRule
@@ -123,13 +152,19 @@ struct IndexedRule
   declarations: List(Css.Declaration)
   req_anc_classes: List(Text)
   req_anc_tags: List(Text)
+  has_custom?: Bool
+  has_important?: Bool
 end
 
 struct RuleIndex
   by_id: Map(Text, List(IndexedRule))
   by_class: Map(Text, List(IndexedRule))
   by_tag: Map(Text, List(IndexedRule))
+  by_attr: Map(Text, List(IndexedRule))
   universal: List(IndexedRule)
+  used_anc_classes: Set(Text)
+  used_anc_tags: Set(Text)
+  not_cache: Map(Text, List(Css.ComplexSelector))
   total: Int
 end
 
@@ -167,16 +202,31 @@ fn default_style() : ComputedStyle
     justify_content: JustifyStart,
     align_items: AlignStretch,
     gap: 0.0,
+    row_gap: 0.0,
+    column_gap: 0.0,
     flex_grow: 0.0,
     flex_shrink: 1.0,
+    grid_template_columns: [],
+    grid_template_rows: [],
+    grid_column: Css.default_grid_placement(),
+    grid_row: Css.default_grid_placement(),
+    position: Css.PosStatic,
+    top: None,
+    right: None,
+    bottom: None,
+    left: None,
+    z_index: None,
     opacity: 1.0,
     white_space_pre?: false,
-    visibility_hidden?: false
+    visibility_hidden?: false,
+    custom_props: {}
   )
 end
 
+base_default_style = default_style()
+
 fn inherit_from(parent: ComputedStyle) : ComputedStyle
-  var st = default_style()
+  var st = base_default_style
   st.color = parent.color
   st.font_size = parent.font_size
   st.line_height = parent.line_height
@@ -187,48 +237,160 @@ fn inherit_from(parent: ComputedStyle) : ComputedStyle
   st.text_align = parent.text_align
   st.white_space_pre? = parent.white_space_pre?
   st.visibility_hidden? = parent.visibility_hidden?
+  st.custom_props = parent.custom_props
   st
+end
+
+fn ua_tag_sel(tag: Text) : Css.ComplexSelector
+  Css.ComplexSelector(
+    parts: [
+      (
+        None,
+        Css.SimpleSelector(
+          tag: Some(tag),
+          id: None,
+          classes: [],
+          attrs: [],
+          pseudos: [],
+          pseudo_element?: false
+        )
+      )
+    ],
+    specificity: (0, 0, 1)
+  )
+end
+
+fn ua_rule(sels: List(Css.ComplexSelector), props: List((Text, Text))) : Css.Rule
+  decls = props.map(fn(kv) Css.Declaration(property: kv.0, value: kv.1, important?: false) end)
+  Css.Rule(selectors: sels, declarations: decls)
+end
+
+fn ua_tags_rule(tags: List(Text), props: List((Text, Text))) : Css.Rule
+  ua_rule(tags.map(ua_tag_sel), props)
 end
 
 ## Built-in User-Agent stylesheet providing standard HTML element layout and typography defaults.
 fn ua_stylesheet() : Css.Stylesheet
-  ua_css = """
-    html, body, div, section, article, main, header, footer, nav, aside,
-    p, blockquote, figure, figcaption, form, fieldset, dl, dt, dd,
-    h1, h2, h3, h4, h5, h6, ul, ol, pre, hr, address, center { display: block; }
-    head, script, style, meta, link, title, noscript, template, [hidden] { display: none; }
-    body { margin: 8px; color: #111827; font-size: 16px; line-height: 1.45; }
-    h1 { font-size: 30px; font-weight: bold; margin: 14px 0 10px 0; }
-    h2 { font-size: 24px; font-weight: bold; margin: 12px 0 8px 0; }
-    h3 { font-size: 19px; font-weight: bold; margin: 10px 0 6px 0; }
-    h4, h5, h6 { font-size: 16px; font-weight: bold; margin: 8px 0 4px 0; }
-    p { margin: 8px 0; }
-    a { color: #0b57d0; text-decoration: underline; }
-    strong, b { font-weight: bold; }
-    em, i { font-style: italic; }
-    code, pre, kbd, samp, tt { font-family: monospace; }
-    pre { white-space: pre; background-color: #f3f4f6; padding: 10px; border-radius: 6px; margin: 10px 0; }
-    code { background-color: #f3f4f6; padding: 1px 4px; border-radius: 3px; }
-    blockquote { margin: 10px 0 10px 18px; padding: 4px 0 4px 12px; border-left: 3px solid #cbd5e1; color: #475569; }
-    ul, ol { margin: 8px 0; padding-left: 24px; }
-    li { display: list-item; margin: 3px 0; }
-    hr { border-top: 1px solid #d1d5db; margin: 12px 0; }
-    table { display: table; }
-    tr { display: table-row; }
-    td, th { display: table-cell; padding: 2px 4px; }
-    th { font-weight: bold; }
-    button, input, textarea, select { display: inline-block; font-size: 14px; }
-    center { text-align: center; }
-    """
-  Css.parse_stylesheet(ua_css)
-end
-
-fn add_to_bucket(m: Map(Text, List(IndexedRule)), key: Text, item: IndexedRule) : Map(
-  Text,
-  List(IndexedRule)
-)
-  prev = m.get(key) or []
-  m.set(key, prev.append(item))
+  hidden_sel = Css.ComplexSelector(
+    parts: [
+      (
+        None,
+        Css.SimpleSelector(
+          tag: None,
+          id: None,
+          classes: [],
+          attrs: [Css.AttrSelector(name: "hidden", op: Css.AttrExists, value: "")],
+          pseudos: [],
+          pseudo_element?: false
+        )
+      )
+    ],
+    specificity: (0, 1, 0)
+  )
+  hide_tags = ["head", "script", "style", "meta", "link", "title", "noscript", "template"].map(
+    ua_tag_sel
+  ).append(hidden_sel)
+  Css.Stylesheet(
+    rules: [
+      ua_tags_rule(
+        [
+          "html",
+          "body",
+          "div",
+          "section",
+          "article",
+          "main",
+          "header",
+          "footer",
+          "nav",
+          "aside",
+          "p",
+          "blockquote",
+          "figure",
+          "figcaption",
+          "form",
+          "fieldset",
+          "dl",
+          "dt",
+          "dd",
+          "h1",
+          "h2",
+          "h3",
+          "h4",
+          "h5",
+          "h6",
+          "ul",
+          "ol",
+          "pre",
+          "hr",
+          "address",
+          "center"
+        ],
+        [("display", "block")]
+      ),
+      ua_rule(hide_tags, [("display", "none")]),
+      ua_tags_rule(
+        ["body"],
+        [("margin", "8px"), ("color", "#111827"), ("font-size", "16px"), ("line-height", "1.45")]
+      ),
+      ua_tags_rule(
+        ["h1"],
+        [("font-size", "30px"), ("font-weight", "bold"), ("margin", "14px 0 10px 0")]
+      ),
+      ua_tags_rule(
+        ["h2"],
+        [("font-size", "24px"), ("font-weight", "bold"), ("margin", "12px 0 8px 0")]
+      ),
+      ua_tags_rule(
+        ["h3"],
+        [("font-size", "19px"), ("font-weight", "bold"), ("margin", "10px 0 6px 0")]
+      ),
+      ua_tags_rule(
+        ["h4", "h5", "h6"],
+        [("font-size", "16px"), ("font-weight", "bold"), ("margin", "8px 0 4px 0")]
+      ),
+      ua_tags_rule(["p"], [("margin", "8px 0")]),
+      ua_tags_rule(["a"], [("color", "#0b57d0"), ("text-decoration", "underline")]),
+      ua_tags_rule(["strong", "b"], [("font-weight", "bold")]),
+      ua_tags_rule(["em", "i"], [("font-style", "italic")]),
+      ua_tags_rule(["code", "pre", "kbd", "samp", "tt"], [("font-family", "monospace")]),
+      ua_tags_rule(
+        ["pre"],
+        [
+          ("white-space", "pre"),
+          ("background-color", "#f3f4f6"),
+          ("padding", "10px"),
+          ("border-radius", "6px"),
+          ("margin", "10px 0")
+        ]
+      ),
+      ua_tags_rule(
+        ["code"],
+        [("background-color", "#f3f4f6"), ("padding", "1px 4px"), ("border-radius", "3px")]
+      ),
+      ua_tags_rule(
+        ["blockquote"],
+        [
+          ("margin", "10px 0 10px 18px"),
+          ("padding", "4px 0 4px 12px"),
+          ("border-left", "3px solid #cbd5e1"),
+          ("color", "#475569")
+        ]
+      ),
+      ua_tags_rule(["ul", "ol"], [("margin", "8px 0"), ("padding-left", "24px")]),
+      ua_tags_rule(["li"], [("display", "list-item"), ("margin", "3px 0")]),
+      ua_tags_rule(["hr"], [("border-top", "1px solid #d1d5db"), ("margin", "12px 0")]),
+      ua_tags_rule(["table"], [("display", "table")]),
+      ua_tags_rule(["tr"], [("display", "table-row")]),
+      ua_tags_rule(["td", "th"], [("display", "table-cell"), ("padding", "2px 4px")]),
+      ua_tags_rule(["th"], [("font-weight", "bold")]),
+      ua_tags_rule(
+        ["button", "input", "textarea", "select"],
+        [("display", "inline-block"), ("font-size", "14px")]
+      ),
+      ua_tags_rule(["center"], [("text-align", "center")])
+    ]
+  )
 end
 
 fn supported_pseudo?(p: Text) : Bool
@@ -242,7 +404,8 @@ fn selector_possible?(
   sel: Css.ComplexSelector,
   present_tags: Set(Text),
   present_classes: Set(Text),
-  present_ids: Set(Text)
+  present_ids: Set(Text),
+  present_attrs: Set(Text)
 ) : Bool
   for (_, s) in sel.parts
     return false if s.pseudo_element?
@@ -259,6 +422,9 @@ fn selector_possible?(
     end
     for cls in s.classes
       return false if not present_classes.has?(cls)
+    end
+    for a in s.attrs
+      return false if not present_attrs.has?(a.name)
     end
   end
   true
@@ -311,16 +477,33 @@ fn build_rule_index(
   sheets: List((Int, Css.Stylesheet)),
   present_tags: Set(Text),
   present_classes: Set(Text),
-  present_ids: Set(Text)
+  present_ids: Set(Text),
+  present_attrs: Set(Text)
 ) : RuleIndex
   var by_id = {}
   var by_class = {}
   var by_tag = {}
+  var by_attr = {}
   var universal = []
+  var used_anc_classes = Set.empty
+  var used_anc_tags = Set.empty
+  var not_cache = {}
   var order = 0
   var total = 0
   for (origin, sheet) in sheets
     for rule in sheet.rules
+      continue if rule.declarations.empty?
+      var r_custom? = false
+      var r_imp? = false
+      for d in rule.declarations
+        if d.property.starts_with?("--")
+          r_custom? = true
+        end
+        if d.important?
+          r_imp? = true
+        end
+        break if r_custom? and r_imp?
+      end
       for sel in rule.selectors
         continue if sel.parts.empty?
         (_, last_simple) = case sel.parts.last
@@ -329,34 +512,87 @@ fn build_rule_index(
         end
         continue if last_simple.pseudo_element?
         total += 1
-        continue if not selector_possible?(sel, present_tags, present_classes, present_ids)
+        continue if not selector_possible?(
+          sel,
+          present_tags,
+          present_classes,
+          present_ids,
+          present_attrs
+        )
         (req_cls, req_tags) = ancestor_requirements(sel.parts)
+        for rc in req_cls
+          if not used_anc_classes.has?(rc)
+            used_anc_classes = used_anc_classes.add(rc)
+          end
+        end
+        for rt in req_tags
+          if not used_anc_tags.has?(rt)
+            used_anc_tags = used_anc_tags.add(rt)
+          end
+        end
+        for (_, sp) in sel.parts
+          for p in sp.pseudos
+            if p.starts_with?("not(") and p.ends_with?(")") and not not_cache.has?(p)
+              pbs = p.bytes
+              inner = (pbs.slice(4, pbs.size - 1).decode_utf8 or "").trim
+              not_cache = not_cache.set(p, Css.parse_selector_list(inner))
+            end
+          end
+        end
         entry = IndexedRule(
           origin: origin,
           order: order,
           selector: sel,
           declarations: rule.declarations,
           req_anc_classes: req_cls,
-          req_anc_tags: req_tags
+          req_anc_tags: req_tags,
+          has_custom?: r_custom?,
+          has_important?: r_imp?
         )
         order += 1
         case last_simple.id
-          Some(id_name): by_id = add_to_bucket(by_id, id_name, entry)
+          Some(id_name): by_id = by_id.update(id_name, [], fn(prev) prev.append(entry) end)
           None:
             case last_simple.classes.first
-              Some(cls_name): by_class = add_to_bucket(by_class, cls_name, entry)
+              Some(cls_name): by_class = by_class.update(
+                cls_name,
+                [],
+                fn(prev) prev.append(entry) end
+              )
               None:
                 case last_simple.tag
-                  Some(tag_name) if tag_name != "*": by_tag = add_to_bucket(by_tag, tag_name, entry)
-                  Some(_): universal = universal.append(entry)
-                  None: universal = universal.append(entry)
+                  Some(tag_name) if tag_name != "*": by_tag = by_tag.update(
+                    tag_name,
+                    [],
+                    fn(prev) prev.append(entry) end
+                  )
+                  Some(_) | None:
+                    case last_simple.attrs.first
+                      Some(a): by_attr = by_attr.update(a.name, [], fn(prev) prev.append(entry) end)
+                      None:
+                        if last_simple.pseudos.contains?("root")
+                          by_tag = by_tag.update("html", [], fn(prev) prev.append(entry) end)
+                        else
+                          universal = universal.append(entry)
+                        end
+                    end
                 end
             end
         end
       end
     end
   end
-  RuleIndex(by_id: by_id, by_class: by_class, by_tag: by_tag, universal: universal, total: total)
+  RuleIndex(
+    by_id: by_id,
+    by_class: by_class,
+    by_tag: by_tag,
+    by_attr: by_attr,
+    universal: universal,
+    used_anc_classes: used_anc_classes,
+    used_anc_tags: used_anc_tags,
+    not_cache: not_cache,
+    total: total
+  )
 end
 
 fn max_f(a: Float, b: Float) : Float
@@ -374,6 +610,7 @@ fn resolve_px(len: Css.Length, font_size: Float) : Option(Float)
     Css.LenRem(v): Some(v * 16.0)
     Css.LenPercent(_): None
     Css.LenAuto: None
+    Css.LenCalc(expr): Css.eval_calc(expr, None, font_size)
   end
 end
 
@@ -384,8 +621,118 @@ fn parse_px_or_zero(tok: Text, font_size: Float) : Float
   end
 end
 
+fn slice_text(bs: Bytes, from: Int, to: Int) : Text
+  return "" if to <= from
+  bs.slice(from, to).decode_utf8 or ""
+end
+
+fn split_first_top_comma(raw: Text) : (Text, Option(Text))
+  bs = raw.bytes
+  n = bs.size
+  var i = 0
+  var paren_depth = 0
+  var quote = 0
+  while i < n
+    b = (bs.get(i) or 0).to_int
+    if quote != 0
+      if b == 92 and i + 1 < n
+        i += 2
+        continue
+      end
+      if b == quote
+        quote = 0
+      end
+    else if b == 34 or b == 39
+      quote = b
+    else if b == 40
+      paren_depth += 1
+    else if b == 41 and paren_depth > 0
+      paren_depth -= 1
+    else if b == 44 and paren_depth == 0
+      left = slice_text(bs, 0, i).trim
+      right = slice_text(bs, i + 1, n).trim
+      return (left, Some(right))
+    end
+    i += 1
+  end
+  (raw.trim, None)
+end
+
+fn resolve_vars(raw: Text, props: Map(Text, Text), visited: Set(Text), depth: Int) : Option(Text)
+  return Some(raw) if not raw.contains?("var(") and not raw.contains?("VAR(")
+  return None if depth > 16
+  bs = raw.bytes
+  n = bs.size
+  var parts = []
+  var last = 0
+  var i = 0
+  while i + 4 <= n
+    b0 = (bs.get(i) or 0).to_int
+    if (b0 == 118 or b0 == 86) and slice_text(bs, i, i + 4).ascii_lowercase == "var("
+      if i > last
+        parts = parts.append(slice_text(bs, last, i))
+      end
+      var j = i + 4
+      var pdepth = 1
+      var quote = 0
+      while j < n and pdepth > 0
+        c = (bs.get(j) or 0).to_int
+        if quote != 0
+          if c == 92 and j + 1 < n
+            j += 2
+            continue
+          end
+          if c == quote
+            quote = 0
+          end
+        else if c == 34 or c == 39
+          quote = c
+        else if c == 40
+          pdepth += 1
+        else if c == 41
+          pdepth -= 1
+          break if pdepth == 0
+        end
+        j += 1
+      end
+      return None if pdepth != 0
+      inner = slice_text(bs, i + 4, j)
+      (name, fb_opt) = split_first_top_comma(inner)
+      return None if not name.starts_with?("--")
+
+      var resolved_opt = None
+      if not visited.has?(name)
+        if props.get(name) is Some(prop_val)
+          pt = prop_val.trim
+          if not pt.empty? and pt.ascii_lowercase != "initial"
+            resolved_opt = resolve_vars(pt, props, visited.add(name), depth + 1)
+          end
+        end
+      end
+      final_piece = case resolved_opt
+        Some(v): v
+        None:
+          case fb_opt
+            Some(fb): try resolve_vars(fb, props, visited, depth + 1)
+            None: return None
+          end
+      end
+      parts = parts.append(final_piece)
+      i = j + 1
+      last = i
+    else
+      i += 1
+    end
+  end
+  return Some(raw) if last == 0
+  if last < n
+    parts = parts.append(slice_text(bs, last, n))
+  end
+  Some(parts.join(""))
+end
+
 fn parse_edge_box(val: Text, font_size: Float) : (Edges, Bool, Bool)
-  ws = val.words
+  ws = Css.split_ws_top_level(val)
   if ws.size == 1
     w0 = (ws.get(0) or "0").ascii_lowercase
     if w0 == "auto"
@@ -428,7 +775,7 @@ end
 fn parse_border_shorthand(val: Text, font_size: Float) : (Float, Option(Css.Color))
   var bw = 0.0
   var bc = None
-  for tok in val.words
+  for tok in Css.split_ws_top_level(val)
     low = tok.ascii_lowercase
     if low == "none" or low == "0"
       return (0.0, bc)
@@ -455,64 +802,48 @@ fn parse_border_shorthand(val: Text, font_size: Float) : (Float, Option(Css.Colo
   (bw, bc)
 end
 
-fn apply_declaration(st: ComputedStyle, parent: ComputedStyle, decl: Css.Declaration) : ComputedStyle
-  case decl.property
-    "display":
-      low = decl.value.trim.ascii_lowercase
-      var out = st
-      out.display = case low
-        "block": DisplayBlock
-        "inline": DisplayInline
-        "inline-block": DisplayInlineBlock
-        "flex" | "inline-flex": DisplayFlex
-        "table": DisplayTable
-        "table-row": DisplayTableRow
-        "table-cell": DisplayTableCell
-        "list-item": DisplayListItem
-        "none": DisplayNone
-        _: out.display
+fn parse_inset_len(tok: Text) : Option(Option(Css.Length))
+  low = tok.trim.ascii_lowercase
+  return Some(None) if low == "auto"
+  case Css.parse_length(low)
+    Some(l): Some(Some(l))
+    None: None
+  end
+end
+
+fn update_grid_line_start(cur: Css.GridPlacement, val: Text) : Css.GridPlacement
+  case Css.parse_grid_placement(val)
+    Some(gp):
+      var out = cur
+      out.start = gp.start
+      if gp.start is None and gp.span > 1
+        out.span = gp.span
       end
       out
-    "color":
-      val = decl.value.trim
-      low = val.ascii_lowercase
-      var out = st
-      if low == "inherit"
-        out.color = parent.color
-      else if Css.parse_color(val) is Some(c)
-        out.color = c
+    None: cur
+  end
+end
+
+fn update_grid_line_end(cur: Css.GridPlacement, val: Text) : Css.GridPlacement
+  case Css.parse_grid_placement(val)
+    Some(gp):
+      var out = cur
+      out.end_line = gp.start
+      if gp.span > 1
+        out.span = gp.span
+      else if out.start is Some(s) and gp.start is Some(e) and s > 0 and e > s
+        out.span = e - s
       end
       out
-    "background-color":
-      val = decl.value.trim
-      low = val.ascii_lowercase
-      var out = st
-      if low == "inherit"
-        out.bg_color = parent.bg_color
-      else if Css.parse_color(val) is Some(c)
-        out.bg_color = if c.a == 0: None else: Some(c)
-      end
-      out
-    "background":
-      val = decl.value.trim
-      low = val.ascii_lowercase
-      var out = st
-      if low == "none" or low == "transparent"
-        out.bg_color = None
-      else if Css.parse_color(val) is Some(c)
-        out.bg_color = if c.a == 0: None else: Some(c)
-      else
-        for tok in val.words
-          if Css.parse_color(tok) is Some(c)
-            out.bg_color = if c.a == 0: None else: Some(c)
-            break
-          end
-        end
-      end
-      out
+    None: cur
+  end
+end
+
+fn apply_typography_decl(st: ComputedStyle, parent: ComputedStyle, val: Text, prop: Text) : ComputedStyle
+  var out = st
+  case prop
     "font-size":
-      low = decl.value.trim.ascii_lowercase
-      var out = st
+      low = val.ascii_lowercase
       if low == "inherit"
         out.font_size = parent.font_size
       else
@@ -525,6 +856,10 @@ fn apply_declaration(st: ComputedStyle, parent: ComputedStyle, decl: Css.Declara
           _:
             case Css.parse_length(low)
               Some(Css.LenPercent(p)): out.font_size = max_f(parent.font_size * p / 100.0, 8.0)
+              Some(Css.LenCalc(expr)):
+                if Css.eval_calc(expr, Some(parent.font_size), parent.font_size) is Some(px)
+                  out.font_size = max_f(px, 8.0)
+                end
               Some(len): out.font_size = max_f(
                 resolve_px(len, parent.font_size) or out.font_size,
                 8.0
@@ -533,10 +868,8 @@ fn apply_declaration(st: ComputedStyle, parent: ComputedStyle, decl: Css.Declara
             end
         end
       end
-      out
     "line-height":
-      low = decl.value.trim.ascii_lowercase
-      var out = st
+      low = val.ascii_lowercase
       if low == "inherit"
         out.line_height = parent.line_height
       else if low == "normal"
@@ -544,13 +877,24 @@ fn apply_declaration(st: ComputedStyle, parent: ComputedStyle, decl: Css.Declara
       else if Css.parse_float_lenient(low) is Some(mult)
         out.line_height = max_f(mult, 0.9)
       else if Css.parse_length(low) is Some(len)
-        px = resolve_px(len, out.font_size) or (out.font_size * 1.4)
-        out.line_height = max_f(px / max_f(out.font_size, 1.0), 0.9)
+        has_len_unit? = low.contains?("px") or
+          low.contains?("rem") or
+          low.contains?("em") or
+          low.contains?("%") or
+          low.contains?("pt")
+        case len
+          Css.LenCalc(expr) if not has_len_unit?:
+            if Css.eval_calc(expr, None, out.font_size) is Some(mult)
+              out.line_height = max_f(mult, 0.9)
+            end
+          Css.LenCalc(_) | Css.LenPx(_) | Css.LenEm(_) | Css.LenRem(_) | Css.LenPercent(_) | Css
+            .LenAuto:
+            px = resolve_px(len, out.font_size) or (out.font_size * 1.4)
+            out.line_height = max_f(px / max_f(out.font_size, 1.0), 0.9)
+        end
       end
-      out
     "font-weight":
-      low = decl.value.trim.ascii_lowercase
-      var out = st
+      low = val.ascii_lowercase
       if low == "bold" or low == "bolder"
         out.bold? = true
       else if low == "normal" or low == "lighter"
@@ -558,31 +902,23 @@ fn apply_declaration(st: ComputedStyle, parent: ComputedStyle, decl: Css.Declara
       else if Css.parse_float_lenient(low) is Some(w)
         out.bold? = w >= 600.0
       end
-      out
     "font-style":
-      low = decl.value.trim.ascii_lowercase
-      var out = st
+      low = val.ascii_lowercase
       out.italic? = low == "italic" or low == "oblique"
-      out
     "font-family":
-      low = decl.value.trim.ascii_lowercase
-      var out = st
+      low = val.ascii_lowercase
       out.monospace? = low.contains?("mono") or
         low.contains?("courier") or
         low.contains?("consolas")
-      out
     "text-decoration" | "text-decoration-line":
-      low = decl.value.trim.ascii_lowercase
-      var out = st
+      low = val.ascii_lowercase
       if low.contains?("underline")
         out.underline? = true
       else if low == "none"
         out.underline? = false
       end
-      out
     "text-align":
-      low = decl.value.trim.ascii_lowercase
-      var out = st
+      low = val.ascii_lowercase
       if low == "inherit"
         out.text_align = parent.text_align
       else
@@ -593,269 +929,793 @@ fn apply_declaration(st: ComputedStyle, parent: ComputedStyle, decl: Css.Declara
           _: out.text_align
         end
       end
-      out
-    "box-sizing":
-      low = decl.value.trim.ascii_lowercase
-      var out = st
-      out.box_sizing = if low == "border-box": BorderBox else: ContentBox
-      out
+    _: Unit
+  end
+  out
+end
+
+fn apply_spacing_border_decl(st: ComputedStyle, val: Text, prop: Text) : ComputedStyle
+  var out = st
+  case prop
     "margin":
-      val = decl.value.trim
-      var out = st
       (m, la, ra) = parse_edge_box(val, out.font_size)
       out.margin = m
       out.margin_left_auto? = la
       out.margin_right_auto? = ra
-      out
-    "margin-top":
-      var out = st
-      out.margin.top = parse_px_or_zero(decl.value.trim, out.font_size)
-      out
-    "margin-right":
-      val = decl.value.trim
+    "margin-top" | "margin-block-start": out.margin.top = parse_px_or_zero(val, out.font_size)
+    "margin-right" | "margin-inline-end":
       low = val.ascii_lowercase
-      var out = st
       if low == "auto"
         out.margin_right_auto? = true
       else
         out.margin_right_auto? = false
         out.margin.right = parse_px_or_zero(val, out.font_size)
       end
-      out
-    "margin-bottom":
-      var out = st
-      out.margin.bottom = parse_px_or_zero(decl.value.trim, out.font_size)
-      out
-    "margin-left":
-      val = decl.value.trim
+    "margin-bottom" | "margin-block-end": out.margin.bottom = parse_px_or_zero(val, out.font_size)
+    "margin-left" | "margin-inline-start":
       low = val.ascii_lowercase
-      var out = st
       if low == "auto"
         out.margin_left_auto? = true
       else
         out.margin_left_auto? = false
         out.margin.left = parse_px_or_zero(val, out.font_size)
       end
-      out
+    "margin-inline":
+      ws = Css.split_ws_top_level(val)
+      if ws.size == 1
+        w0 = (ws.get(0) or "0").ascii_lowercase
+        if w0 == "auto"
+          out.margin_left_auto? = true
+          out.margin_right_auto? = true
+        else
+          px = parse_px_or_zero(w0, out.font_size)
+          out.margin_left_auto? = false
+          out.margin_right_auto? = false
+          out.margin.left = px
+          out.margin.right = px
+        end
+      else if ws.size >= 2
+        w0 = (ws.get(0) or "0").ascii_lowercase
+        w1 = (ws.get(1) or "0").ascii_lowercase
+        out.margin_left_auto? = w0 == "auto"
+        out.margin.left = if w0 == "auto": 0.0 else: parse_px_or_zero(w0, out.font_size)
+        out.margin_right_auto? = w1 == "auto"
+        out.margin.right = if w1 == "auto": 0.0 else: parse_px_or_zero(w1, out.font_size)
+      end
+    "margin-block":
+      ws = Css.split_ws_top_level(val)
+      if ws.size == 1
+        px = parse_px_or_zero(ws.get(0) or "0", out.font_size)
+        out.margin.top = px
+        out.margin.bottom = px
+      else if ws.size >= 2
+        out.margin.top = parse_px_or_zero(ws.get(0) or "0", out.font_size)
+        out.margin.bottom = parse_px_or_zero(ws.get(1) or "0", out.font_size)
+      end
     "padding":
-      var out = st
-      (p, _, _) = parse_edge_box(decl.value.trim, out.font_size)
+      (p, _, _) = parse_edge_box(val, out.font_size)
       out.padding = p
-      out
-    "padding-top":
-      var out = st
-      out.padding.top = parse_px_or_zero(decl.value.trim, out.font_size)
-      out
-    "padding-right":
-      var out = st
-      out.padding.right = parse_px_or_zero(decl.value.trim, out.font_size)
-      out
-    "padding-bottom":
-      var out = st
-      out.padding.bottom = parse_px_or_zero(decl.value.trim, out.font_size)
-      out
-    "padding-left":
-      var out = st
-      out.padding.left = parse_px_or_zero(decl.value.trim, out.font_size)
-      out
+    "padding-top" | "padding-block-start": out.padding.top = parse_px_or_zero(val, out.font_size)
+    "padding-right" | "padding-inline-end": out.padding.right = parse_px_or_zero(val, out.font_size)
+    "padding-bottom" | "padding-block-end": out.padding.bottom = parse_px_or_zero(
+      val,
+      out.font_size
+    )
+    "padding-left" | "padding-inline-start": out.padding.left = parse_px_or_zero(val, out.font_size)
+    "padding-inline":
+      ws = Css.split_ws_top_level(val)
+      if ws.size == 1
+        px = parse_px_or_zero(ws.get(0) or "0", out.font_size)
+        out.padding.left = px
+        out.padding.right = px
+      else if ws.size >= 2
+        out.padding.left = parse_px_or_zero(ws.get(0) or "0", out.font_size)
+        out.padding.right = parse_px_or_zero(ws.get(1) or "0", out.font_size)
+      end
+    "padding-block":
+      ws = Css.split_ws_top_level(val)
+      if ws.size == 1
+        px = parse_px_or_zero(ws.get(0) or "0", out.font_size)
+        out.padding.top = px
+        out.padding.bottom = px
+      else if ws.size >= 2
+        out.padding.top = parse_px_or_zero(ws.get(0) or "0", out.font_size)
+        out.padding.bottom = parse_px_or_zero(ws.get(1) or "0", out.font_size)
+      end
     "border":
-      var out = st
-      (bw, bc) = parse_border_shorthand(decl.value.trim, out.font_size)
+      (bw, bc) = parse_border_shorthand(val, out.font_size)
       out.border_width = Edges(top: bw, right: bw, bottom: bw, left: bw)
       if bc is Some(c)
         out.border_color = c
       end
-      out
     "border-top":
-      var out = st
-      (bw, bc) = parse_border_shorthand(decl.value.trim, out.font_size)
+      (bw, bc) = parse_border_shorthand(val, out.font_size)
       out.border_width.top = bw
       if bc is Some(c)
         out.border_color = c
       end
-      out
     "border-right":
-      var out = st
-      (bw, bc) = parse_border_shorthand(decl.value.trim, out.font_size)
+      (bw, bc) = parse_border_shorthand(val, out.font_size)
       out.border_width.right = bw
       if bc is Some(c)
         out.border_color = c
       end
-      out
     "border-bottom":
-      var out = st
-      (bw, bc) = parse_border_shorthand(decl.value.trim, out.font_size)
+      (bw, bc) = parse_border_shorthand(val, out.font_size)
       out.border_width.bottom = bw
       if bc is Some(c)
         out.border_color = c
       end
-      out
     "border-left":
-      var out = st
-      (bw, bc) = parse_border_shorthand(decl.value.trim, out.font_size)
+      (bw, bc) = parse_border_shorthand(val, out.font_size)
       out.border_width.left = bw
       if bc is Some(c)
         out.border_color = c
       end
-      out
     "border-color":
-      var out = st
-      if Css.parse_color(decl.value.trim) is Some(c)
+      if Css.parse_color(val) is Some(c)
         out.border_color = c
       end
-      out
     "border-width":
-      var out = st
-      (bw, _, _) = parse_edge_box(decl.value.trim, out.font_size)
+      (bw, _, _) = parse_edge_box(val, out.font_size)
       out.border_width = bw
-      out
-    "border-radius":
-      var out = st
-      out.border_radius = max_f(
-        parse_px_or_zero(decl.value.trim.words.first or "0", out.font_size),
-        0.0
-      )
-      out
+    "border-top-width": out.border_width.top = parse_px_or_zero(val, out.font_size)
+    "border-right-width": out.border_width.right = parse_px_or_zero(val, out.font_size)
+    "border-bottom-width": out.border_width.bottom = parse_px_or_zero(val, out.font_size)
+    "border-left-width": out.border_width.left = parse_px_or_zero(val, out.font_size)
+    "border-radius": out.border_radius = max_f(
+      parse_px_or_zero(Css.split_ws_top_level(val).first or "0", out.font_size),
+      0.0
+    )
+    _: Unit
+  end
+  out
+end
+
+fn apply_grid_position_decl(st: ComputedStyle, val: Text, prop: Text) : ComputedStyle
+  var out = st
+  case prop
+    "gap" | "grid-gap":
+      ws = Css.split_ws_top_level(val)
+      if ws.size >= 2
+        rg = max_f(parse_px_or_zero(ws.get(0) or "0", out.font_size), 0.0)
+        cg = max_f(parse_px_or_zero(ws.get(1) or "0", out.font_size), 0.0)
+        out.row_gap = rg
+        out.column_gap = cg
+        out.gap = cg
+      else if ws.size == 1
+        g = max_f(parse_px_or_zero(ws.get(0) or "0", out.font_size), 0.0)
+        out.row_gap = g
+        out.column_gap = g
+        out.gap = g
+      end
+    "row-gap" | "grid-row-gap": out.row_gap = max_f(
+      parse_px_or_zero(Css.split_ws_top_level(val).first or "0", out.font_size),
+      0.0
+    )
+    "column-gap" | "grid-column-gap":
+      cg = max_f(parse_px_or_zero(Css.split_ws_top_level(val).first or "0", out.font_size), 0.0)
+      out.column_gap = cg
+      out.gap = cg
+    "grid-template-columns": out.grid_template_columns = Css.parse_grid_tracks(val)
+    "grid-template-rows": out.grid_template_rows = Css.parse_grid_tracks(val)
+    "grid-column":
+      if Css.parse_grid_placement(val) is Some(gp)
+        out.grid_column = gp
+      end
+    "grid-column-start": out.grid_column = update_grid_line_start(out.grid_column, val)
+    "grid-column-end": out.grid_column = update_grid_line_end(out.grid_column, val)
+    "grid-row":
+      if Css.parse_grid_placement(val) is Some(gp)
+        out.grid_row = gp
+      end
+    "grid-row-start": out.grid_row = update_grid_line_start(out.grid_row, val)
+    "grid-row-end": out.grid_row = update_grid_line_end(out.grid_row, val)
+    "position":
+      if Css.parse_position(val) is Some(pos)
+        out.position = pos
+      end
+    "top":
+      if parse_inset_len(val) is Some(lopt)
+        out.top = lopt
+      end
+    "right":
+      if parse_inset_len(val) is Some(lopt)
+        out.right = lopt
+      end
+    "bottom":
+      if parse_inset_len(val) is Some(lopt)
+        out.bottom = lopt
+      end
+    "left":
+      if parse_inset_len(val) is Some(lopt)
+        out.left = lopt
+      end
+    "inset":
+      ws = Css.split_ws_top_level(val)
+      if ws.size == 1
+        if parse_inset_len(ws.get(0) or "") is Some(lopt)
+          out.top = lopt
+          out.right = lopt
+          out.bottom = lopt
+          out.left = lopt
+        end
+      else if ws.size == 2
+        if parse_inset_len(ws.get(0) or "") is Some(tb)
+          out.top = tb
+          out.bottom = tb
+        end
+        if parse_inset_len(ws.get(1) or "") is Some(lr)
+          out.left = lr
+          out.right = lr
+        end
+      else if ws.size == 3
+        if parse_inset_len(ws.get(0) or "") is Some(t)
+          out.top = t
+        end
+        if parse_inset_len(ws.get(1) or "") is Some(lr)
+          out.left = lr
+          out.right = lr
+        end
+        if parse_inset_len(ws.get(2) or "") is Some(b)
+          out.bottom = b
+        end
+      else if ws.size >= 4
+        if parse_inset_len(ws.get(0) or "") is Some(t)
+          out.top = t
+        end
+        if parse_inset_len(ws.get(1) or "") is Some(r)
+          out.right = r
+        end
+        if parse_inset_len(ws.get(2) or "") is Some(b)
+          out.bottom = b
+        end
+        if parse_inset_len(ws.get(3) or "") is Some(l)
+          out.left = l
+        end
+      end
+    "inset-inline":
+      ws = Css.split_ws_top_level(val)
+      if ws.size == 1
+        if parse_inset_len(ws.get(0) or "") is Some(lopt)
+          out.left = lopt
+          out.right = lopt
+        end
+      else if ws.size >= 2
+        if parse_inset_len(ws.get(0) or "") is Some(l)
+          out.left = l
+        end
+        if parse_inset_len(ws.get(1) or "") is Some(r)
+          out.right = r
+        end
+      end
+    "inset-block":
+      ws = Css.split_ws_top_level(val)
+      if ws.size == 1
+        if parse_inset_len(ws.get(0) or "") is Some(lopt)
+          out.top = lopt
+          out.bottom = lopt
+        end
+      else if ws.size >= 2
+        if parse_inset_len(ws.get(0) or "") is Some(t)
+          out.top = t
+        end
+        if parse_inset_len(ws.get(1) or "") is Some(b)
+          out.bottom = b
+        end
+      end
+    "z-index":
+      if Css.parse_z_index(val) is Some(zi)
+        out.z_index = zi
+      end
+    _: Unit
+  end
+  out
+end
+
+fn apply_declaration(st: ComputedStyle, parent: ComputedStyle, decl: Css.Declaration) : ComputedStyle
+  raw_val = decl.value.trim
+  val = if raw_val.contains?("(") and (raw_val.contains?("var(") or raw_val.contains?("VAR("))
+    case resolve_vars(raw_val, st.custom_props, Set.empty, 0)
+      Some(resolved): resolved.trim
+      None: return st
+    end
+  else
+    raw_val
+  end
+
+  prop = decl.property
+  var out = st
+  case prop
+    "display":
+      out.display = case val.ascii_lowercase
+        "block": DisplayBlock
+        "inline": DisplayInline
+        "inline-block": DisplayInlineBlock
+        "flex" | "inline-flex": DisplayFlex
+        "grid": DisplayGrid
+        "inline-grid": DisplayInlineGrid
+        "table": DisplayTable
+        "table-row": DisplayTableRow
+        "table-cell": DisplayTableCell
+        "list-item": DisplayListItem
+        "none": DisplayNone
+        _: out.display
+      end
+      return out
+    "color":
+      if val.ascii_lowercase == "inherit"
+        out.color = parent.color
+      else if Css.parse_color(val) is Some(c)
+        out.color = c
+      end
+      return out
+    "margin" | "margin-top" | "margin-block-start" | "margin-right" | "margin-inline-end" | "margin-bottom" | "margin-block-end" | "margin-left" | "margin-inline-start" | "margin-inline" | "margin-block" | "padding" | "padding-top" | "padding-block-start" | "padding-right" | "padding-inline-end" | "padding-bottom" | "padding-block-end" | "padding-left" | "padding-inline-start" | "padding-inline" | "padding-block" | "border" | "border-top" | "border-right" | "border-bottom" | "border-left" | "border-color" | "border-width" | "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width" | "border-radius": return apply_spacing_border_decl(
+      st,
+      val,
+      prop
+    )
+    "font-size" | "line-height" | "font-weight" | "font-style" | "font-family" | "text-decoration" | "text-decoration-line" | "text-align": return apply_typography_decl(
+      st,
+      parent,
+      val,
+      prop
+    )
+    "gap" | "grid-gap" | "row-gap" | "grid-row-gap" | "column-gap" | "grid-column-gap" | "grid-template-columns" | "grid-template-rows" | "grid-column" | "grid-column-start" | "grid-column-end" | "grid-row" | "grid-row-start" | "grid-row-end" | "position" | "top" | "right" | "bottom" | "left" | "inset" | "inset-inline" | "inset-block" | "z-index": return apply_grid_position_decl(
+      st,
+      val,
+      prop
+    )
+    "background-color":
+      if val.ascii_lowercase == "inherit"
+        out.bg_color = parent.bg_color
+      else if Css.parse_color(val) is Some(c)
+        out.bg_color = if c.a == 0: None else: Some(c)
+      end
+    "background":
+      low = val.ascii_lowercase
+      if low == "none" or low == "transparent"
+        out.bg_color = None
+      else if Css.parse_color(val) is Some(c)
+        out.bg_color = if c.a == 0: None else: Some(c)
+      else
+        for tok in Css.split_ws_top_level(val)
+          if Css.parse_color(tok) is Some(c)
+            out.bg_color = if c.a == 0: None else: Some(c)
+            break
+          end
+        end
+      end
+    "box-sizing": out.box_sizing = if val.ascii_lowercase == "border-box": BorderBox else: ContentBox
     "width":
-      low = decl.value.trim.ascii_lowercase
-      var out = st
-      if Css.parse_length(low) is Some(len)
+      if Css.parse_length(val.ascii_lowercase) is Some(len)
         out.width = len
       end
-      out
     "height":
-      low = decl.value.trim.ascii_lowercase
-      var out = st
-      if Css.parse_length(low) is Some(len)
+      if Css.parse_length(val.ascii_lowercase) is Some(len)
         out.height = len
       end
-      out
     "min-width":
-      low = decl.value.trim.ascii_lowercase
-      var out = st
+      low = val.ascii_lowercase
       if low == "0" or low == "auto" or low == "none"
         out.min_width = None
       else if Css.parse_length(low) is Some(len)
         out.min_width = Some(len)
       end
-      out
     "max-width":
-      low = decl.value.trim.ascii_lowercase
-      var out = st
+      low = val.ascii_lowercase
       if low == "none"
         out.max_width = None
       else if Css.parse_length(low) is Some(len)
         out.max_width = Some(len)
       end
-      out
     "flex-direction":
-      low = decl.value.trim.ascii_lowercase
-      var out = st
+      low = val.ascii_lowercase
       out.flex_dir = if low == "column" or low == "column-reverse": FlexColumn else: FlexRow
-      out
-    "justify-content":
-      low = decl.value.trim.ascii_lowercase
-      var out = st
-      out.justify_content = case low
-        "center": JustifyCenter
-        "flex-end" | "end" | "right": JustifyEnd
-        "space-between": JustifySpaceBetween
-        "space-around" | "space-evenly": JustifySpaceAround
-        _: JustifyStart
-      end
-      out
-    "align-items":
-      low = decl.value.trim.ascii_lowercase
-      var out = st
-      out.align_items = case low
-        "center": AlignCenter
-        "flex-start" | "start": AlignStart
-        "flex-end" | "end": AlignEnd
-        "stretch": AlignStretch
-        _: out.align_items
-      end
-      out
-    "gap" | "grid-gap" | "column-gap":
-      var out = st
-      out.gap = max_f(parse_px_or_zero(decl.value.trim.words.first or "0", out.font_size), 0.0)
-      out
+    "justify-content": out.justify_content = case val.ascii_lowercase
+      "center": JustifyCenter
+      "flex-end" | "end" | "right": JustifyEnd
+      "space-between": JustifySpaceBetween
+      "space-around" | "space-evenly": JustifySpaceAround
+      _: JustifyStart
+    end
+    "align-items": out.align_items = case val.ascii_lowercase
+      "center": AlignCenter
+      "flex-start" | "start": AlignStart
+      "flex-end" | "end": AlignEnd
+      "stretch": AlignStretch
+      _: out.align_items
+    end
     "flex-grow":
-      low = decl.value.trim.ascii_lowercase
-      var out = st
-      if Css.parse_float_lenient(low) is Some(g)
+      if Css.parse_float_lenient(val.ascii_lowercase) is Some(g)
         out.flex_grow = max_f(g, 0.0)
       end
-      out
     "flex-shrink":
-      low = decl.value.trim.ascii_lowercase
-      var out = st
-      if Css.parse_float_lenient(low) is Some(s)
+      if Css.parse_float_lenient(val.ascii_lowercase) is Some(s)
         out.flex_shrink = max_f(s, 0.0)
       end
-      out
     "flex":
-      val = decl.value.trim
       low = val.ascii_lowercase
-      var out = st
       if low == "none"
         out.flex_grow = 0.0
         out.flex_shrink = 0.0
-      else if Css.parse_float_lenient(val.words.first or "") is Some(g)
+      else if Css.parse_float_lenient(Css.split_ws_top_level(val).first or "") is Some(g)
         out.flex_grow = max_f(g, 0.0)
       end
-      out
     "opacity":
-      low = decl.value.trim.ascii_lowercase
-      var out = st
-      if Css.parse_float_lenient(low) is Some(op)
+      if Css.parse_float_lenient(val.ascii_lowercase) is Some(op)
         out.opacity = if op < 0.0: 0.0 else if op > 1.0: 1.0 else: op
       end
-      out
     "white-space":
-      low = decl.value.trim.ascii_lowercase
-      var out = st
+      low = val.ascii_lowercase
       out.white_space_pre? = low == "pre" or low == "pre-wrap"
-      out
     "visibility":
-      low = decl.value.trim.ascii_lowercase
-      var out = st
+      low = val.ascii_lowercase
       out.visibility_hidden? = low == "hidden" or low == "collapse"
-      out
-    _: st
+    _: Unit
+  end
+  out
+end
+
+fn attr_in_list(attrs: List((Text, Text)), name: Text) : Option(Text)
+  for (ak, av) in attrs
+    return Some(av) if ak == name
+  end
+  None
+end
+
+fn node_attrs(doc: Dom.Document, node_id: Int) : List((Text, Text))
+  case doc.nodes.get(node_id)
+    Some(n):
+      case n.kind
+        Dom.NodeElement(tag: _, attrs: attrs): attrs
+        Dom.NodeDocument | Dom.NodeText(text: _) | Dom.NodeComment(text: _): []
+      end
+    None: []
   end
 end
 
-fn apply_html_presentational_attrs(doc: Dom.Document, node_id: Int, tag: Text, st: ComputedStyle) : ComputedStyle
-  var out = st
-  if Dom.attr(doc, node_id, "bgcolor") is Some(bg)
-    if Css.parse_color(bg) is Some(c)
-      out.bg_color = Some(c)
+fn matches_attr_fast?(attrs: List((Text, Text)), a: Css.AttrSelector) : Bool
+  case attr_in_list(attrs, a.name)
+    None: false
+    Some(val):
+      case a.op
+        Css.AttrExists: true
+        Css.AttrExact: val == a.value
+        Css.AttrWord: val.words.contains?(a.value)
+        Css.AttrPrefix: not a.value.empty? and val.starts_with?(a.value)
+        Css.AttrSuffix: not a.value.empty? and val.ends_with?(a.value)
+        Css.AttrSubstr: not a.value.empty? and val.contains?(a.value)
+      end
+  end
+end
+
+fn prev_element_sibling_fast(doc: Dom.Document, node_tags: List(Option(Text)), node_id: Int) : Option(
+  Int
+)
+  n = try doc.nodes.get(node_id)
+  pid = try n.parent
+  pn = try doc.nodes.get(pid)
+  var prev = None
+  for sid in pn.children
+    if (node_tags.get(sid) or None) is Some(_)
+      return prev if sid == node_id
+      prev = Some(sid)
     end
   end
-  if Dom.attr(doc, node_id, "color") is Some(fg)
-    if tag == "font"
-      if Css.parse_color(fg) is Some(c)
+  None
+end
+
+fn child_index_info_fast(doc: Dom.Document, node_tags: List(Option(Text)), node_id: Int) : Option(
+  (Int, Int)
+)
+  n = try doc.nodes.get(node_id)
+  pid = try n.parent
+  pn = try doc.nodes.get(pid)
+  var pos = 0
+  var total = 0
+  for cid in pn.children
+    if (node_tags.get(cid) or None) is Some(_)
+      total += 1
+      if cid == node_id
+        pos = total
+      end
+    end
+  end
+  if pos > 0: Some((pos, total)) else: None
+end
+
+fn matches_pseudo_fast?(
+  doc: Dom.Document,
+  node_id: Int,
+  tag: Text,
+  attrs: List((Text, Text)),
+  pseudo: Text,
+  node_tags: List(Option(Text)),
+  node_classes: List(List(Text)),
+  node_ids: List(Option(Text)),
+  idx: RuleIndex
+) : Bool
+  if pseudo == "root"
+    return tag == "html"
+  else if pseudo == "first-child"
+    return case child_index_info_fast(doc, node_tags, node_id)
+      Some((pos, _)): pos == 1
+      None: false
+    end
+  else if pseudo == "last-child"
+    return case child_index_info_fast(doc, node_tags, node_id)
+      Some((pos, total)): pos == total
+      None: false
+    end
+  else if pseudo == "only-child"
+    return case child_index_info_fast(doc, node_tags, node_id)
+      Some((_, total)): total == 1
+      None: false
+    end
+  else if pseudo == "empty"
+    return case doc.nodes.get(node_id)
+      Some(n): n.children.empty?
+      None: false
+    end
+  else if pseudo == "link" or pseudo == "any-link"
+    return tag == "a" and attr_in_list(attrs, "href") is Some(_)
+  else if pseudo == "checked"
+    return attr_in_list(attrs, "checked") is Some(_)
+  else if pseudo == "disabled"
+    return attr_in_list(attrs, "disabled") is Some(_)
+  else if pseudo.starts_with?("nth-child(") and pseudo.ends_with?(")")
+    bs = pseudo.bytes
+    arg = (bs.slice(10, bs.size - 1).decode_utf8 or "").trim
+    return case child_index_info_fast(doc, node_tags, node_id)
+      None: false
+      Some((pos, _)):
+        if arg == "odd"
+          pos.floor_mod(2) == 1
+        else if arg == "even"
+          pos.floor_mod(2) == 0
+        else
+          case arg.to_int
+            Some(k): pos == k
+            None: false
+          end
+        end
+    end
+  else if pseudo.starts_with?("not(") and pseudo.ends_with?(")")
+    return case idx.not_cache.get(pseudo)
+      Some(not_sels):
+        var ok = true
+        for s in not_sels
+          if matches_complex_fast?(doc, node_id, s, node_tags, node_classes, node_ids, idx)
+            ok = false
+            break
+          end
+        end
+        ok
+      None:
+        bs = pseudo.bytes
+        inner = (bs.slice(4, bs.size - 1).decode_utf8 or "").trim
+        not Selector.matches_selector?(doc, node_id, inner)
+    end
+  end
+  false
+end
+
+fn matches_simple_fast?(
+  doc: Dom.Document,
+  node_id: Int,
+  sel: Css.SimpleSelector,
+  node_tags: List(Option(Text)),
+  node_classes: List(List(Text)),
+  node_ids: List(Option(Text)),
+  idx: RuleIndex
+) : Bool
+  return false if sel.pseudo_element?
+  tag = case node_tags.get(node_id)
+    Some(Some(t)): t
+    Some(None) | None: return false
+  end
+  case sel.tag
+    Some(want_tag) if want_tag != "*" and want_tag != tag: return false
+    Some(_): Unit
+    None: Unit
+  end
+  case sel.id
+    Some(want_id):
+      el_id = case node_ids.get(node_id)
+        Some(v): v
+        None: None
+      end
+      return false if el_id != Some(want_id)
+    None: Unit
+  end
+  if not sel.classes.empty?
+    n_cls = node_classes.get(node_id) or []
+    for cls in sel.classes
+      return false if not n_cls.contains?(cls)
+    end
+  end
+  if not sel.attrs.empty? or not sel.pseudos.empty?
+    attrs = node_attrs(doc, node_id)
+    for a in sel.attrs
+      return false if not matches_attr_fast?(attrs, a)
+    end
+    for p in sel.pseudos
+      return false if not matches_pseudo_fast?(
+        doc,
+        node_id,
+        tag,
+        attrs,
+        p,
+        node_tags,
+        node_classes,
+        node_ids,
+        idx
+      )
+    end
+  end
+  true
+end
+
+fn match_from_fast?(
+  doc: Dom.Document,
+  node_id: Int,
+  parts: List((Option(Css.Combinator), Css.SimpleSelector)),
+  idx_pos: Int,
+  node_tags: List(Option(Text)),
+  node_classes: List(List(Text)),
+  node_ids: List(Option(Text)),
+  idx: RuleIndex
+) : Bool
+  (comb_opt, simple) = case parts.get(idx_pos)
+    Some(p): p
+    None: return false
+  end
+  return false if not matches_simple_fast?(
+    doc,
+    node_id,
+    simple,
+    node_tags,
+    node_classes,
+    node_ids,
+    idx
+  )
+  return true if idx_pos == 0
+
+  comb = case comb_opt
+    Some(c): c
+    None: return false
+  end
+
+  case comb
+    Css.CombChild:
+      pid = case doc.nodes.get(node_id)
+        Some(n):
+          case n.parent
+            Some(p): p
+            None: return false
+          end
+        None: return false
+      end
+      match_from_fast?(doc, pid, parts, idx_pos - 1, node_tags, node_classes, node_ids, idx)
+    Css.CombDescendant:
+      var cur = case doc.nodes.get(node_id)
+        Some(n): n.parent
+        None: None
+      end
+      while cur is Some(aid)
+        if (node_tags.get(aid) or None) is Some(_)
+          return true if match_from_fast?(
+            doc,
+            aid,
+            parts,
+            idx_pos - 1,
+            node_tags,
+            node_classes,
+            node_ids,
+            idx
+          )
+        end
+        cur = case doc.nodes.get(aid)
+          Some(an): an.parent
+          None: None
+        end
+      end
+      false
+    Css.CombAdjSibling:
+      case prev_element_sibling_fast(doc, node_tags, node_id)
+        Some(sid): match_from_fast?(
+          doc,
+          sid,
+          parts,
+          idx_pos - 1,
+          node_tags,
+          node_classes,
+          node_ids,
+          idx
+        )
+        None: false
+      end
+    Css.CombGenSibling:
+      var cur = prev_element_sibling_fast(doc, node_tags, node_id)
+      while cur is Some(sid)
+        return true if match_from_fast?(
+          doc,
+          sid,
+          parts,
+          idx_pos - 1,
+          node_tags,
+          node_classes,
+          node_ids,
+          idx
+        )
+        cur = prev_element_sibling_fast(doc, node_tags, sid)
+      end
+      false
+  end
+end
+
+fn matches_complex_fast?(
+  doc: Dom.Document,
+  node_id: Int,
+  sel: Css.ComplexSelector,
+  node_tags: List(Option(Text)),
+  node_classes: List(List(Text)),
+  node_ids: List(Option(Text)),
+  idx: RuleIndex
+) : Bool
+  return false if sel.parts.empty?
+  match_from_fast?(
+    doc,
+    node_id,
+    sel.parts,
+    sel.parts.size - 1,
+    node_tags,
+    node_classes,
+    node_ids,
+    idx
+  )
+end
+
+fn apply_element_attrs_and_find_style(
+  doc: Dom.Document,
+  node_id: Int,
+  tag: Text,
+  attrs: List((Text, Text)),
+  st: ComputedStyle
+) : (ComputedStyle, Option(Text))
+  if attrs.empty? and tag != "td" and tag != "th"
+    return (st, None)
+  end
+  var out = st
+  var raw_style_opt = None
+  is_sized_tag? = tag == "table" or tag == "td" or tag == "th" or tag == "img" or tag == "hr"
+  for (ak, av) in attrs
+    if ak == "style" and raw_style_opt is None
+      raw_style_opt = Some(av)
+    else if ak == "bgcolor"
+      if Css.parse_color(av) is Some(c)
+        out.bg_color = Some(c)
+      end
+    else if ak == "color" and tag == "font"
+      if Css.parse_color(av) is Some(c)
         out.color = c
       end
-    end
-  end
-  if Dom.attr(doc, node_id, "align") is Some(al)
-    low = al.trim.ascii_lowercase
-    if low == "center"
-      out.text_align = AlignTextCenter
-      if tag == "table"
-        out.margin_left_auto? = true
-        out.margin_right_auto? = true
+    else if ak == "align"
+      low = av.trim.ascii_lowercase
+      if low == "center"
+        out.text_align = AlignTextCenter
+        if tag == "table"
+          out.margin_left_auto? = true
+          out.margin_right_auto? = true
+        end
+      else if low == "right"
+        out.text_align = AlignRight
+      else if low == "left"
+        out.text_align = AlignLeft
       end
-    else if low == "right"
-      out.text_align = AlignRight
-    else if low == "left"
-      out.text_align = AlignLeft
-    end
-  end
-  if tag == "table" or tag == "td" or tag == "th" or tag == "img" or tag == "hr"
-    if Dom.attr(doc, node_id, "width") is Some(w_attr)
-      w_trim = w_attr.trim
+    else if ak == "width" and is_sized_tag?
+      w_trim = av.trim
       if w_trim.ends_with?("%")
         if Css.parse_length(w_trim) is Some(len)
           out.width = len
@@ -886,7 +1746,7 @@ fn apply_html_presentational_attrs(doc: Dom.Document, node_id: Int, tag: Text, s
       end
     end
   end
-  out
+  (out, raw_style_opt)
 end
 
 fn sort_matched(items: List(((Int, Int, (Int, Int, Int), Int), List(Css.Declaration)))) : List(
@@ -898,31 +1758,43 @@ fn sort_matched(items: List(((Int, Int, (Int, Int, Int), Int), List(Css.Declarat
   end)
 end
 
-fn candidate_rules(tag: Text, classes: List(Text), id_opt: Option(Text), idx: RuleIndex) : List(
-  IndexedRule
-)
+fn candidate_rules(
+  tag: Text,
+  classes: List(Text),
+  id_opt: Option(Text),
+  attrs: List((Text, Text)),
+  idx: RuleIndex
+) : List(IndexedRule)
   var out = idx.universal
   if idx.by_tag.get(tag) is Some(list)
-    out = out.concat(list)
+    out = if out.empty?: list else: out.concat(list)
   end
   for cls in classes
     if idx.by_class.get(cls) is Some(list)
-      out = out.concat(list)
+      out = if out.empty?: list else: out.concat(list)
     end
   end
   if id_opt is Some(id_name)
     if idx.by_id.get(id_name) is Some(list)
-      out = out.concat(list)
+      out = if out.empty?: list else: out.concat(list)
+    end
+  end
+  if not idx.by_attr.empty?
+    for (ak, _) in attrs
+      if idx.by_attr.get(ak) is Some(list)
+        out = if out.empty?: list else: out.concat(list)
+      end
     end
   end
   out
 end
 
-## Computes cascaded and inherited `ComputedStyle` for every node in `doc`.
-fn compute_styles(doc: Dom.Document, author_sheets: List(Css.Stylesheet)) : StyleTree
+## Precomputes tag/class/id/attr sets and per-node lookup lists once for CSS pruning and styling.
+fn analyze_doc(doc: Dom.Document) : DocSummary
   var present_tags = Set.empty
   var present_classes = Set.empty
   var present_ids = Set.empty
+  var present_attrs = Set.empty
   var node_tags = []
   var node_classes = []
   var node_ids = []
@@ -937,6 +1809,9 @@ fn compute_styles(doc: Dom.Document, author_sheets: List(Css.Stylesheet)) : Styl
         var seen_id = false
         var seen_cls = false
         for (ak, av) in attrs
+          if not present_attrs.has?(ak)
+            present_attrs = present_attrs.add(ak)
+          end
           if not seen_id and ak == "id"
             seen_id = true
             trimmed = av.trim
@@ -948,14 +1823,15 @@ fn compute_styles(doc: Dom.Document, author_sheets: List(Css.Stylesheet)) : Styl
             end
           else if not seen_cls and ak == "class"
             seen_cls = true
-            cls_list = av.words
-            for c in cls_list
+            for c in av.words
+              if not cls_list.contains?(c)
+                cls_list = cls_list.append(c)
+              end
               if not present_classes.has?(c)
                 present_classes = present_classes.add(c)
               end
             end
           end
-          break if seen_id and seen_cls
         end
         node_tags = node_tags.append(Some(tag))
         node_classes = node_classes.append(cls_list)
@@ -966,126 +1842,296 @@ fn compute_styles(doc: Dom.Document, author_sheets: List(Css.Stylesheet)) : Styl
         node_ids = node_ids.append(None)
     end
   end
+  DocSummary(
+    present_tags: present_tags,
+    present_classes: present_classes,
+    present_ids: present_ids,
+    present_attrs: present_attrs,
+    node_tags: node_tags,
+    node_classes: node_classes,
+    node_ids: node_ids
+  )
+end
+
+## Computes cascaded and inherited `ComputedStyle` using a precomputed `DocSummary`.
+fn compute_styles_with_summary(
+  doc: Dom.Document,
+  summary: DocSummary,
+  author_sheets: List(Css.Stylesheet)
+) : StyleTree
+  present_tags = summary.present_tags
+  present_classes = summary.present_classes
+  present_ids = summary.present_ids
+  present_attrs = summary.present_attrs
+  node_tags = summary.node_tags
+  node_classes = summary.node_classes
+  node_ids = summary.node_ids
 
   var all_sheets = [(0, ua_stylesheet())]
   for s in author_sheets
     all_sheets = all_sheets.append((1, s))
   end
-  idx = build_rule_index(all_sheets, present_tags, present_classes, present_ids)
+  idx = build_rule_index(all_sheets, present_tags, present_classes, present_ids, present_attrs)
+  track_anc? = not idx.used_anc_classes.empty? or not idx.used_anc_tags.empty?
 
   var computed = []
-  var anc_classes = []
-  var anc_tags = []
+  var child_anc_classes = []
+  var child_anc_tags = []
   for n in doc.nodes
     parent_style = case n.parent
-      Some(pid): computed.get(pid) or default_style()
-      None: default_style()
+      Some(pid): computed.get(pid) or base_default_style
+      None: base_default_style
     end
-    (my_anc_classes, my_anc_tags) = case n.parent
-      None: (Set.empty, Set.empty)
-      Some(pid):
-        var ac = anc_classes.get(pid) or Set.empty
-        for c in (node_classes.get(pid) or [])
-          if not ac.has?(c)
-            ac = ac.add(c)
-          end
-        end
-        var at = anc_tags.get(pid) or Set.empty
-        case node_tags.get(pid)
-          Some(Some(pt)):
-            if not at.has?(pt)
-              at = at.add(pt)
-            end
-          Some(None) | None: Unit
-        end
-        (ac, at)
-    end
-    anc_classes = anc_classes.append(my_anc_classes)
-    anc_tags = anc_tags.append(my_anc_tags)
 
     case n.kind
       Dom.NodeDocument:
-        var root_st = default_style()
+        child_anc_classes = child_anc_classes.append(Set.empty)
+        child_anc_tags = child_anc_tags.append(Set.empty)
+        var root_st = base_default_style
         root_st.display = DisplayBlock
         computed = computed.append(root_st)
-      Dom.NodeText(text: _) | Dom.NodeComment(text: _): computed = computed.append(
-        inherit_from(parent_style)
-      )
+      Dom.NodeText(text: _) | Dom.NodeComment(text: _):
+        child_anc_classes = child_anc_classes.append(Set.empty)
+        child_anc_tags = child_anc_tags.append(Set.empty)
+        text_st = if parent_style.display == DisplayNone or (
+          parent_style.position == Css.PosStatic and parent_style.opacity > 0.0
+        )
+          parent_style
+        else
+          inherit_from(parent_style)
+        end
+        computed = computed.append(text_st)
       Dom.NodeElement(tag: tag, attrs: attrs):
-        var st = inherit_from(parent_style)
+        if parent_style.display == DisplayNone
+          child_anc_classes = child_anc_classes.append(Set.empty)
+          child_anc_tags = child_anc_tags.append(Set.empty)
+          computed = computed.append(parent_style)
+          continue
+        end
+        my_anc_classes = if track_anc?
+          case n.parent
+            Some(pid): child_anc_classes.get(pid) or Set.empty
+            None: Set.empty
+          end
+        else
+          Set.empty
+        end
+        my_anc_tags = if track_anc?
+          case n.parent
+            Some(pid): child_anc_tags.get(pid) or Set.empty
+            None: Set.empty
+          end
+        else
+          Set.empty
+        end
         el_classes = node_classes.get(n.id) or []
+        if not track_anc? or n.children.empty?
+          child_anc_classes = child_anc_classes.append(Set.empty)
+          child_anc_tags = child_anc_tags.append(Set.empty)
+        else
+          var next_ac = my_anc_classes
+          for c in el_classes
+            if idx.used_anc_classes.has?(c) and not next_ac.has?(c)
+              next_ac = next_ac.add(c)
+            end
+          end
+          var next_at = my_anc_tags
+          if idx.used_anc_tags.has?(tag) and not next_at.has?(tag)
+            next_at = next_at.add(tag)
+          end
+          child_anc_classes = child_anc_classes.append(next_ac)
+          child_anc_tags = child_anc_tags.append(next_at)
+        end
+
+        var st = inherit_from(parent_style)
         el_id = case node_ids.get(n.id)
           Some(id_v): id_v
           None: None
         end
-        cands = candidate_rules(tag, el_classes, el_id, idx)
+        cands = candidate_rules(tag, el_classes, el_id, attrs, idx)
         var matched = []
+        var any_custom_or_imp? = false
         for cand in cands
-          var anc_ok = true
-          for rc in cand.req_anc_classes
-            if not my_anc_classes.has?(rc)
-              anc_ok = false
-              break
+          sel = cand.selector
+          if sel.parts.size == 1
+            (_, simple) = case sel.parts.first
+              Some(p): p
+              None: continue
             end
-          end
-          continue if not anc_ok
-          for rt in cand.req_anc_tags
-            if not my_anc_tags.has?(rt)
-              anc_ok = false
-              break
+            continue if simple.pseudo_element?
+            case simple.tag
+              Some(wt) if wt != "*" and wt != tag: continue
+              Some(_): Unit
+              None: Unit
             end
-          end
-          continue if not anc_ok
-          if Selector.matches_complex?(doc, n.id, cand.selector)
-            key = (cand.origin, 0, cand.selector.specificity, cand.order)
+            if simple.id is Some(wi)
+              continue if el_id != Some(wi)
+            end
+            if not simple.classes.empty?
+              var cls_ok = true
+              for cls in simple.classes
+                if not el_classes.contains?(cls)
+                  cls_ok = false
+                  break
+                end
+              end
+              continue if not cls_ok
+            end
+            if not simple.attrs.empty?
+              var attr_ok = true
+              for a in simple.attrs
+                if not matches_attr_fast?(attrs, a)
+                  attr_ok = false
+                  break
+                end
+              end
+              continue if not attr_ok
+            end
+            if not simple.pseudos.empty?
+              var p_ok = true
+              for p in simple.pseudos
+                if not matches_pseudo_fast?(
+                  doc,
+                  n.id,
+                  tag,
+                  attrs,
+                  p,
+                  node_tags,
+                  node_classes,
+                  node_ids,
+                  idx
+                )
+                  p_ok = false
+                  break
+                end
+              end
+              continue if not p_ok
+            end
+            if cand.has_custom? or cand.has_important?
+              any_custom_or_imp? = true
+            end
+            key = (cand.origin, 0, sel.specificity, cand.order)
             matched = matched.append((key, cand.declarations))
+          else
+            var anc_ok = true
+            for rc in cand.req_anc_classes
+              if not my_anc_classes.has?(rc)
+                anc_ok = false
+                break
+              end
+            end
+            continue if not anc_ok
+            for rt in cand.req_anc_tags
+              if not my_anc_tags.has?(rt)
+                anc_ok = false
+                break
+              end
+            end
+            continue if not anc_ok
+            if matches_complex_fast?(doc, n.id, sel, node_tags, node_classes, node_ids, idx)
+              if cand.has_custom? or cand.has_important?
+                any_custom_or_imp? = true
+              end
+              key = (cand.origin, 0, sel.specificity, cand.order)
+              matched = matched.append((key, cand.declarations))
+            end
           end
         end
         sorted = if matched.size > 1: sort_matched(matched) else: matched
 
-        # Presentational attributes before author rules
-        st = apply_html_presentational_attrs(doc, n.id, tag, st)
-
-        # Separate normal vs !important declarations
-        var important_decls = []
-        for (_, decls) in sorted
-          for d in decls
-            if d.important?
-              important_decls = important_decls.append(d)
-            else
-              st = apply_declaration(st, parent_style, d)
+        # Presentational attributes before author rules + locate style=""
+        (st_attrs, raw_style_opt) = apply_element_attrs_and_find_style(doc, n.id, tag, attrs, st)
+        st = st_attrs
+        inline_decls = case raw_style_opt
+          Some(raw_style): if raw_style.trim.empty?: [] else: Css.parse_declarations(raw_style)
+          None: []
+        end
+        if not any_custom_or_imp?
+          for d in inline_decls
+            if d.property.starts_with?("--") or d.important?
+              any_custom_or_imp? = true
+              break
             end
           end
         end
 
-        # Inline style=""
-        var raw_style_opt = None
-        for (ak, av) in attrs
-          if ak == "style"
-            raw_style_opt = Some(av)
-            break
+        if not any_custom_or_imp?
+          for (_, decls) in sorted
+            for d in decls
+              st = apply_declaration(st, parent_style, d)
+            end
           end
-        end
-        inline_decls = case raw_style_opt
-          Some(raw_style): Css.parse_declarations(raw_style)
-          None: []
-        end
-        for d in inline_decls
-          if d.important?
-            important_decls = important_decls.append(d)
-          else
+          for d in inline_decls
             st = apply_declaration(st, parent_style, d)
           end
-        end
+        else
+          # Collect normal vs !important declarations and check for --* custom properties
+          var normal_decls = []
+          var important_decls = []
+          var has_custom? = false
+          for (_, decls) in sorted
+            for d in decls
+              if d.property.starts_with?("--")
+                has_custom? = true
+              end
+              if d.important?
+                important_decls = important_decls.append(d)
+              else
+                normal_decls = normal_decls.append(d)
+              end
+            end
+          end
+          for d in inline_decls
+            if d.property.starts_with?("--")
+              has_custom? = true
+            end
+            if d.important?
+              important_decls = important_decls.append(d)
+            else
+              normal_decls = normal_decls.append(d)
+            end
+          end
 
-        for d in important_decls
-          st = apply_declaration(st, parent_style, d)
+          # Pass 1: custom properties (--*), sharing parent's Map in O(1) when none are declared
+          if has_custom?
+            var cp = st.custom_props
+            for d in normal_decls
+              if d.property.starts_with?("--")
+                v_res = resolve_vars(d.value.trim, cp, Set.empty, 0) or d.value.trim
+                cp = cp.set(d.property, v_res)
+              end
+            end
+            for d in important_decls
+              if d.property.starts_with?("--")
+                v_res = resolve_vars(d.value.trim, cp, Set.empty, 0) or d.value.trim
+                cp = cp.set(d.property, v_res)
+              end
+            end
+            st.custom_props = cp
+          end
+
+          # Pass 2: normal declarations then !important declarations
+          for d in normal_decls
+            if not d.property.starts_with?("--")
+              st = apply_declaration(st, parent_style, d)
+            end
+          end
+          for d in important_decls
+            if not d.property.starts_with?("--")
+              st = apply_declaration(st, parent_style, d)
+            end
+          end
         end
 
         computed = computed.append(st)
     end
   end
   StyleTree(styles: computed, rule_count: idx.total)
+end
+
+## Computes cascaded and inherited `ComputedStyle` for every node in `doc`.
+fn compute_styles(doc: Dom.Document, author_sheets: List(Css.Stylesheet)) : StyleTree
+  compute_styles_with_summary(doc, analyze_doc(doc), author_sheets)
 end
 
 ## Looks up the `ComputedStyle` for DOM node `node_id`.
@@ -1123,4 +2169,68 @@ test "cascade applies specificity, inheritance, inline style, !important, and UA
   p_st = style_of(st_tree, p_id)
   assert p_st.color == Css.rgb(255, 102, 0)
   assert style_of(st_tree, hidden_id).display == DisplayNone
+end
+
+test "custom properties, var() fallback/cycle guard, calc(), grid, position, and z-index cascade"
+  d0 = Dom.empty()
+  (d1, html_id) = Dom.add_element(d0, d0.root, "html", [])
+  (d2, body_id) = Dom.add_element(d1, html_id, "body", [])
+  (d3, grid_id) = Dom.add_element(d2, body_id, "div", [("class", "board")])
+  (d4, item_id) = Dom.add_element(d3, grid_id, "div", [("class", "span-box")])
+  (d5, badge_id) = Dom.add_element(d4, body_id, "div", [("class", "badge")])
+  (d6, plain_id) = Dom.add_element(d5, body_id, "span", [])
+
+  sheet = Css.parse_stylesheet(
+    """
+    :root { --spacing: .25rem; --brand: #1f3a33; --a: var(--b); --b: var(--a); }
+    .board {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      row-gap: calc(var(--spacing) * 4);
+      column-gap: calc(var(--spacing) * 6);
+      padding: calc(var(--spacing) * 4) 12px;
+      color: var(--brand);
+    }
+    .span-box {
+      grid-column: span 2 / span 2;
+      color: var(--missing, #b85c2b);
+      background-color: var(--a, #dce7de);
+      border-color: var(--a);
+    }
+    .badge {
+      position: fixed;
+      top: calc(var(--spacing) * 2);
+      right: 16px;
+      z-index: 50;
+    }
+    """
+  )
+  st_tree = compute_styles(d6, [sheet])
+  grid_st = style_of(st_tree, grid_id)
+  assert grid_st.display == DisplayGrid
+  assert grid_st.grid_template_columns.size == 3
+  assert grid_st.row_gap == 16.0
+  assert grid_st.column_gap == 24.0
+  assert grid_st.padding.top == 16.0
+  assert grid_st.padding.left == 12.0
+  assert grid_st.color == Css.rgb(31, 58, 51)
+
+  item_st = style_of(st_tree, item_id)
+  assert item_st.grid_column.span == 2
+  assert item_st.color == Css.rgb(184, 92, 43)
+  assert item_st.bg_color == Some(Css.rgb(220, 231, 222))
+  assert item_st.border_color == Css.rgb(203, 213, 225)
+
+  badge_st = style_of(st_tree, badge_id)
+  assert badge_st.position == Css.PosFixed
+  assert badge_st.top ==
+    Some(
+      Css.LenCalc(Css.CalcBin(op: Css.CalcMul, left: Css.CalcRem(0.25), right: Css.CalcNum(2.0)))
+    )
+  assert badge_st.right == Some(Css.LenPx(16.0))
+  assert badge_st.z_index == Some(50)
+
+  # Element with no --* inherits parent's custom_props identically
+  plain_st = style_of(st_tree, plain_id)
+  assert plain_st.custom_props == grid_st.custom_props
 end

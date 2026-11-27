@@ -5,16 +5,23 @@ TabState(..),
 PageView(..),
 default_tab,
 render_state,
+render_with_doc,
 about_mobrowse_html,
 about_showcase_html,
 navigate,
+navigate_with_config,
 submit_form,
+submit_form_with_config,
 click_at,
+click_at_with_config,
 set_input_value,
 toggle_checkbox,
 back,
+back_with_config,
 forward,
+forward_with_config,
 reload,
+reload_with_config,
 resize,
 header_value
 use Api
@@ -98,13 +105,13 @@ fn about_mobrowse_html() : Text
       <body>
         <div class="wrap">
           <div class="hero">
-            <h1>MoBrowse v0.1</h1>
+            <h1>MoBrowse v0.2</h1>
             <p>A web browser engine built from scratch in pure Mo — zero Chromium, zero FFI, capability-sandboxed.</p>
           </div>
           <div class="grid">
             <div class="card">
               <h2>Pure-Mo Stack</h2>
-              <p>HTTP/1.1 + TLS, cookie jar, forgiving HTML5 parser, CSS cascade, Flexbox + Table layout, and Display List.</p>
+              <p>HTTP/1.1 + TLS + gzip/deflate, cookie jar, HTML5 parser, @layer/var()/calc() CSS cascade, Grid + Flexbox + Table + z-index layout, and Display List.</p>
               <a href="about:showcase">Open Layout &amp; Form Showcase</a>
             </div>
             <div class="card">
@@ -230,17 +237,25 @@ fn decode_form_map(raw: Map(Text, Text)) : Map(Int, Text)
   out
 end
 
+## Renders `state` with a pre-parsed `doc` (HTML -> DOM -> CSS -> Style -> Layout -> Paint).
 fn render_with_doc(state: TabState, doc: Dom.Document) : PageView
+  summary = Style.analyze_doc(doc)
+  ptags = summary.present_tags
+  pclasses = summary.present_classes
+  pids = summary.present_ids
+  pattrs = summary.present_attrs
   var author_sheets = []
   for (_, css_text) in state.stylesheets
-    author_sheets = author_sheets.append(Css.parse_stylesheet_for_width(css_text, state.viewport_w))
+    author_sheets = author_sheets.append(
+      Css.parse_stylesheet_for_doc(css_text, state.viewport_w, ptags, pclasses, pids, pattrs)
+    )
   end
   for inline_css in Dom.style_texts(doc)
     author_sheets = author_sheets.append(
-      Css.parse_stylesheet_for_width(inline_css, state.viewport_w)
+      Css.parse_stylesheet_for_doc(inline_css, state.viewport_w, ptags, pclasses, pids, pattrs)
     )
   end
-  styles = Style.compute_styles(doc, author_sheets)
+  styles = Style.compute_styles_with_summary(doc, summary, author_sheets)
   checked_set = state.checked_boxes.to_set
   layout = Layout.compute_layout_with_forms(
     doc,
@@ -356,11 +371,18 @@ end
 
 fn initial_checked_boxes(doc: Dom.Document) : List(Int)
   var out = []
-  for f in Dom.forms(doc)
-    for c in f.controls
-      if c.checked?
-        out = out.append(c.node_id)
-      end
+  for n in doc.nodes
+    case n.kind
+      Dom.NodeElement(tag: "input", attrs: attrs):
+        for (k, _) in attrs
+          if k == "checked"
+            out = out.append(n.id)
+            break
+          end
+        end
+      Dom.NodeElement(tag: _, attrs: _) | Dom.NodeDocument | Dom.NodeText(text: _) | Dom.NodeComment(
+        text: _
+      ): Unit
     end
   end
   out
@@ -372,7 +394,8 @@ fn load_url(
   target_url: Url.Url,
   method: Text,
   body_opt: Option((Bytes, Text)),
-  push_history?: Bool
+  push_history?: Bool,
+  cfg: Net.FetchConfig
 ) : Result(PageView, Text)
   var next_back = base_state.back_stack
   var next_fwd = base_state.forward_stack
@@ -411,9 +434,8 @@ fn load_url(
     return Ok(render_with_doc(st, doc))
   end
 
-  cfg = Net.default_config()
   ref_opt = if base_state.url.starts_with?("http"): Some(base_state.url) else: None
-  (resp, jar1) = try Net.fetch(
+  (resp, jar1, crc_tbl) = try Net.fetch_with_crc_table(
     network,
     base_state.cookies,
     method,
@@ -421,7 +443,8 @@ fn load_url(
     body_opt,
     ref_opt,
     [],
-    cfg
+    cfg,
+    None
   )
   ct = (header_value(resp.headers, "Content-Type") or "text/html").ascii_lowercase
   raw_text = Url.lossy_utf8(resp.body)
@@ -432,7 +455,14 @@ fn load_url(
   page_html = if is_html: raw_text else: render_non_html(resp.final_url, ct, raw_text)
   doc = Html.parse(page_html)
   hrefs = Dom.stylesheet_hrefs(doc)
-  (sheets, broken, jar2) = Net.fetch_stylesheets(network, jar1, resp.final_url, hrefs, cfg)
+  (sheets, broken, jar2, _) = Net.fetch_stylesheets_with_crc_table(
+    network,
+    jar1,
+    resp.final_url,
+    hrefs,
+    cfg,
+    crc_tbl
+  )
   st = TabState(
     url: Url.to_text(resp.final_url),
     status: resp.status,
@@ -452,8 +482,11 @@ fn load_url(
   Ok(render_with_doc(st, doc))
 end
 
-## Navigates `state` to `raw_url` (pushing `state.url` onto `back_stack`).
-fn navigate(network: Network, state: TabState, raw_url: Text) : Result(PageView, Text)
+## Navigates `state` to `raw_url` using custom `Net.FetchConfig` `cfg`.
+fn navigate_with_config(network: Network, state: TabState, raw_url: Text, cfg: Net.FetchConfig) : Result(
+  PageView,
+  Text
+)
   trimmed = raw_url.trim
   return Error("empty URL") if trimmed.empty?
   target = if trimmed.starts_with?("http://") or
@@ -477,11 +510,19 @@ fn navigate(network: Network, state: TabState, raw_url: Text) : Result(PageView,
   else
     try Url.parse("https://#{trimmed}")
   end
-  load_url(network, state, target, "GET", None, true)
+  load_url(network, state, target, "GET", None, true, cfg)
 end
 
-## Navigates back in history, returning `state` unchanged if `back_stack` is empty.
-fn back(network: Network, state: TabState) : Result(PageView, Text)
+## Navigates `state` to `raw_url` (pushing `state.url` onto `back_stack`).
+fn navigate(network: Network, state: TabState, raw_url: Text) : Result(PageView, Text)
+  navigate_with_config(network, state, raw_url, Net.default_config())
+end
+
+## Navigates back in history using custom `Net.FetchConfig` `cfg`.
+fn back_with_config(network: Network, state: TabState, cfg: Net.FetchConfig) : Result(
+  PageView,
+  Text
+)
   return Ok(render_state(state)) if state.back_stack.empty?
   entry = case state.back_stack.last
     Some(e): e
@@ -506,11 +547,19 @@ fn back(network: Network, state: TabState) : Result(PageView, Text)
     scroll_y: 0.0
   )
   target = try Url.parse(entry.url)
-  load_url(network, trimmed_state, target, "GET", None, false)
+  load_url(network, trimmed_state, target, "GET", None, false, cfg)
 end
 
-## Navigates forward in history, returning `state` unchanged if `forward_stack` is empty.
-fn forward(network: Network, state: TabState) : Result(PageView, Text)
+## Navigates back in history, returning `state` unchanged if `back_stack` is empty.
+fn back(network: Network, state: TabState) : Result(PageView, Text)
+  back_with_config(network, state, Net.default_config())
+end
+
+## Navigates forward in history using custom `Net.FetchConfig` `cfg`.
+fn forward_with_config(network: Network, state: TabState, cfg: Net.FetchConfig) : Result(
+  PageView,
+  Text
+)
   return Ok(render_state(state)) if state.forward_stack.empty?
   entry = case state.forward_stack.last
     Some(e): e
@@ -535,13 +584,26 @@ fn forward(network: Network, state: TabState) : Result(PageView, Text)
     scroll_y: 0.0
   )
   target = try Url.parse(entry.url)
-  load_url(network, trimmed_state, target, "GET", None, false)
+  load_url(network, trimmed_state, target, "GET", None, false, cfg)
+end
+
+## Navigates forward in history, returning `state` unchanged if `forward_stack` is empty.
+fn forward(network: Network, state: TabState) : Result(PageView, Text)
+  forward_with_config(network, state, Net.default_config())
+end
+
+## Reloads the current `state.url` using custom `Net.FetchConfig` `cfg`.
+fn reload_with_config(network: Network, state: TabState, cfg: Net.FetchConfig) : Result(
+  PageView,
+  Text
+)
+  target = try Url.parse(state.url)
+  load_url(network, state, target, "GET", None, false, cfg)
 end
 
 ## Reloads the current `state.url`.
 fn reload(network: Network, state: TabState) : Result(PageView, Text)
-  target = try Url.parse(state.url)
-  load_url(network, state, target, "GET", None, false)
+  reload_with_config(network, state, Net.default_config())
 end
 
 ## Resizes viewport dimensions and re-runs media queries + layout + paint without re-fetching.
@@ -570,13 +632,14 @@ fn toggle_checkbox(view: PageView, node_id: Int) : PageView
   render_state(st)
 end
 
-## Collects fields for `form_node_id` and submits via GET or POST over `network`.
-fn submit_form(
+## Collects fields for `form_node_id` and submits over `network` using `cfg`.
+fn submit_form_with_config(
   network: Network,
   view: PageView,
   form_node_id: Int,
   submit_name: Option(Text),
-  submit_value: Option(Text)
+  submit_value: Option(Text),
+  cfg: Net.FetchConfig
 ) : Result(PageView, Text)
   form = try Dom.forms(view.doc).find(fn(f) f.form_id == form_node_id end).or_fail(
     "form node #{form_node_id} not found"
@@ -613,7 +676,8 @@ fn submit_form(
       target0,
       "POST",
       Some((encoded.bytes, "application/x-www-form-urlencoded")),
-      true
+      true,
+      cfg
     )
   else
     var target = target0
@@ -624,18 +688,39 @@ fn submit_form(
     else
       "#{target0.query}&#{encoded}"
     end
-    load_url(network, view.state, target, "GET", None, true)
+    load_url(network, view.state, target, "GET", None, true, cfg)
   end
 end
 
-## Hit-tests `(x, y)` on `view.display_list` and performs navigation, checkbox toggle, or form submit.
-fn click_at(network: Network, view: PageView, x: Float, y: Float) : Result((PageView, Text), Text)
+## Collects fields for `form_node_id` and submits via GET or POST over `network`.
+fn submit_form(
+  network: Network,
+  view: PageView,
+  form_node_id: Int,
+  submit_name: Option(Text),
+  submit_value: Option(Text)
+) : Result(PageView, Text)
+  submit_form_with_config(
+    network,
+    view,
+    form_node_id,
+    submit_name,
+    submit_value,
+    Net.default_config()
+  )
+end
+
+## Hit-tests `(x, y)` on `view.display_list` and performs navigation, checkbox toggle, or form submit using `cfg`.
+fn click_at_with_config(network: Network, view: PageView, x: Float, y: Float, cfg: Net.FetchConfig) : Result(
+  (PageView, Text),
+  Text
+)
   case Paint.hit_test(view.display_list, x, y)
     None: Ok((view, "none"))
     Some(hr):
       case hr.kind
         Paint.HitLink(href: href):
-          next_view = try navigate(network, view.state, href)
+          next_view = try navigate_with_config(network, view.state, href, cfg)
           Ok((next_view, "navigated"))
         Paint.HitCheckbox(name: _, value: _, checked?: _):
           next_view = toggle_checkbox(view, hr.node_id)
@@ -647,10 +732,15 @@ fn click_at(network: Network, view: PageView, x: Float, y: Float) : Result((Page
         Paint.HitSubmit(form_node_id: fid, name: sname, value: sval):
           sn = if sname.empty?: None else: Some(sname)
           sv = if sname.empty?: None else: Some(sval)
-          next_view = try submit_form(network, view, fid, sn, sv)
+          next_view = try submit_form_with_config(network, view, fid, sn, sv, cfg)
           Ok((next_view, "submitted"))
       end
   end
+end
+
+## Hit-tests `(x, y)` on `view.display_list` and performs navigation, checkbox toggle, or form submit.
+fn click_at(network: Network, view: PageView, x: Float, y: Float) : Result((PageView, Text), Text)
+  click_at_with_config(network, view, x, y, Net.default_config())
 end
 
 test "session renders about:mobrowse, submits showcase form, and supports back/forward/resize"

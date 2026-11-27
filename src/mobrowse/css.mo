@@ -2,6 +2,12 @@
 module Mobrowse.Css
 expose Color(..),
 Length(..),
+CalcOp(..),
+CalcExpr(..),
+Position(..),
+TrackBound(..),
+GridTrack(..),
+GridPlacement(..),
 Declaration(..),
 AttrOp(..),
 AttrSelector(..),
@@ -15,12 +21,21 @@ rgba,
 color_to_css,
 parse_color,
 parse_length,
+parse_calc,
+eval_calc,
+parse_position,
+parse_z_index,
+parse_grid_tracks,
+default_grid_placement,
+parse_grid_placement,
 parse_float_lenient,
 strip_comments,
+split_ws_top_level,
 parse_declarations,
 parse_selector_list,
 parse_stylesheet,
-parse_stylesheet_for_width
+parse_stylesheet_for_width,
+parse_stylesheet_for_doc
 
 ## RGBA color with 0..255 channels.
 struct Color
@@ -30,6 +45,24 @@ struct Color
   a: Int
 end
 
+## Arithmetic operator inside CSS `calc(...)`.
+enum CalcOp
+  CalcAdd
+  CalcSub
+  CalcMul
+  CalcDiv
+end
+
+## Parsed CSS `calc(...)` expression AST.
+enum CalcExpr
+  CalcNum(Float)
+  CalcPx(Float)
+  CalcEm(Float)
+  CalcRem(Float)
+  CalcPercent(Float)
+  CalcBin(op: CalcOp, left: CalcExpr, right: CalcExpr)
+end
+
 ## CSS length unit.
 enum Length
   LenPx(Float)
@@ -37,6 +70,37 @@ enum Length
   LenRem(Float)
   LenPercent(Float)
   LenAuto
+  LenCalc(CalcExpr)
+end
+
+## CSS `position` property value.
+enum Position
+  PosStatic
+  PosRelative
+  PosAbsolute
+  PosFixed
+end
+
+## Min or max bound inside CSS `minmax(min, max)`.
+enum TrackBound
+  BoundLength(Length)
+  BoundFr(Float)
+  BoundAuto
+end
+
+## Single CSS Grid track sizing definition.
+enum GridTrack
+  TrackLength(Length)
+  TrackFr(Float)
+  TrackAuto
+  TrackMinMax(min_bound: TrackBound, max_bound: TrackBound)
+end
+
+## Parsed CSS `grid-column` / `grid-row` line placement and span.
+struct GridPlacement
+  start: Option(Int)
+  end_line: Option(Int)
+  span: Int
 end
 
 ## Single CSS property declaration.
@@ -118,11 +182,267 @@ fn clamp_byte(v: Int) : Int
   end
 end
 
+hex2_table = [
+  "00",
+  "01",
+  "02",
+  "03",
+  "04",
+  "05",
+  "06",
+  "07",
+  "08",
+  "09",
+  "0a",
+  "0b",
+  "0c",
+  "0d",
+  "0e",
+  "0f",
+  "10",
+  "11",
+  "12",
+  "13",
+  "14",
+  "15",
+  "16",
+  "17",
+  "18",
+  "19",
+  "1a",
+  "1b",
+  "1c",
+  "1d",
+  "1e",
+  "1f",
+  "20",
+  "21",
+  "22",
+  "23",
+  "24",
+  "25",
+  "26",
+  "27",
+  "28",
+  "29",
+  "2a",
+  "2b",
+  "2c",
+  "2d",
+  "2e",
+  "2f",
+  "30",
+  "31",
+  "32",
+  "33",
+  "34",
+  "35",
+  "36",
+  "37",
+  "38",
+  "39",
+  "3a",
+  "3b",
+  "3c",
+  "3d",
+  "3e",
+  "3f",
+  "40",
+  "41",
+  "42",
+  "43",
+  "44",
+  "45",
+  "46",
+  "47",
+  "48",
+  "49",
+  "4a",
+  "4b",
+  "4c",
+  "4d",
+  "4e",
+  "4f",
+  "50",
+  "51",
+  "52",
+  "53",
+  "54",
+  "55",
+  "56",
+  "57",
+  "58",
+  "59",
+  "5a",
+  "5b",
+  "5c",
+  "5d",
+  "5e",
+  "5f",
+  "60",
+  "61",
+  "62",
+  "63",
+  "64",
+  "65",
+  "66",
+  "67",
+  "68",
+  "69",
+  "6a",
+  "6b",
+  "6c",
+  "6d",
+  "6e",
+  "6f",
+  "70",
+  "71",
+  "72",
+  "73",
+  "74",
+  "75",
+  "76",
+  "77",
+  "78",
+  "79",
+  "7a",
+  "7b",
+  "7c",
+  "7d",
+  "7e",
+  "7f",
+  "80",
+  "81",
+  "82",
+  "83",
+  "84",
+  "85",
+  "86",
+  "87",
+  "88",
+  "89",
+  "8a",
+  "8b",
+  "8c",
+  "8d",
+  "8e",
+  "8f",
+  "90",
+  "91",
+  "92",
+  "93",
+  "94",
+  "95",
+  "96",
+  "97",
+  "98",
+  "99",
+  "9a",
+  "9b",
+  "9c",
+  "9d",
+  "9e",
+  "9f",
+  "a0",
+  "a1",
+  "a2",
+  "a3",
+  "a4",
+  "a5",
+  "a6",
+  "a7",
+  "a8",
+  "a9",
+  "aa",
+  "ab",
+  "ac",
+  "ad",
+  "ae",
+  "af",
+  "b0",
+  "b1",
+  "b2",
+  "b3",
+  "b4",
+  "b5",
+  "b6",
+  "b7",
+  "b8",
+  "b9",
+  "ba",
+  "bb",
+  "bc",
+  "bd",
+  "be",
+  "bf",
+  "c0",
+  "c1",
+  "c2",
+  "c3",
+  "c4",
+  "c5",
+  "c6",
+  "c7",
+  "c8",
+  "c9",
+  "ca",
+  "cb",
+  "cc",
+  "cd",
+  "ce",
+  "cf",
+  "d0",
+  "d1",
+  "d2",
+  "d3",
+  "d4",
+  "d5",
+  "d6",
+  "d7",
+  "d8",
+  "d9",
+  "da",
+  "db",
+  "dc",
+  "dd",
+  "de",
+  "df",
+  "e0",
+  "e1",
+  "e2",
+  "e3",
+  "e4",
+  "e5",
+  "e6",
+  "e7",
+  "e8",
+  "e9",
+  "ea",
+  "eb",
+  "ec",
+  "ed",
+  "ee",
+  "ef",
+  "f0",
+  "f1",
+  "f2",
+  "f3",
+  "f4",
+  "f5",
+  "f6",
+  "f7",
+  "f8",
+  "f9",
+  "fa",
+  "fb",
+  "fc",
+  "fd",
+  "fe",
+  "ff"
+]
+
 fn hex2(n: Int) : Text
-  digits = "0123456789abcdef".chars
-  hi = digits.get(clamp_byte(n).floor_div(16)) or '0'
-  lo = digits.get(clamp_byte(n).floor_mod(16)) or '0'
-  "#{hi}#{lo}"
+  hex2_table.get(clamp_byte(n)) or "00"
 end
 
 ## Formats `c` as `#rrggbb` or `rgba(r, g, b, a)`.
@@ -372,7 +692,241 @@ fn parse_color(raw: Text) : Option(Color)
   lookup_named_color(t)
 end
 
-## Parses a CSS length (`auto`, `0`, `px`, `em`, `rem`, `%`, `pt`).
+enum CalcTok
+  TokNum(Float)
+  TokDim(val: Float, unit: Text)
+  TokPlus
+  TokMinus
+  TokStar
+  TokSlash
+  TokLParen
+  TokRParen
+end
+
+fn read_calc_unit(bs: Bytes, i0: Int, n: Int) : (Option(Text), Int)
+  var i = i0
+  if i < n and (bs.get(i) or 0).to_int == 37
+    return (Some("%"), i + 1)
+  end
+  start = i
+  while i < n
+    b = (bs.get(i) or 0).to_int
+    if (b >= 97 and b <= 122) or (b >= 65 and b <= 90)
+      i += 1
+    else
+      break
+    end
+  end
+  return (None, i0) if i == start
+  (Some(slice_text(bs, start, i).ascii_lowercase), i)
+end
+
+fn tokenize_calc(raw: Text) : Option(List(CalcTok))
+  bs = raw.bytes
+  n = bs.size
+  var toks = []
+  var i = 0
+  var prev_val? = false
+  while i < n
+    b = (bs.get(i) or 0).to_int
+    if b == 32 or b == 9 or b == 10 or b == 13 or b == 12
+      i += 1
+      continue
+    end
+    if b == 40
+      toks = toks.append(TokLParen)
+      prev_val? = false
+      i += 1
+    else if b == 41
+      toks = toks.append(TokRParen)
+      prev_val? = true
+      i += 1
+    else if b == 42
+      toks = toks.append(TokStar)
+      prev_val? = false
+      i += 1
+    else if b == 47
+      toks = toks.append(TokSlash)
+      prev_val? = false
+      i += 1
+    else if (b == 43 or b == 45) and prev_val?
+      toks = toks.append(if b == 43: TokPlus else: TokMinus)
+      prev_val? = false
+      i += 1
+    else if (b == 43 or b == 45) and
+      not (
+        i + 1 < n and (
+          ((bs.get(i + 1) or 0).to_int >= 48 and (bs.get(i + 1) or 0).to_int <= 57) or
+            (bs.get(i + 1) or 0).to_int == 46
+        )
+      )
+      toks = toks.append(if b == 43: TokPlus else: TokMinus)
+      prev_val? = false
+      i += 1
+    else if (b >= 48 and b <= 57) or b == 46 or b == 43 or b == 45
+      num_start = i
+      if b == 43 or b == 45
+        i += 1
+      end
+      while i < n
+        cur = (bs.get(i) or 0).to_int
+        if (cur >= 48 and cur <= 57) or cur == 46
+          i += 1
+        else
+          break
+        end
+      end
+      num_val = try parse_float_lenient(slice_text(bs, num_start, i))
+      (unit_opt, next_i) = read_calc_unit(bs, i, n)
+      i = next_i
+      case unit_opt
+        None: toks = toks.append(TokNum(num_val))
+        Some(u):
+          if u == "px" or u == "em" or u == "rem" or u == "%" or u == "pt"
+            toks = toks.append(TokDim(val: num_val, unit: u))
+          else
+            return None
+          end
+      end
+      prev_val? = true
+    else if i + 5 <= n and slice_text(bs, i, i + 5).ascii_lowercase == "calc("
+      toks = toks.append(TokLParen)
+      prev_val? = false
+      i += 5
+    else
+      return None
+    end
+  end
+  Some(toks)
+end
+
+fn parse_calc_primary(toks: List(CalcTok), pos: Int) : Option((CalcExpr, Int))
+  tok = try toks.get(pos)
+  case tok
+    TokNum(v): Some((CalcNum(v), pos + 1))
+    TokDim(val: v, unit: u):
+      expr = if u == "px"
+        CalcPx(v)
+      else if u == "em"
+        CalcEm(v)
+      else if u == "rem"
+        CalcRem(v)
+      else if u == "%"
+        CalcPercent(v)
+      else
+        CalcPx(v * 1.333333)
+      end
+      Some((expr, pos + 1))
+    TokLParen:
+      (inner, after_inner) = try parse_calc_add(toks, pos + 1)
+      close_tok = try toks.get(after_inner)
+      case close_tok
+        TokRParen: Some((inner, after_inner + 1))
+        TokNum(_) | TokDim(val: _, unit: _) | TokPlus | TokMinus | TokStar | TokSlash | TokLParen: None
+      end
+    TokPlus | TokMinus | TokStar | TokSlash | TokRParen: None
+  end
+end
+
+fn parse_calc_unary(toks: List(CalcTok), pos: Int) : Option((CalcExpr, Int))
+  tok = try toks.get(pos)
+  case tok
+    TokPlus: parse_calc_unary(toks, pos + 1)
+    TokMinus:
+      (inner, next_pos) = try parse_calc_unary(toks, pos + 1)
+      Some((CalcBin(op: CalcMul, left: CalcNum(-1.0), right: inner), next_pos))
+    TokNum(_) | TokDim(val: _, unit: _) | TokStar | TokSlash | TokLParen | TokRParen: parse_calc_primary(
+      toks,
+      pos
+    )
+  end
+end
+
+fn parse_calc_mul(toks: List(CalcTok), pos: Int) : Option((CalcExpr, Int))
+  (lhs, p) = try parse_calc_unary(toks, pos)
+  var acc = lhs
+  var cur = p
+  while cur < toks.size
+    tok = try toks.get(cur)
+    case tok
+      TokStar:
+        (rhs, next_p) = try parse_calc_unary(toks, cur + 1)
+        acc = CalcBin(op: CalcMul, left: acc, right: rhs)
+        cur = next_p
+      TokSlash:
+        (rhs, next_p) = try parse_calc_unary(toks, cur + 1)
+        acc = CalcBin(op: CalcDiv, left: acc, right: rhs)
+        cur = next_p
+      TokNum(_) | TokDim(val: _, unit: _) | TokPlus | TokMinus | TokLParen | TokRParen: break
+    end
+  end
+  Some((acc, cur))
+end
+
+fn parse_calc_add(toks: List(CalcTok), pos: Int) : Option((CalcExpr, Int))
+  (lhs, p) = try parse_calc_mul(toks, pos)
+  var acc = lhs
+  var cur = p
+  while cur < toks.size
+    tok = try toks.get(cur)
+    case tok
+      TokPlus:
+        (rhs, next_p) = try parse_calc_mul(toks, cur + 1)
+        acc = CalcBin(op: CalcAdd, left: acc, right: rhs)
+        cur = next_p
+      TokMinus:
+        (rhs, next_p) = try parse_calc_mul(toks, cur + 1)
+        acc = CalcBin(op: CalcSub, left: acc, right: rhs)
+        cur = next_p
+      TokNum(_) | TokDim(val: _, unit: _) | TokStar | TokSlash | TokLParen | TokRParen: break
+    end
+  end
+  Some((acc, cur))
+end
+
+## Parses a CSS `calc(...)` expression into a `CalcExpr` AST.
+fn parse_calc(raw: Text) : Option(CalcExpr)
+  t = raw.trim
+  low = t.ascii_lowercase
+  return None if not low.starts_with?("calc(") or not t.ends_with?(")")
+  inner = slice_text(t.bytes, 5, t.bytes.size - 1).trim
+  return None if inner.empty?
+  toks = try tokenize_calc(inner)
+  return None if toks.empty?
+  (expr, end_pos) = try parse_calc_add(toks, 0)
+  return None if end_pos != toks.size
+  Some(expr)
+end
+
+## Evaluates a `CalcExpr` in CSS pixels (or scalar value) using optional percentage reference `ref_px` and `font_size`.
+fn eval_calc(expr: CalcExpr, ref_px: Option(Float), font_size: Float) : Option(Float)
+  val = case expr
+    CalcNum(v): Some(v)
+    CalcPx(v): Some(v)
+    CalcEm(v): Some(v * font_size)
+    CalcRem(v): Some(v * 16.0)
+    CalcPercent(p):
+      case ref_px
+        Some(rp): Some(rp * p / 100.0)
+        None: None
+      end
+    CalcBin(op: op, left: l, right: r):
+      lv = try eval_calc(l, ref_px, font_size)
+      rv = try eval_calc(r, ref_px, font_size)
+      case op
+        CalcAdd: Some(lv + rv)
+        CalcSub: Some(lv - rv)
+        CalcMul: Some(lv * rv)
+        CalcDiv: if rv == 0.0: None else: Some(lv / rv)
+      end
+  end
+  case val
+    None: None
+    Some(f): if f.nan? or f.infinite?: None else: Some(f)
+  end
+end
+
+## Parses a CSS length (`auto`, `0`, `px`, `em`, `rem`, `%`, `pt`, or `calc(...)`).
 fn parse_length(raw: Text) : Option(Length)
   examples
     parse_length("16px") == Some(LenPx(16.0))
@@ -386,6 +940,10 @@ fn parse_length(raw: Text) : Option(Length)
   return None if t.empty?
   return Some(LenAuto) if t == "auto"
   return Some(LenPx(0.0)) if t == "0"
+  if t.starts_with?("calc(") and t.ends_with?(")")
+    expr = try parse_calc(t)
+    return Some(LenCalc(expr))
+  end
   if t.ends_with?("px")
     n = try parse_float_lenient(slice_text(t.bytes, 0, t.bytes.size - 2))
     return Some(LenPx(n))
@@ -409,9 +967,91 @@ fn parse_length(raw: Text) : Option(Length)
   end
 end
 
+## Parses CSS `position` (`static`, `relative`, `absolute`, `fixed`, `sticky`).
+fn parse_position(raw: Text) : Option(Position)
+  case raw.trim.ascii_lowercase
+    "static": Some(PosStatic)
+    "relative" | "sticky": Some(PosRelative)
+    "absolute": Some(PosAbsolute)
+    "fixed": Some(PosFixed)
+    _: None
+  end
+end
+
+## Parses CSS `z-index` (`auto` -> `Some(None)`, integer -> `Some(Some(n))`).
+fn parse_z_index(raw: Text) : Option(Option(Int))
+  low = raw.trim.ascii_lowercase
+  return Some(None) if low == "auto"
+  case low.to_int
+    Some(n): Some(Some(n))
+    None: None
+  end
+end
+
+## Returns default CSS Grid placement (`auto`, span 1).
+fn default_grid_placement() : GridPlacement
+  GridPlacement(start: None, end_line: None, span: 1)
+end
+
+fn parse_grid_side(raw: Text) : Option((Option(Int), Option(Int)))
+  t = raw.trim.ascii_lowercase
+  return None if t.empty?
+  return Some((None, None)) if t == "auto"
+  if t.starts_with?("span")
+    rest = slice_text(t.bytes, 4, t.bytes.size).trim
+    sp = try rest.to_int
+    return None if sp <= 0
+    return Some((None, Some(sp)))
+  end
+  n = try t.to_int
+  return None if n == 0
+  Some((Some(n), None))
+end
+
+## Parses CSS `grid-column` / `grid-row` placement (`2`, `span 2`, `1 / 3`, `1 / -1`, `span 2 / span 2`).
+fn parse_grid_placement(raw: Text) : Option(GridPlacement)
+  t = raw.trim
+  return None if t.empty?
+  if not t.contains?("/")
+    (line_opt, span_opt) = try parse_grid_side(t)
+    return Some(GridPlacement(start: line_opt, end_line: None, span: span_opt or 1))
+  end
+  parts = t.split("/")
+  return None if parts.size != 2
+  (s_line, s_span) = try parse_grid_side(parts.get(0) or "")
+  (e_line, e_span) = try parse_grid_side(parts.get(1) or "")
+  span = case s_span
+    Some(sp0): sp0
+    None:
+      case e_span
+        Some(sp1): sp1
+        None:
+          case (s_line, e_line)
+            (Some(s), Some(e)) if s > 0 and e > s: e - s
+            (_, _): 1
+          end
+      end
+  end
+  Some(GridPlacement(start: s_line, end_line: e_line, span: if span < 1: 1 else: span))
+end
+
 ## Strips `/* ... */` CSS comments while preserving quoted strings.
 fn strip_comments(css: Text) : Text
   return css if not css.contains?("/*")
+  if not css.contains?("\"") and not css.contains?("'")
+    segs = css.split("/*")
+    var out = [segs.first or ""]
+    for seg in segs.drop(1)
+      if seg.contains?("*/")
+        parts = seg.split("*/")
+        rest = parts.drop(1).join("*/")
+        if not rest.empty?
+          out = out.append(rest)
+        end
+      end
+    end
+    return out.join("")
+  end
   bs = css.bytes
   n = bs.size
   var parts = []
@@ -467,6 +1107,7 @@ fn split_top_level(raw: Text, sep: Int) : List(Text)
   var i = 0
   var paren_depth = 0
   var bracket_depth = 0
+  var brace_depth = 0
   var quote = 0
   while i < n
     b = (bs.get(i) or 0).to_int
@@ -494,7 +1135,13 @@ fn split_top_level(raw: Text, sep: Int) : List(Text)
     else if b == 93 and bracket_depth > 0
       bracket_depth -= 1
       i += 1
-    else if b == sep and paren_depth == 0 and bracket_depth == 0
+    else if b == 123
+      brace_depth += 1
+      i += 1
+    else if b == 125 and brace_depth > 0
+      brace_depth -= 1
+      i += 1
+    else if b == sep and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0
       out = out.append(slice_text(bs, start, i))
       start = i + 1
       i += 1
@@ -508,36 +1155,367 @@ fn split_top_level(raw: Text, sep: Int) : List(Text)
   out
 end
 
-## Parses a CSS declaration block (`color: red; margin: 0 auto !important`).
-fn parse_declarations(raw: Text) : List(Declaration)
-  clean = strip_comments(raw)
+## Splits `raw` on ASCII whitespace at parenthesis/bracket depth 0 (preserving `calc(...)`, `repeat(...)`, etc.).
+fn split_ws_top_level(raw: Text) : List(Text)
+  if not raw.contains?("(") and not raw.contains?("\"") and not raw.contains?("'")
+    return raw.words
+  end
+  bs = raw.bytes
+  n = bs.size
   var out = []
-  for item in split_top_level(clean, 59)
-    trimmed = item.trim
-    continue if trimmed.empty?
-    bs = trimmed.bytes
+  var i = 0
+  var paren_depth = 0
+  var bracket_depth = 0
+  var quote = 0
+  while i < n
+    while i < n
+      b = (bs.get(i) or 0).to_int
+      break if not (b == 32 or b == 9 or b == 10 or b == 13 or b == 12)
+      i += 1
+    end
+    break if i >= n
+    start = i
+    while i < n
+      b = (bs.get(i) or 0).to_int
+      if quote != 0
+        if b == 92 and i + 1 < n
+          i += 2
+          continue
+        end
+        if b == quote
+          quote = 0
+        end
+        i += 1
+      else if b == 34 or b == 39
+        quote = b
+        i += 1
+      else if b == 40
+        paren_depth += 1
+        i += 1
+      else if b == 41 and paren_depth > 0
+        paren_depth -= 1
+        i += 1
+      else if b == 91
+        bracket_depth += 1
+        i += 1
+      else if b == 93 and bracket_depth > 0
+        bracket_depth -= 1
+        i += 1
+      else if (b == 32 or b == 9 or b == 10 or b == 13 or b == 12) and
+        paren_depth == 0 and
+        bracket_depth == 0
+        break
+      else
+        i += 1
+      end
+    end
+    tok = slice_text(bs, start, i).trim
+    if not tok.empty?
+      out = out.append(tok)
+    end
+  end
+  out
+end
+
+fn parse_track_bound(tok: Text) : Option(TrackBound)
+  low = tok.trim.ascii_lowercase
+  return None if low.empty?
+  if low == "auto" or low == "min-content" or low == "max-content"
+    return Some(BoundAuto)
+  end
+  if low.ends_with?("fr")
+    n = try parse_float_lenient(slice_text(low.bytes, 0, low.bytes.size - 2))
+    return Some(BoundFr(if n < 0.0: 0.0 else: n))
+  end
+  len = try parse_length(low)
+  Some(BoundLength(len))
+end
+
+fn parse_single_grid_track(tok: Text) : List(GridTrack)
+  low = tok.trim.ascii_lowercase
+  return [] if low.empty?
+  if low.starts_with?("minmax(") and low.ends_with?(")")
+    inner = slice_text(low.bytes, 7, low.bytes.size - 1)
+    parts = split_top_level(inner, 44)
+    if parts.size == 2
+      b0 = parse_track_bound(parts.get(0) or "") or BoundAuto
+      b1 = parse_track_bound(parts.get(1) or "") or BoundAuto
+      return [TrackMinMax(min_bound: b0, max_bound: b1)]
+    end
+    return []
+  end
+  if low.starts_with?("repeat(") and low.ends_with?(")")
+    inner = slice_text(low.bytes, 7, low.bytes.size - 1)
+    parts = split_top_level(inner, 44)
+    if parts.size >= 2
+      rep_raw = (parts.first or "").trim
+      tracks_raw = parts.drop(1).join(",")
+      sub = parse_grid_tracks(tracks_raw)
+      return [] if sub.empty?
+      if rep_raw == "auto-fill" or rep_raw == "auto-fit"
+        return sub
+      end
+      return case rep_raw.to_int
+        Some(cnt):
+          capped = if cnt < 0
+            0
+          else if cnt > 64
+            64
+          else
+            cnt
+          end
+          var out = []
+          var k = 0
+          while k < capped
+            out = out.concat(sub)
+            k += 1
+          end
+          out
+        None: []
+      end
+    end
+    return []
+  end
+  if low == "auto" or low == "min-content" or low == "max-content"
+    return [TrackAuto]
+  end
+  if low.ends_with?("fr")
+    return case parse_float_lenient(slice_text(low.bytes, 0, low.bytes.size - 2))
+      Some(f): [TrackFr(if f < 0.0: 0.0 else: f)]
+      None: []
+    end
+  end
+  case parse_length(low)
+    Some(len): [TrackLength(len)]
+    None: []
+  end
+end
+
+## Parses CSS `grid-template-columns` / `grid-template-rows` track lists (`repeat()`, `minmax()`, `fr`, `auto`, lengths).
+fn parse_grid_tracks(raw: Text) : List(GridTrack)
+  t = raw.trim
+  return [] if t.empty? or t.ascii_lowercase == "none"
+  var out = []
+  for tok in split_ws_top_level(t)
+    out = out.concat(parse_single_grid_track(tok))
+  end
+  out
+end
+
+fn supported_pseudo?(p: Text) : Bool
+  case p
+    "root" | "first-child" | "last-child" | "only-child" | "empty" | "link" | "any-link" | "checked" | "disabled": true
+    _: p.starts_with?("nth-child(") or p.starts_with?("not(")
+  end
+end
+
+fn selector_possible_in_doc?(
+  sel: ComplexSelector,
+  present_tags: Set(Text),
+  present_classes: Set(Text),
+  present_ids: Set(Text),
+  present_attrs: Set(Text)
+) : Bool
+  for (_, s) in sel.parts
+    return false if s.pseudo_element?
+    for p in s.pseudos
+      return false if not supported_pseudo?(p)
+    end
+    if s.id is Some(id_name)
+      return false if not present_ids.has?(id_name)
+    end
+    case s.tag
+      Some(t) if t != "*": return false if not present_tags.has?(t)
+      Some(_): Unit
+      None: Unit
+    end
+    for cls in s.classes
+      return false if not present_classes.has?(cls)
+    end
+    for a in s.attrs
+      return false if not present_attrs.has?(a.name)
+    end
+  end
+  true
+end
+
+fn supported_box_prop?(prop: Text) : Bool
+  case prop
+    "display" | "color" | "background-color" | "background" | "box-sizing" | "width" | "height" | "min-width" | "max-width": true
+    "margin" | "margin-top" | "margin-right" | "margin-bottom" | "margin-left" | "margin-inline" | "margin-block" | "margin-block-start" | "margin-block-end" | "margin-inline-start" | "margin-inline-end": true
+    "padding" | "padding-top" | "padding-right" | "padding-bottom" | "padding-left" | "padding-inline" | "padding-block" | "padding-block-start" | "padding-block-end" | "padding-inline-start" | "padding-inline-end": true
+    "border" | "border-top" | "border-right" | "border-bottom" | "border-left" | "border-color" | "border-width" | "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width" | "border-radius": true
+    _: false
+  end
+end
+
+fn supported_layout_text_prop?(prop: Text) : Bool
+  case prop
+    "font-size" | "line-height" | "font-weight" | "font-style" | "font-family" | "text-decoration" | "text-decoration-line" | "text-align": true
+    "flex-direction" | "justify-content" | "align-items" | "flex-grow" | "flex-shrink" | "flex" | "opacity" | "white-space" | "visibility": true
+    "gap" | "grid-gap" | "row-gap" | "grid-row-gap" | "column-gap" | "grid-column-gap" | "grid-template-columns" | "grid-template-rows" | "grid-column" | "grid-column-start" | "grid-column-end" | "grid-row" | "grid-row-start" | "grid-row-end": true
+    "position" | "top" | "right" | "bottom" | "left" | "inset" | "inset-inline" | "inset-block" | "z-index": true
+    _: false
+  end
+end
+
+fn supported_property?(prop: Text) : Bool
+  prop.starts_with?("--") or supported_box_prop?(prop) or supported_layout_text_prop?(prop)
+end
+
+fn find_decl_value_end(bs: Bytes, start: Int, to: Int, allow_braces?: Bool) : (Int, Int, Bool)
+  var i = start
+  var paren_depth = 0
+  var bracket_depth = 0
+  var brace_depth = 0
+  var quote = 0
+  while i < to
+    b = (bs.get(i) or 0).to_int
+    if quote != 0
+      if b == 92 and i + 1 < to
+        i += 2
+        continue
+      end
+      if b == quote
+        quote = 0
+      end
+    else if b == 34 or b == 39
+      quote = b
+    else if b == 40
+      paren_depth += 1
+    else if b == 41 and paren_depth > 0
+      paren_depth -= 1
+    else if b == 91
+      bracket_depth += 1
+    else if b == 93 and bracket_depth > 0
+      bracket_depth -= 1
+    else if b == 123
+      if not allow_braces? and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0
+        close_idx = find_matching_brace(bs, i, to)
+        next_pos = if close_idx < to: close_idx + 1 else: to
+        return (i, next_pos, true)
+      end
+      brace_depth += 1
+    else if b == 125 and brace_depth > 0
+      brace_depth -= 1
+    else if b == 59 and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0
+      return (i, i + 1, false)
+    end
+    i += 1
+  end
+  (to, to, false)
+end
+
+fn parse_declarations_range(bs: Bytes, from: Int, to: Int, filter_supported?: Bool) : List(
+  Declaration
+)
+  var out = []
+  var i = from
+  while i < to
+    while i < to
+      b = (bs.get(i) or 0).to_int
+      break if not (ws_byte?(b) or b == 59)
+      i += 1
+    end
+    break if i >= to
+
+    prop_start = i
     var colon_idx = -1
-    var i = 0
-    while i < bs.size
-      if (bs.get(i) or 0).to_int == 58
+    var hit_brace = false
+    var hit_semi = false
+    var quote = 0
+    while i < to
+      b = (bs.get(i) or 0).to_int
+      if quote != 0
+        if b == 92 and i + 1 < to
+          i += 2
+          continue
+        end
+        if b == quote
+          quote = 0
+        end
+      else if b == 34 or b == 39
+        quote = b
+      else if b == 58
         colon_idx = i
+        break
+      else if b == 59
+        hit_semi = true
+        break
+      else if b == 123
+        hit_brace = true
         break
       end
       i += 1
     end
-    continue if colon_idx <= 0
-    prop = slice_text(bs, 0, colon_idx).trim.ascii_lowercase
-    val_raw = slice_text(bs, colon_idx + 1, bs.size).trim
-    continue if prop.empty? or val_raw.empty?
-    low_val = val_raw.ascii_lowercase
-    if low_val.ends_with?("!important")
-      stripped = slice_text(val_raw.bytes, 0, val_raw.bytes.size - 10).trim
-      out = out.append(Declaration(property: prop, value: stripped, important?: true))
+
+    if hit_brace
+      close_idx = find_matching_brace(bs, i, to)
+      i = if close_idx < to: close_idx + 1 else: to
+      continue
+    end
+    if hit_semi or colon_idx < 0
+      if i < to
+        i += 1
+      end
+      continue
+    end
+
+    var ps = prop_start
+    var pe = colon_idx
+    while ps < pe and ws_byte?((bs.get(ps) or 0).to_int)
+      ps += 1
+    end
+    while pe > ps and ws_byte?((bs.get(pe - 1) or 0).to_int)
+      pe -= 1
+    end
+
+    raw_prop = slice_text(bs, ps, pe)
+    is_custom? = raw_prop.starts_with?("--")
+    prop = if is_custom?: raw_prop else: raw_prop.ascii_lowercase
+    val_search_start = colon_idx + 1
+
+    if prop.empty? or (filter_supported? and not supported_property?(prop))
+      (_, next_i, _) = find_decl_value_end(bs, val_search_start, to, is_custom?)
+      i = next_i
+      continue
+    end
+
+    (val_end, next_i, nested?) = find_decl_value_end(bs, val_search_start, to, is_custom?)
+    i = next_i
+    continue if nested?
+
+    var vs = val_search_start
+    var ve = val_end
+    while vs < ve and ws_byte?((bs.get(vs) or 0).to_int)
+      vs += 1
+    end
+    while ve > vs and ws_byte?((bs.get(ve - 1) or 0).to_int)
+      ve -= 1
+    end
+    continue if ve <= vs
+
+    val_raw = slice_text(bs, vs, ve)
+    if val_raw.byte_count >= 10 and val_raw.contains?("!")
+      low_val = val_raw.ascii_lowercase
+      if low_val.ends_with?("!important")
+        stripped = slice_text(val_raw.bytes, 0, val_raw.bytes.size - 10).trim
+        out = out.append(Declaration(property: prop, value: stripped, important?: true))
+      else
+        out = out.append(Declaration(property: prop, value: val_raw, important?: false))
+      end
     else
       out = out.append(Declaration(property: prop, value: val_raw, important?: false))
     end
   end
   out
+end
+
+## Parses a CSS declaration block (`color: red; margin: 0 auto !important`), preserving `--*` custom property names.
+fn parse_declarations(raw: Text) : List(Declaration)
+  clean = strip_comments(raw)
+  bs = clean.bytes
+  parse_declarations_range(bs, 0, bs.size, false)
 end
 
 fn ws_byte?(b: Int) : Bool
@@ -599,7 +1577,70 @@ fn parse_attr_selector(raw: Text) : Option(AttrSelector)
   Some(AttrSelector(name: aname, op: op, value: unquoted))
 end
 
-fn parse_simple_selector(bs: Bytes, start: Int, n: Int) : Option((SimpleSelector, Int))
+fn read_css_ident(bs: Bytes, start: Int, n: Int) : Option((Text, Int))
+  var i = start
+  var saw_escape = false
+  var parts = []
+  var seg_start = start
+  while i < n
+    b = (bs.get(i) or 0).to_int
+    if ident_char?(b)
+      i += 1
+    else if b == 92 and i + 1 < n
+      saw_escape = true
+      if i > seg_start
+        parts = parts.append(slice_text(bs, seg_start, i))
+      end
+      i += 1
+      next_b = (bs.get(i) or 0).to_int
+      if hex_val(next_b) is Some(_)
+        var cp = 0
+        var digits = 0
+        while i < n and digits < 6
+          case hex_val((bs.get(i) or 0).to_int)
+            Some(hv):
+              cp = cp * 16 + hv
+              i += 1
+              digits += 1
+            None: break
+          end
+        end
+        if i < n and ws_byte?((bs.get(i) or 0).to_int)
+          i += 1
+        end
+        if cp > 0 and cp <= 0x10FFFF and (cp < 0xD800 or cp > 0xDFFF)
+          if cp.to_char is Some(ch)
+            parts = parts.append(ch.to_text)
+          end
+        end
+      else
+        if next_b.to_char is Some(ch)
+          parts = parts.append(ch.to_text)
+        end
+        i += 1
+      end
+      seg_start = i
+    else
+      break
+    end
+  end
+  return None if i == start
+  if not saw_escape
+    Some((slice_text(bs, start, i), i))
+  else
+    if i > seg_start
+      parts = parts.append(slice_text(bs, seg_start, i))
+    end
+    Some((parts.join(""), i))
+  end
+end
+
+fn parse_simple_selector(
+  bs: Bytes,
+  start: Int,
+  n: Int,
+  doc_filter: Option((Set(Text), Set(Text), Set(Text), Set(Text)))
+) : Option((SimpleSelector, Int))
   var tag = None
   var id = None
   var classes = []
@@ -620,7 +1661,11 @@ fn parse_simple_selector(bs: Bytes, start: Int, n: Int) : Option((SimpleSelector
       while i < n and ident_char?((bs.get(i) or 0).to_int)
         i += 1
       end
-      tag = Some(slice_text(bs, t_start, i).ascii_lowercase)
+      t_low = slice_text(bs, t_start, i).ascii_lowercase
+      if doc_filter is Some((ptags, _, _, _))
+        return None if not ptags.has?(t_low)
+      end
+      tag = Some(t_low)
       consumed = true
     end
   end
@@ -629,21 +1674,21 @@ fn parse_simple_selector(bs: Bytes, start: Int, n: Int) : Option((SimpleSelector
     b = (bs.get(i) or 0).to_int
     if b == 35
       i += 1
-      id_start = i
-      while i < n and ident_char?((bs.get(i) or 0).to_int)
-        i += 1
+      (id_text, next_i) = try read_css_ident(bs, i, n)
+      if doc_filter is Some((_, _, pids, _))
+        return None if not pids.has?(id_text)
       end
-      return None if i == id_start
-      id = Some(slice_text(bs, id_start, i))
+      id = Some(id_text)
+      i = next_i
       consumed = true
     else if b == 46
       i += 1
-      c_start = i
-      while i < n and ident_char?((bs.get(i) or 0).to_int)
-        i += 1
+      (cls_text, next_i) = try read_css_ident(bs, i, n)
+      if doc_filter is Some((_, pcls, _, _))
+        return None if not pcls.has?(cls_text)
       end
-      return None if i == c_start
-      classes = classes.append(slice_text(bs, c_start, i))
+      classes = classes.append(cls_text)
+      i = next_i
       consumed = true
     else if b == 91
       i += 1
@@ -668,12 +1713,16 @@ fn parse_simple_selector(bs: Bytes, start: Int, n: Int) : Option((SimpleSelector
       end
       return None if i >= n
       attr_sel = try parse_attr_selector(slice_text(bs, a_start, i))
+      if doc_filter is Some((_, _, _, pattrs))
+        return None if not pattrs.has?(attr_sel.name)
+      end
       attrs = attrs.append(attr_sel)
       i += 1
       consumed = true
     else if b == 58
       i += 1
       if i < n and (bs.get(i) or 0).to_int == 58
+        return None if doc_filter is Some(_)
         pseudo_element? = true
         i += 1
       end
@@ -703,8 +1752,12 @@ fn parse_simple_selector(bs: Bytes, start: Int, n: Int) : Option((SimpleSelector
         i += 1
       end
       if pname == "before" or pname == "after" or pname == "placeholder"
+        return None if doc_filter is Some(_)
         pseudo_element? = true
       else
+        if doc_filter is Some(_)
+          return None if not supported_pseudo?(pname)
+        end
         pseudos = pseudos.append(pname)
       end
       consumed = true
@@ -743,14 +1796,23 @@ fn compute_specificity(parts: List((Option(Combinator), SimpleSelector))) : (Int
   (ids, cls, tags)
 end
 
-fn parse_complex_selector(raw: Text) : Option(ComplexSelector)
-  t = raw.trim
-  return None if t.empty?
-  bs = t.bytes
-  n = bs.size
+fn parse_complex_selector_range(
+  bs: Bytes,
+  from0: Int,
+  to0: Int,
+  doc_filter: Option((Set(Text), Set(Text), Set(Text), Set(Text)))
+) : Option(ComplexSelector)
+  var i = from0
+  var n = to0
+  while i < n and ws_byte?((bs.get(i) or 0).to_int)
+    i += 1
+  end
+  while n > i and ws_byte?((bs.get(n - 1) or 0).to_int)
+    n -= 1
+  end
+  return None if i >= n
   var parts = []
-  var i = 0
-  (first_simple, next_i) = try parse_simple_selector(bs, i, n)
+  (first_simple, next_i) = try parse_simple_selector(bs, i, n, doc_filter)
   parts = parts.append((None, first_simple))
   i = next_i
 
@@ -778,7 +1840,7 @@ fn parse_complex_selector(raw: Text) : Option(ComplexSelector)
     while i < n and ws_byte?((bs.get(i) or 0).to_int)
       i += 1
     end
-    (next_simple, after_i) = try parse_simple_selector(bs, i, n)
+    (next_simple, after_i) = try parse_simple_selector(bs, i, n, doc_filter)
     parts = parts.append((Some(comb), next_simple))
     i = after_i
   end
@@ -786,16 +1848,75 @@ fn parse_complex_selector(raw: Text) : Option(ComplexSelector)
   Some(ComplexSelector(parts: parts, specificity: compute_specificity(parts)))
 end
 
-## Parses a comma-separated CSS selector list (skipping any invalid/unsupported selector).
-fn parse_selector_list(raw: Text) : List(ComplexSelector)
+fn parse_selector_list_range(
+  bs: Bytes,
+  from: Int,
+  to: Int,
+  doc_filter: Option((Set(Text), Set(Text), Set(Text), Set(Text)))
+) : List(ComplexSelector)
   var out = []
-  for seg in split_top_level(raw, 44)
-    case parse_complex_selector(seg)
-      Some(cs): out = out.append(cs)
-      None: Unit
+  var start = from
+  var i = from
+  var paren_depth = 0
+  var bracket_depth = 0
+  var brace_depth = 0
+  var quote = 0
+  while i < to
+    b = (bs.get(i) or 0).to_int
+    if quote != 0
+      if b == 92 and i + 1 < to
+        i += 2
+        continue
+      end
+      if b == quote
+        quote = 0
+      end
+      i += 1
+    else if b == 34 or b == 39
+      quote = b
+      i += 1
+    else if b == 92 and i + 1 < to
+      i += 2
+    else if b == 40
+      paren_depth += 1
+      i += 1
+    else if b == 41 and paren_depth > 0
+      paren_depth -= 1
+      i += 1
+    else if b == 91
+      bracket_depth += 1
+      i += 1
+    else if b == 93 and bracket_depth > 0
+      bracket_depth -= 1
+      i += 1
+    else if b == 123
+      brace_depth += 1
+      i += 1
+    else if b == 125 and brace_depth > 0
+      brace_depth -= 1
+      i += 1
+    else if b == 44 and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0
+      if parse_complex_selector_range(bs, start, i, doc_filter) is Some(cs)
+        out = out.append(cs)
+      end
+      start = i + 1
+      i += 1
+    else
+      i += 1
+    end
+  end
+  if start < to
+    if parse_complex_selector_range(bs, start, to, doc_filter) is Some(cs)
+      out = out.append(cs)
     end
   end
   out
+end
+
+## Parses a comma-separated CSS selector list (skipping any invalid/unsupported selector).
+fn parse_selector_list(raw: Text) : List(ComplexSelector)
+  bs = raw.bytes
+  parse_selector_list_range(bs, 0, bs.size, None)
 end
 
 fn find_matching_brace(bs: Bytes, open_idx: Int, n: Int) : Int
@@ -841,46 +1962,79 @@ fn extract_media_feature(low: Text, feature: Text) : Option(Length)
   None
 end
 
+fn media_length_px(len: Length) : Option(Float)
+  case len
+    LenPx(v): Some(v)
+    LenRem(v): Some(v * 16.0)
+    LenEm(v): Some(v * 16.0)
+    LenPercent(_) | LenAuto | LenCalc(_): None
+  end
+end
+
 fn media_matches?(prelude: Text, viewport_w: Float) : Bool
   low = prelude.ascii_lowercase
   return false if low.contains?("print") and
     not low.contains?("screen") and
     not low.contains?("all")
+  return false if low.contains?("prefers-color-scheme") and
+    low.contains?("dark") and
+    not low.contains?("light")
   if low.contains?("max-width")
     case extract_media_feature(low, "max-width")
-      Some(LenPx(max_w)): return false if viewport_w > max_w
-      Some(_): Unit
+      Some(len):
+        if media_length_px(len) is Some(max_w)
+          return false if viewport_w > max_w
+        end
       None: Unit
     end
   end
   if low.contains?("min-width")
     case extract_media_feature(low, "min-width")
-      Some(LenPx(min_w)): return false if viewport_w < min_w
-      Some(_): Unit
+      Some(len):
+        if media_length_px(len) is Some(min_w)
+          return false if viewport_w < min_w
+        end
       None: Unit
     end
   end
   true
 end
 
-fn parse_rules_inner(clean: Text, viewport_w: Float, acc: List(Rule)) : List(Rule)
-  bs = clean.bytes
-  n = bs.size
+fn parse_rules_range(
+  bs: Bytes,
+  from: Int,
+  to: Int,
+  viewport_w: Float,
+  doc_filter: Option((Set(Text), Set(Text), Set(Text), Set(Text))),
+  acc: List(Rule)
+) : List(Rule)
   var rules = acc
-  var i = 0
-  while i < n
-    while i < n and ws_byte?((bs.get(i) or 0).to_int)
-      i += 1
+  var i = from
+  var block_depth = 0
+  filter_props? = doc_filter is Some(_)
+  while i < to
+    while i < to
+      wb = (bs.get(i) or 0).to_int
+      if ws_byte?(wb)
+        i += 1
+      else if wb == 125
+        if block_depth > 0
+          block_depth -= 1
+        end
+        i += 1
+      else
+        break
+      end
     end
-    break if i >= n
+    break if i >= to
     start = i
     var quote = 0
     var hit_brace = false
     var hit_semi = false
-    while i < n
+    while i < to
       b = (bs.get(i) or 0).to_int
       if quote != 0
-        if b == 92 and i + 1 < n
+        if b == 92 and i + 1 < to
           i += 2
           continue
         end
@@ -903,22 +2057,40 @@ fn parse_rules_inner(clean: Text, viewport_w: Float, acc: List(Rule)) : List(Rul
       continue
     end
     break if not hit_brace
-    prelude = slice_text(bs, start, i).trim
-    close_idx = find_matching_brace(bs, i, n)
-    body = slice_text(bs, i + 1, close_idx)
-    i = if close_idx < n: close_idx + 1 else: n
-    if prelude.starts_with?("@")
+    var ps = start
+    var pe = i
+    while ps < pe and ws_byte?((bs.get(ps) or 0).to_int)
+      ps += 1
+    end
+    while pe > ps and ws_byte?((bs.get(pe - 1) or 0).to_int)
+      pe -= 1
+    end
+
+    if ps < pe and (bs.get(ps) or 0).to_int == 64
+      prelude = slice_text(bs, ps, pe)
       low_p = prelude.ascii_lowercase
-      if low_p.starts_with?("@media")
-        if media_matches?(prelude, viewport_w)
-          rules = parse_rules_inner(body, viewport_w, rules)
-        end
+      if (low_p.starts_with?("@media") and media_matches?(prelude, viewport_w)) or
+        low_p.starts_with?("@layer") or
+        low_p.starts_with?("@supports")
+        block_depth += 1
+        i += 1
+      else
+        close_idx = find_matching_brace(bs, i, to)
+        i = if close_idx < to: close_idx + 1 else: to
       end
       continue
     end
-    sels = parse_selector_list(prelude)
-    decls = parse_declarations(body)
-    if not sels.empty? and not decls.empty?
+
+    close_idx = find_matching_brace(bs, i, to)
+    body_start = i + 1
+    body_end = close_idx
+    i = if close_idx < to: close_idx + 1 else: to
+
+    continue if ps >= pe
+    sels = parse_selector_list_range(bs, ps, pe, doc_filter)
+    continue if sels.empty?
+    decls = parse_declarations_range(bs, body_start, body_end, filter_props?)
+    if not decls.empty?
       rules = rules.append(Rule(selectors: sels, declarations: decls))
     end
   end
@@ -933,7 +2105,31 @@ end
 ## Parses a CSS stylesheet evaluating `@media (min-width / max-width)` queries against `viewport_w`.
 fn parse_stylesheet_for_width(css: Text, viewport_w: Float) : Stylesheet
   clean = strip_comments(css)
-  Stylesheet(rules: parse_rules_inner(clean, viewport_w, []))
+  bs = clean.bytes
+  Stylesheet(rules: parse_rules_range(bs, 0, bs.size, viewport_w, None, []))
+end
+
+## Parses a CSS stylesheet pruning selectors and properties unreachable in the given document summary.
+fn parse_stylesheet_for_doc(
+  css: Text,
+  viewport_w: Float,
+  present_tags: Set(Text),
+  present_classes: Set(Text),
+  present_ids: Set(Text),
+  present_attrs: Set(Text)
+) : Stylesheet
+  clean = strip_comments(css)
+  bs = clean.bytes
+  Stylesheet(
+    rules: parse_rules_range(
+      bs,
+      0,
+      bs.size,
+      viewport_w,
+      Some((present_tags, present_classes, present_ids, present_attrs)),
+      []
+    )
+  )
 end
 
 test "CSS parser parses rules, specificity, media queries, comments, and inline styles"
@@ -959,4 +2155,73 @@ test "CSS parser parses rules, specificity, media queries, comments, and inline 
   ws_css = "@media only screen and (min-width : 300px) and (max-width : 750px) { .m { display: none; } }"
   assert parse_stylesheet_for_width(ws_css, 390.0).rules.size == 1
   assert parse_stylesheet_for_width(ws_css, 1280.0).rules.size == 0
+end
+
+test "CSS parser unwraps @layer/@supports, rem media queries, escaped selectors, --*, calc, grid, and position"
+  tw_css = """
+    @layer properties;
+    @layer theme {
+      :root, :host { --Spacing-Base: .25rem; --color-ink: #1c2d27; }
+    }
+    @layer utilities {
+      @supports (display: grid) {
+        .grid { display: grid; }
+      }
+      .gap-1\\.5 { gap: calc(var(--Spacing-Base) * 6); }
+      @media (min-width: 48rem) {
+        .md\\:grid-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      }
+    }
+    """
+  desktop = parse_stylesheet_for_width(tw_css, 1280.0)
+  mobile = parse_stylesheet_for_width(tw_css, 390.0)
+  assert desktop.rules.size == 4
+  assert mobile.rules.size == 3
+
+  r_theme = desktop.rules.get(0) or stop "theme rule"
+  assert (r_theme.declarations.get(0) or stop "d0").property == "--Spacing-Base"
+
+  r_gap = desktop.rules.get(2) or stop "gap rule"
+  assert (r_gap.selectors.first or stop "gap sel").parts.first.map(fn(p) p.1.classes end) ==
+    Some(["gap-1.5"])
+
+  r_md = desktop.rules.get(3) or stop "md rule"
+  assert (r_md.selectors.first or stop "md sel").parts.first.map(fn(p) p.1.classes end) ==
+    Some(["md:grid-cols-3"])
+
+  c1 = parse_calc("calc(100% - 20px)") or stop "c1"
+  assert eval_calc(c1, Some(500.0), 16.0) == Some(480.0)
+  c2 = parse_calc("calc(calc(.25rem * 4) + 2em)") or stop "c2"
+  assert eval_calc(c2, None, 10.0) == Some(36.0)
+  c3 = parse_calc("calc(1 / .5)") or stop "c3"
+  assert eval_calc(c3, None, 16.0) == Some(2.0)
+  assert parse_calc("calc(10px / 0)").map(fn(e) eval_calc(e, None, 16.0) end) == Some(None)
+
+  tracks = parse_grid_tracks("200px repeat(2, minmax(0, 1fr)) auto")
+  assert tracks.size == 4
+  assert parse_grid_placement("span 2 / span 2") ==
+    Some(GridPlacement(start: None, end_line: None, span: 2))
+  assert parse_grid_placement("2 / 5") ==
+    Some(GridPlacement(start: Some(2), end_line: Some(5), span: 3))
+  assert parse_grid_placement("1 / -1") ==
+    Some(GridPlacement(start: Some(1), end_line: Some(-1), span: 1))
+  assert parse_position("fixed") == Some(PosFixed)
+  assert parse_z_index("50") == Some(Some(50))
+  assert parse_z_index("auto") == Some(None)
+
+  pruned = parse_stylesheet_for_doc(
+    """
+      .missing { mask-image: url(data:image/svg+xml,ignored); color: red; }
+      div.present { mask-image: url(x); padding: 8px; --brand: #123456; }
+      @layer base { span[data-keep] { margin-top: 4px; } }
+      """,
+    1280.0,
+    ["div", "span"].to_set,
+    ["present"].to_set,
+    Set.empty,
+    ["data-keep"].to_set
+  )
+  assert pruned.rules.size == 2
+  assert (pruned.rules.get(0) or stop "pruned0").declarations.size == 2
+  assert (pruned.rules.get(1) or stop "pruned1").declarations.size == 1
 end

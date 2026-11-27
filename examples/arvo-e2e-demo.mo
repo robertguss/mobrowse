@@ -48,6 +48,8 @@ api
   post "/logout" post_logout
   get "/tasks" show_tasks
   post "/tasks" create_task
+  patch "/tasks/:id" update_task
+  delete "/tasks/:id" delete_task
   get "/inertia/tasks" inertia_tasks
   get "/broken-mobile" broken_mobile
 
@@ -288,6 +290,81 @@ fn create_task(req: Api.Request, member: Member, db: Sqlite.Database, rng: Secur
   Ok(Flash.attach(res, rng, key, Flash.with_notice("Task created: #{title}"), sec?))
 end
 
+fn update_task(
+  req: Api.Request,
+  member: Member,
+  db: Sqlite.Database,
+  rng: SecureRandom,
+  env: Env,
+  id: Int
+) : Result(Api.Response, AppError)
+  return Ok(Api.text_response(403, "CSRF mismatch")) if not Auth.require_csrf(req, member.session)
+  rows = try db.query("SELECT id, title, status FROM tasks WHERE id = ?", [Sqlite.Integer(id)])
+    .map_error(fn(e) ServerFailed(reason: "#{e}") end)
+  existing = try (
+    try Sqlite.decode_optional[TaskRow](rows).map_error(fn(e) ServerFailed(reason: e.to_text) end)
+  ).or_fail(BadInput(reason: "task not found"))
+
+  ct = (req.header("Content-Type") or "").ascii_lowercase
+  var next_title = existing.title
+  var next_status = existing.status
+  if ct.contains?("json")
+    body_txt = try req.body.decode_utf8.or_fail(BadInput(reason: "invalid UTF-8 JSON body"))
+    doc = try Json.parse(body_txt).map_error(fn(e) BadInput(reason: e.to_text) end)
+    if doc.text_at("title") is Some(t)
+      next_title = t.trim
+    end
+    if doc.text_at("status") is Some(s)
+      next_status = s.trim
+    end
+  else
+    fields = try Form.parse_urlencoded(req).map_error(fn(e) BadInput(reason: "#{e}") end)
+    if Form.field(fields, "title") is Some(t)
+      next_title = t.trim
+    end
+    if Form.field(fields, "status") is Some(s)
+      next_status = s.trim
+    end
+  end
+  if next_title.empty? or next_status.empty?
+    return Error(BadInput(reason: "task title and status must be non-empty"))
+  end
+  _upd = try db.execute(
+    "UPDATE tasks SET title = ?, status = ? WHERE id = ?",
+    [Sqlite.String(next_title), Sqlite.String(next_status), Sqlite.Integer(id)]
+  ).map_error(fn(e) ServerFailed(reason: "#{e}") end)
+  key = try secret_key(env)
+  sec? = (env.get("ARVO_INSECURE_COOKIES") or "0") != "1"
+  res = Api.redirect_see_other("/tasks")
+  Ok(
+    Flash.attach(
+      res,
+      rng,
+      key,
+      Flash.with_notice("Task updated: #{next_title} (#{next_status})"),
+      sec?
+    )
+  )
+end
+
+fn delete_task(
+  req: Api.Request,
+  member: Member,
+  db: Sqlite.Database,
+  rng: SecureRandom,
+  env: Env,
+  id: Int
+) : Result(Api.Response, AppError)
+  return Ok(Api.text_response(403, "CSRF mismatch")) if not Auth.require_csrf(req, member.session)
+  _del = try db.execute("DELETE FROM tasks WHERE id = ?", [Sqlite.Integer(id)]).map_error(
+    fn(e) ServerFailed(reason: "#{e}") end
+  )
+  key = try secret_key(env)
+  sec? = (env.get("ARVO_INSECURE_COOKIES") or "0") != "1"
+  res = Api.redirect_see_other("/tasks")
+  Ok(Flash.attach(res, rng, key, Flash.with_notice("Task deleted: ##{id}"), sec?))
+end
+
 fn inertia_tasks(req: Api.Request, member: Member, db: Sqlite.Database) : Result(
   Api.Response,
   AppError
@@ -296,7 +373,10 @@ fn inertia_tasks(req: Api.Request, member: Member, db: Sqlite.Database) : Result
     fn(e) ServerFailed(reason: "#{e}") end
   )
   tasks = try Sqlite.decode[TaskRow](rows).map_error(fn(e) ServerFailed(reason: e.to_text) end)
-  cfg = Inertia.dev_config("Arvo Tasks", "http://127.0.0.1:5173", "src/main.tsx", "")
+  cfg = Inertia.dev_config("Arvo Tasks", "http://127.0.0.1:5173", "src/main.tsx", "v2")
+  if Inertia.check_version(req, cfg) is Some(conflict)
+    return Ok(conflict)
+  end
   props = {
     "tasks": tasks.map(fn(t) Json.Object({"id": Json.int(t.id), "title": Json.String(t.title)}) end)
       .to_json
@@ -410,10 +490,63 @@ test "Inertia v2 HTML shell data-page and X-Inertia JSON responses decode cleanl
   assert p1.url == "/inertia/tasks"
 
   # X-Inertia: true XHR JSON response
-  b_xhr = Arvo.with_inertia(b5, "dev")
+  b_xhr = Arvo.with_inertia(b5, p1.version)
   assert Arvo.visit(b_xhr, app, "/inertia/tasks") is Ok(b6)
   assert Arvo.inertia_page(b6) is Ok(p2)
   assert p2.component == "Tasks/Index"
+
+  # Stale X-Inertia-Version triggers HTTP 409 + X-Inertia-Location and follow_inertia_location reloads 200 HTML shell
+  b_stale = Arvo.with_inertia(b5, "stale-v1")
+  assert Arvo.visit(b_stale, app, "/inertia/tasks") is Ok(b409)
+  assert Arvo.status(b409) == 409
+  assert Arvo.header(b409, "X-Inertia-Location") == Some("/inertia/tasks")
+  assert Arvo.follow_inertia_location(b409, app) is Ok(b_reloaded)
+  assert Arvo.status(b_reloaded) == 200
+  assert Arvo.inertia_page(b_reloaded) is Ok(p3)
+  assert p3.component == "Tasks/Index"
+  assert p3.version == p1.version
+end
+
+test "PATCH/DELETE helpers, CSRF 403 negative test via with_csrf(false), and SQLite persistence"
+  files = Files.in_memory({"public/assets/app.css": app_css_text()}).read_only
+  sql = Sqlite.in_memory()
+  rng = SecureRandom.seeded(2028)
+  t0 = Time.parse("2026-11-27T01:00:00Z") or stop "t0"
+  clock = Clock.fixed(t0)
+  env = Env.of(test_env())
+  app = ApiTest.start(ArvoE2eDemo, sql, rng, clock, env, files)
+  assert Arvo.visit(Arvo.new(), app, "/login") is Ok(b0)
+  assert Arvo.fill(b0, "Email", "ada@household.local") is Ok(b1)
+  assert Arvo.fill(b1, "Password", "secret-password") is Ok(b2)
+  assert Arvo.submit(b2, app, None) is Ok(b3)
+
+  # Negative CSRF test: with_csrf(false) gets 403 on POST/PATCH/DELETE
+  b_nocsrf = Arvo.with_csrf(b3, false)
+  assert Arvo.post_form(b_nocsrf, app, "/tasks", [("title", "Rejected Task")]) is Ok(r_403_post)
+  assert Arvo.status(r_403_post) == 403
+  assert Arvo.patch_form(b_nocsrf, app, "/tasks/1", [("status", "done")]) is Ok(r_403_patch)
+  assert Arvo.status(r_403_patch) == 403
+  assert Arvo.delete(b_nocsrf, app, "/tasks/1") is Ok(r_403_del)
+  assert Arvo.status(r_403_del) == 403
+
+  # PATCH form and PATCH JSON update task #1 cleanly with CSRF
+  assert Arvo.patch_form(b3, app, "/tasks/1", [("status", "done")]) is Ok(b4)
+  assert Arvo.path(b4) == "/tasks"
+  assert Arvo.visible?(b4, "Task updated: Write browser engine in Mo (done)")
+  assert Arvo.patch_json(
+    b4,
+    app,
+    "/tasks/1",
+    Json.Object({"title": Json.String("Ship MoBrowse v0.2"), "status": Json.String("shipped")})
+  ) is
+    Ok(b5)
+  assert Arvo.visible?(b5, "Ship MoBrowse v0.2")
+
+  # DELETE removes task #1
+  assert Arvo.delete(b5, app, "/tasks/1") is Ok(b6)
+  assert Arvo.path(b6) == "/tasks"
+  assert Arvo.visible?(b6, "Task deleted: #1")
+  assert Arvo.query_all(b6, "table tr").size == 1
 end
 
 test "responsive mobile viewport check passes /tasks and catches /broken-mobile overflow"

@@ -253,59 +253,6 @@ fn auto_close_before_open(stack: List((Int, Text)), tag: Text) : List((Int, Text
   st
 end
 
-fn find_raw_end(bs: Bytes, start: Int, n: Int, close_lower: Text) : Int
-  cl_bs = close_lower.bytes
-  cl_len = cl_bs.size
-  var i = start
-  while i + 2 + cl_len < n
-    b0 = (bs.get(i) or 0).to_int
-    b1 = (bs.get(i + 1) or 0).to_int
-    if b0 == 60 and b1 == 47
-      var matched = true
-      var k = 0
-      while k < cl_len
-        cur = (bs.get(i + 2 + k) or 0).to_int
-        low = if cur >= 65 and cur <= 90: cur + 32 else: cur
-        exp = (cl_bs.get(k) or 0).to_int
-        if low != exp
-          matched = false
-          break
-        end
-        k += 1
-      end
-      if matched
-        after = (bs.get(i + 2 + cl_len) or 0).to_int
-        if after == 62 or ws_byte?(after) or after == 47
-          return i
-        end
-      end
-    end
-    i += 1
-  end
-  n
-end
-
-fn find_comment_end(bs: Bytes, start: Int, n: Int) : (Int, Int)
-  var i = start
-  while i + 2 < n
-    b0 = (bs.get(i) or 0).to_int
-    b1 = (bs.get(i + 1) or 0).to_int
-    b2 = (bs.get(i + 2) or 0).to_int
-    return (i, i + 3) if b0 == 45 and b1 == 45 and b2 == 62
-    i += 1
-  end
-  (n, n)
-end
-
-fn find_byte(bs: Bytes, target: Int, start: Int, n: Int) : Int
-  var i = start
-  while i < n
-    return i if (bs.get(i) or 0).to_int == target
-    i += 1
-  end
-  n
-end
-
 fn skip_ws(bs: Bytes, start: Int, n: Int) : Int
   var i = start
   while i < n and ws_byte?((bs.get(i) or 0).to_int)
@@ -314,21 +261,24 @@ fn skip_ws(bs: Bytes, start: Int, n: Int) : Int
   i
 end
 
-fn parse_attributes(bs: Bytes, start: Int, n: Int) : (List((Text, Text)), Bool, Int)
+fn parse_attributes_checked(bs: Bytes, start: Int, n: Int) : (List((Text, Text)), Bool, Int, Bool)
   var attrs = []
   var self_closing = false
+  var closed? = false
   var i = start
   while i < n
     i = skip_ws(bs, i, n)
     break if i >= n
     cur = (bs.get(i) or 0).to_int
     if cur == 62
+      closed? = true
       i += 1
       break
     end
     if cur == 47
       if i + 1 < n and (bs.get(i + 1) or 0).to_int == 62
         self_closing = true
+        closed? = true
         i += 2
         break
       end
@@ -353,20 +303,34 @@ fn parse_attributes(bs: Bytes, start: Int, n: Int) : (List((Text, Text)), Bool, 
         if q == 34 or q == 39
           i += 1
           val_start = i
-          while i < n and (bs.get(i) or 0).to_int != q
+          var has_amp? = false
+          while i < n
+            vb = (bs.get(i) or 0).to_int
+            break if vb == q
+            if vb == 38
+              has_amp? = true
+            end
             i += 1
           end
-          aval = decode_entities(slice_text(bs, val_start, i))
+          seg = slice_text(bs, val_start, i)
+          aval = if has_amp?: decode_entities(seg) else: seg
           if i < n
             i += 1
           end
           attrs = attrs.append((aname, aval))
         else
           val_start = i
-          while i < n and unquoted_val_char?((bs.get(i) or 0).to_int)
+          var has_amp? = false
+          while i < n
+            vb = (bs.get(i) or 0).to_int
+            break if not unquoted_val_char?(vb)
+            if vb == 38
+              has_amp? = true
+            end
             i += 1
           end
-          aval = decode_entities(slice_text(bs, val_start, i))
+          seg = slice_text(bs, val_start, i)
+          aval = if has_amp?: decode_entities(seg) else: seg
           attrs = attrs.append((aname, aval))
         end
       else
@@ -376,7 +340,127 @@ fn parse_attributes(bs: Bytes, start: Int, n: Int) : (List((Text, Text)), Bool, 
       attrs = attrs.append((aname, ""))
     end
   end
-  (attrs, self_closing, i)
+  (attrs, self_closing, i, closed?)
+end
+
+fn all_tag_chars?(s: Text) : Bool
+  bs = s.bytes
+  n = bs.size
+  return false if n == 0
+  var k = 0
+  while k < n
+    return false if not tag_char?((bs.get(k) or 0).to_int)
+    k += 1
+  end
+  true
+end
+
+fn parse_double_quoted_head(head: Text) : Option((Text, List((Text, Text)), Bool))
+  qparts = head.split("\"")
+  qn = qparts.size
+  return None if qn < 3 or qn % 2 == 0
+
+  first_seg = qparts.get(0) or ""
+  first_ws = first_seg.words
+  return None if first_ws.size < 2
+  raw_tag = (first_ws.first or "").ascii_lowercase
+  return None if not all_tag_chars?(raw_tag)
+
+  var attrs = []
+  var wi = 1
+  while wi + 1 < first_ws.size
+    bw = first_ws.get(wi) or ""
+    return None if bw.contains?("=") or bw.contains?("/")
+    attrs = attrs.append((bw.ascii_lowercase, ""))
+    wi += 1
+  end
+  last0 = first_ws.get(first_ws.size - 1) or ""
+  return None if not last0.ends_with?("=")
+  k0 = (last0.drop_suffix("=") or "").ascii_lowercase
+  return None if k0.empty? or k0.contains?("=") or k0.contains?("/")
+  v0_raw = qparts.get(1) or ""
+  v0 = if v0_raw.contains?("&"): decode_entities(v0_raw) else: v0_raw
+  attrs = attrs.append((k0, v0))
+
+  var qi = 2
+  while qi + 1 < qn
+    mid = qparts.get(qi) or ""
+    mws = mid.words
+    return None if mws.empty?
+    var mj = 0
+    while mj + 1 < mws.size
+      bw = mws.get(mj) or ""
+      return None if bw.contains?("=") or bw.contains?("/")
+      attrs = attrs.append((bw.ascii_lowercase, ""))
+      mj += 1
+    end
+    mlast = mws.get(mws.size - 1) or ""
+    return None if not mlast.ends_with?("=")
+    mk = (mlast.drop_suffix("=") or "").ascii_lowercase
+    return None if mk.empty? or mk.contains?("=") or mk.contains?("/")
+    mv_raw = qparts.get(qi + 1) or ""
+    mv = if mv_raw.contains?("&"): decode_entities(mv_raw) else: mv_raw
+    attrs = attrs.append((mk, mv))
+    qi += 2
+  end
+
+  tail = (qparts.get(qn - 1) or "").trim
+  return None if tail.contains?("=")
+  var sc? = false
+  clean_tail = if tail.ends_with?("/")
+    sc? = true
+    (tail.drop_suffix("/") or tail).trim_end
+  else
+    tail
+  end
+  if not clean_tail.empty?
+    for bw in clean_tail.words
+      return None if bw.contains?("/")
+      attrs = attrs.append((bw.ascii_lowercase, ""))
+    end
+  end
+  Some((raw_tag, attrs, sc?))
+end
+
+fn split_first_gt(s: Text) : Option((Text, Text))
+  return None if not s.contains?(">")
+  parts = s.split(">")
+  head = parts.get(0) or ""
+  after = if parts.size == 2: (parts.get(1) or "") else: parts.drop(1).join(">")
+  Some((head, after))
+end
+
+fn raw_end_after(chunk: Text, cl_bs: Bytes) : Option(Text)
+  bs = chunk.bytes
+  cl_len = cl_bs.size
+  return None if bs.size < 1 + cl_len
+  return None if (bs.get(0) or 0).to_int != 47
+  var k = 0
+  while k < cl_len
+    cur = (bs.get(1 + k) or 0).to_int
+    low = if cur >= 65 and cur <= 90: cur + 32 else: cur
+    return None if low != (cl_bs.get(k) or 0).to_int
+    k += 1
+  end
+  if 1 + cl_len == bs.size
+    return Some("")
+  end
+  after = (bs.get(1 + cl_len) or 0).to_int
+  return None if not (
+    after == 62 or
+      after == 32 or
+      after == 9 or
+      after == 10 or
+      after == 13 or
+      after == 12 or
+      after == 47
+  )
+  rest = slice_text(bs, 1 + cl_len, bs.size)
+  if split_first_gt(rest) is Some((_, tail))
+    Some(tail)
+  else
+    Some("")
+  end
 end
 
 ## Parses `html` into an arena `Dom.Document` using `default_max_bytes` and `default_max_nodes`.
@@ -384,108 +468,443 @@ fn parse(html: Text) : Dom.Document
   parse_with_limits(html, default_max_bytes, default_max_nodes)
 end
 
+fn ignore_ws_parent?(tag: Text) : Bool
+  case tag
+    "#document" | "html" | "head" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "ul" | "ol" | "dl" | "select" | "colgroup": true
+    _: false
+  end
+end
+
 ## Parses `html` into a `Dom.Document`, bounding scanned input bytes and emitted nodes.
 fn parse_with_limits(html: Text, max_bytes: Int, max_nodes: Int) : Dom.Document
   raw_bs = html.bytes
-  n = if raw_bs.size > max_bytes: max_bytes else: raw_bs.size
-  var doc = Dom.empty()
-  var stack = [(doc.root, "#document")]
-  var i = 0
-  while i < n and doc.nodes.size < max_nodes
-    b = (raw_bs.get(i) or 0).to_int
-    if b == 60
-      if i + 1 >= n
-        (d_next, _) = Dom.add_text(doc, (stack.last or (0, "")).0, "<")
-        doc = d_next
-        break
+  bounded_html = if raw_bs.size <= max_bytes
+    html
+  else
+    var lim = max_bytes
+    var decoded = ""
+    while lim > 0
+      case raw_bs.slice(0, lim).decode_utf8
+        Some(t):
+          decoded = t
+          break
+        None: lim -= 1
       end
-      b1 = (raw_bs.get(i + 1) or 0).to_int
-      if b1 == 33
-        # Comment or <!DOCTYPE ...>
-        if i + 3 < n and
-          (raw_bs.get(i + 2) or 0).to_int == 45 and
-          (raw_bs.get(i + 3) or 0).to_int == 45
-          (_, after_comment) = find_comment_end(raw_bs, i + 4, n)
-          i = after_comment
-        else
-          gt = find_byte(raw_bs, 62, i + 2, n)
-          i = if gt < n: gt + 1 else: n
-        end
-      else if b1 == 63
-        # Processing instruction <?...?>
-        gt = find_byte(raw_bs, 62, i + 2, n)
-        i = if gt < n: gt + 1 else: n
-      else if b1 == 47
-        # Closing tag </tag>
-        t_start = i + 2
-        var j = t_start
-        while j < n and tag_char?((raw_bs.get(j) or 0).to_int)
-          j += 1
-        end
-        close_tag = slice_text(raw_bs, t_start, j).ascii_lowercase
-        gt = find_byte(raw_bs, 62, j, n)
-        i = if gt < n: gt + 1 else: n
-        if not close_tag.empty?
-          stack = pop_until_tag(stack, close_tag)
-        end
-      else if ascii_alpha?(b1)
-        # Opening tag <tag ...>
-        t_start = i + 1
-        var j = t_start
-        while j < n and tag_char?((raw_bs.get(j) or 0).to_int)
-          j += 1
-        end
-        tag = slice_text(raw_bs, t_start, j).ascii_lowercase
-        (attrs, self_closing, next_i) = parse_attributes(raw_bs, j, n)
-        i = next_i
-        stack = auto_close_before_open(stack, tag)
-        parent_id = (stack.last or (0, "")).0
-        (d_next, eid) = Dom.add_element(doc, parent_id, tag, attrs)
-        doc = d_next
-        if tag == "script" or tag == "style"
-          if not self_closing
-            raw_end = find_raw_end(raw_bs, i, n, tag)
-            if raw_end > i
-              raw_content = slice_text(raw_bs, i, raw_end)
-              if doc.nodes.size < max_nodes
-                (d_txt, _) = Dom.add_text(doc, eid, raw_content)
-                doc = d_txt
-              end
-            end
-            if raw_end < n
-              gt = find_byte(raw_bs, 62, raw_end + 2, n)
-              i = if gt < n: gt + 1 else: n
-            else
-              i = n
-            end
-          end
-        else if not self_closing and not void_element?(tag)
-          stack = stack.append((eid, tag))
-        end
-      else
-        (d_next, _) = Dom.add_text(doc, (stack.last or (0, "")).0, "<")
-        doc = d_next
-        i += 1
+    end
+    decoded
+  end
+  chunks = bounded_html.split("<")
+  chunks_n = chunks.size
+
+  var nodes = [Dom.Node(id: 0, kind: Dom.NodeDocument, parent: None, children: [])]
+  var child_edges = []
+  var stack = [(0, "#document")]
+  var title_nid = None
+
+  lead = chunks.get(0) or ""
+  if not lead.empty? and nodes.size < max_nodes
+    (pid, ptag) = stack.last or (0, "")
+    if lead.trim.empty?
+      if not ignore_ws_parent?(ptag)
+        ws_txt = if ptag == "pre" or ptag == "textarea" or ptag == "code": lead else: " "
+        nid = nodes.size
+        nodes = nodes.append(
+          Dom.Node(id: nid, kind: Dom.NodeText(text: ws_txt), parent: Some(pid), children: [])
+        )
+        child_edges = child_edges.append((pid, nid))
       end
     else
-      txt_start = i
-      while i < n and (raw_bs.get(i) or 0).to_int != 60
-        i += 1
-      end
-      raw_txt = decode_entities(slice_text(raw_bs, txt_start, i))
+      raw_txt = if lead.contains?("&"): decode_entities(lead) else: lead
       if not raw_txt.empty?
-        (d_next, _) = Dom.add_text(doc, (stack.last or (0, "")).0, raw_txt)
-        doc = d_next
+        nid = nodes.size
+        nodes = nodes.append(
+          Dom.Node(id: nid, kind: Dom.NodeText(text: raw_txt), parent: Some(pid), children: [])
+        )
+        child_edges = child_edges.append((pid, nid))
       end
     end
   end
 
-  titles = Dom.find_by_tag(doc, "title")
-  if titles.first is Some(tid)
-    t_str = Dom.raw_text(doc, tid).words.join(" ")
-    doc = Dom.set_title(doc, t_str)
+  var ci = 1
+  while ci < chunks_n and nodes.size < max_nodes
+    ch = chunks.get(ci) or ""
+    ci += 1
+    if ch.empty?
+      (pid, _) = stack.last or (0, "")
+      nid = nodes.size
+      nodes = nodes.append(
+        Dom.Node(id: nid, kind: Dom.NodeText(text: "<"), parent: Some(pid), children: [])
+      )
+      child_edges = child_edges.append((pid, nid))
+      continue
+    end
+
+    if ch.starts_with?("!")
+      var after_txt = ""
+      if ch.starts_with?("!--")
+        var cur_c = ch.drop_prefix("!--") or ""
+        while not cur_c.contains?("-->") and ci < chunks_n
+          cur_c = chunks.get(ci) or ""
+          ci += 1
+        end
+        if cur_c.contains?("-->")
+          after_txt = cur_c.split("-->").drop(1).join("-->")
+        end
+      else if split_first_gt(ch) is Some((_, after))
+        after_txt = after
+      end
+      if not after_txt.empty? and nodes.size < max_nodes
+        (pid, ptag) = stack.last or (0, "")
+        if after_txt.trim.empty?
+          if not ignore_ws_parent?(ptag)
+            ws_txt = if ptag == "pre" or ptag == "textarea" or ptag == "code"
+              after_txt
+            else
+              " "
+            end
+            nid = nodes.size
+            nodes = nodes.append(
+              Dom.Node(id: nid, kind: Dom.NodeText(text: ws_txt), parent: Some(pid), children: [])
+            )
+            child_edges = child_edges.append((pid, nid))
+          end
+        else
+          raw_txt = if after_txt.contains?("&"): decode_entities(after_txt) else: after_txt
+          if not raw_txt.empty?
+            nid = nodes.size
+            nodes = nodes.append(
+              Dom.Node(id: nid, kind: Dom.NodeText(text: raw_txt), parent: Some(pid), children: [])
+            )
+            child_edges = child_edges.append((pid, nid))
+          end
+        end
+      end
+    else if ch.starts_with?("?")
+      if split_first_gt(ch) is Some((_, after_txt))
+        if not after_txt.empty? and nodes.size < max_nodes
+          (pid, ptag) = stack.last or (0, "")
+          if after_txt.trim.empty?
+            if not ignore_ws_parent?(ptag)
+              ws_txt = if ptag == "pre" or ptag == "textarea" or ptag == "code"
+                after_txt
+              else
+                " "
+              end
+              nid = nodes.size
+              nodes = nodes.append(
+                Dom.Node(id: nid, kind: Dom.NodeText(text: ws_txt), parent: Some(pid), children: [])
+              )
+              child_edges = child_edges.append((pid, nid))
+            end
+          else
+            raw_txt = if after_txt.contains?("&"): decode_entities(after_txt) else: after_txt
+            if not raw_txt.empty?
+              nid = nodes.size
+              nodes = nodes.append(
+                Dom.Node(
+                  id: nid,
+                  kind: Dom.NodeText(text: raw_txt),
+                  parent: Some(pid),
+                  children: []
+                )
+              )
+              child_edges = child_edges.append((pid, nid))
+            end
+          end
+        end
+      end
+    else if ch.starts_with?("/")
+      if split_first_gt(ch) is Some((head, after_txt))
+        raw_close = (head.drop_prefix("/") or "").trim_start
+        close_tag = if not raw_close.empty?
+          tok = raw_close.words.first or raw_close
+          cand = (tok.drop_suffix("/") or tok).ascii_lowercase
+          if all_tag_chars?(cand)
+            cand
+          else
+            hbs = raw_close.bytes
+            var j = 0
+            while j < hbs.size and tag_char?((hbs.get(j) or 0).to_int)
+              j += 1
+            end
+            slice_text(hbs, 0, j).ascii_lowercase
+          end
+        else
+          ""
+        end
+        if not close_tag.empty?
+          stack = pop_until_tag(stack, close_tag)
+        end
+        if not after_txt.empty? and nodes.size < max_nodes
+          (pid, ptag) = stack.last or (0, "")
+          if after_txt.trim.empty?
+            if not ignore_ws_parent?(ptag)
+              ws_txt = if ptag == "pre" or ptag == "textarea" or ptag == "code"
+                after_txt
+              else
+                " "
+              end
+              nid = nodes.size
+              nodes = nodes.append(
+                Dom.Node(id: nid, kind: Dom.NodeText(text: ws_txt), parent: Some(pid), children: [])
+              )
+              child_edges = child_edges.append((pid, nid))
+            end
+          else
+            raw_txt = if after_txt.contains?("&"): decode_entities(after_txt) else: after_txt
+            if not raw_txt.empty?
+              nid = nodes.size
+              nodes = nodes.append(
+                Dom.Node(
+                  id: nid,
+                  kind: Dom.NodeText(text: raw_txt),
+                  parent: Some(pid),
+                  children: []
+                )
+              )
+              child_edges = child_edges.append((pid, nid))
+            end
+          end
+        end
+      end
+    else
+      b0 = (ch.bytes.get(0) or 0).to_int
+      if ascii_alpha?(b0)
+        var tag = ""
+        var attrs = []
+        var self_closing = false
+        var after = ""
+        var fast_done? = false
+        if split_first_gt(ch) is Some((head, tail))
+          if not head.contains?("'")
+            if not head.contains?("=") and not head.contains?("\"")
+              var clean_head = head.trim
+              var sc? = false
+              if clean_head.ends_with?("/")
+                sc? = true
+                clean_head = (clean_head.drop_suffix("/") or clean_head).trim_end
+              end
+              ws = clean_head.words
+              if ws.size == 1
+                raw_t = (ws.first or "").ascii_lowercase
+                if all_tag_chars?(raw_t)
+                  tag = raw_t
+                  self_closing = sc?
+                  after = tail
+                  fast_done? = true
+                end
+              else if ws.size > 1
+                raw_t = (ws.first or "").ascii_lowercase
+                if all_tag_chars?(raw_t)
+                  var bool_ok? = true
+                  var b_attrs = []
+                  for bw in ws.drop(1)
+                    if bw.contains?("/")
+                      bool_ok? = false
+                      break
+                    end
+                    b_attrs = b_attrs.append((bw.ascii_lowercase, ""))
+                  end
+                  if bool_ok?
+                    tag = raw_t
+                    attrs = b_attrs
+                    self_closing = sc?
+                    after = tail
+                    fast_done? = true
+                  end
+                end
+              end
+            else if parse_double_quoted_head(head) is Some((dq_tag, dq_attrs, dq_sc))
+              tag = dq_tag
+              attrs = dq_attrs
+              self_closing = dq_sc
+              after = tail
+              fast_done? = true
+            end
+          end
+        end
+        if not fast_done?
+          var work_ch = ch
+          while true
+            wbs = work_ch.bytes
+            var j = 0
+            while j < wbs.size and tag_char?((wbs.get(j) or 0).to_int)
+              j += 1
+            end
+            tag = slice_text(wbs, 0, j).ascii_lowercase
+            (pa, sc, next_i, closed?) = parse_attributes_checked(wbs, j, wbs.size)
+            attrs = pa
+            self_closing = sc
+            if closed? or ci >= chunks_n
+              after = slice_text(wbs, next_i, wbs.size)
+              break
+            end
+            work_ch = "#{work_ch}<#{chunks.get(ci) or ""}"
+            ci += 1
+          end
+        end
+
+        stack = auto_close_before_open(stack, tag)
+        parent_id = (stack.last or (0, "")).0
+        eid = nodes.size
+        nodes = nodes.append(
+          Dom.Node(
+            id: eid,
+            kind: Dom.NodeElement(tag: tag, attrs: attrs),
+            parent: Some(parent_id),
+            children: []
+          )
+        )
+        child_edges = child_edges.append((parent_id, eid))
+        if tag == "title" and title_nid is None
+          title_nid = Some(eid)
+        end
+
+        var trail_text = ""
+        if tag == "script" or tag == "style"
+          if not self_closing
+            is_style? = tag == "style"
+            cl_bs = tag.bytes
+            var style_parts = if is_style? and not after.empty?: [after] else: []
+            var end_after = ""
+            var found_close? = false
+            while ci < chunks_n
+              c_nxt = chunks.get(ci) or ""
+              ci += 1
+              if raw_end_after(c_nxt, cl_bs) is Some(rem)
+                end_after = rem
+                found_close? = true
+                break
+              end
+              if is_style?
+                style_parts = style_parts.append("<#{c_nxt}")
+              end
+            end
+            if is_style? and not style_parts.empty? and nodes.size < max_nodes
+              tid = nodes.size
+              nodes = nodes.append(
+                Dom.Node(
+                  id: tid,
+                  kind: Dom.NodeText(text: style_parts.join("")),
+                  parent: Some(eid),
+                  children: []
+                )
+              )
+              child_edges = child_edges.append((eid, tid))
+            end
+            if found_close?
+              trail_text = end_after
+            end
+          else
+            trail_text = after
+          end
+        else
+          if not self_closing and not void_element?(tag)
+            stack = stack.append((eid, tag))
+          end
+          trail_text = after
+        end
+
+        if not trail_text.empty? and nodes.size < max_nodes
+          (pid, ptag) = stack.last or (0, "")
+          if trail_text.trim.empty?
+            if not ignore_ws_parent?(ptag)
+              ws_txt = if ptag == "pre" or ptag == "textarea" or ptag == "code"
+                trail_text
+              else
+                " "
+              end
+              nid = nodes.size
+              nodes = nodes.append(
+                Dom.Node(id: nid, kind: Dom.NodeText(text: ws_txt), parent: Some(pid), children: [])
+              )
+              child_edges = child_edges.append((pid, nid))
+            end
+          else
+            raw_txt = if trail_text.contains?("&"): decode_entities(trail_text) else: trail_text
+            if not raw_txt.empty?
+              nid = nodes.size
+              nodes = nodes.append(
+                Dom.Node(
+                  id: nid,
+                  kind: Dom.NodeText(text: raw_txt),
+                  parent: Some(pid),
+                  children: []
+                )
+              )
+              child_edges = child_edges.append((pid, nid))
+            end
+          end
+        end
+      else
+        lit_txt = "<#{ch}"
+        if nodes.size < max_nodes
+          (pid, ptag) = stack.last or (0, "")
+          if lit_txt.trim.empty?
+            if not ignore_ws_parent?(ptag)
+              ws_txt = if ptag == "pre" or ptag == "textarea" or ptag == "code"
+                lit_txt
+              else
+                " "
+              end
+              nid = nodes.size
+              nodes = nodes.append(
+                Dom.Node(id: nid, kind: Dom.NodeText(text: ws_txt), parent: Some(pid), children: [])
+              )
+              child_edges = child_edges.append((pid, nid))
+            end
+          else
+            raw_txt = if lit_txt.contains?("&"): decode_entities(lit_txt) else: lit_txt
+            if not raw_txt.empty?
+              nid = nodes.size
+              nodes = nodes.append(
+                Dom.Node(
+                  id: nid,
+                  kind: Dom.NodeText(text: raw_txt),
+                  parent: Some(pid),
+                  children: []
+                )
+              )
+              child_edges = child_edges.append((pid, nid))
+            end
+          end
+        end
+      end
+    end
   end
-  doc
+
+  grouped = child_edges.group_by(fn(e) e.0 end)
+  n_cnt = nodes.size
+  var final_nodes = []
+  var k = 0
+  while k < n_cnt
+    node_k = nodes.get(k) or Dom.Node(id: k, kind: Dom.NodeDocument, parent: None, children: [])
+    kids = case grouped.get(k)
+      Some(es): es.map(fn(e) e.1 end)
+      None: []
+    end
+    final_nodes = final_nodes.append(
+      Dom.Node(id: node_k.id, kind: node_k.kind, parent: node_k.parent, children: kids)
+    )
+    k += 1
+  end
+
+  var title_str = ""
+  if title_nid is Some(tid)
+    if final_nodes.get(tid) is Some(tn)
+      var tparts = []
+      for tcid in tn.children
+        if final_nodes.get(tcid) is Some(cn)
+          case cn.kind
+            Dom.NodeText(text: txt): tparts = tparts.append(txt)
+            Dom.NodeElement(tag: _, attrs: _) | Dom.NodeDocument | Dom.NodeComment(text: _): Unit
+          end
+        end
+      end
+      title_str = tparts.join("").words.join(" ")
+    end
+  end
+  Dom.Document(root: 0, nodes: final_nodes, title: title_str)
 end
 
 test "HTML parser handles real-world malformed tags, entities, tables, forms, and raw style/script"

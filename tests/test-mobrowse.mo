@@ -4,7 +4,9 @@ use Http
 use Mobrowse
 use Mobrowse.Cookie
 use Mobrowse.Dom
+use Mobrowse.Gzip
 use Mobrowse.Layout
+use Mobrowse.Net
 use Mobrowse.Paint
 use Mobrowse.Selector
 use Mobrowse.Session
@@ -225,4 +227,149 @@ test "POST form submission encodes fields and updates cookie jar"
   calls = Network.recorded_calls(net)
   post_call = calls.find(fn(c) c.method == "POST" end) or stop "post call"
   assert Url.lossy_utf8(post_call.body) == "title=Build%20Browser&agree=yes"
+end
+
+test "v0.2 Pillar 1: transparent HTTP gzip HTML, deflate external CSS, Accept-Encoding, and bomb guard"
+  html_gz = Bytes.from_hex(
+    "1f8b08000000000002ff358eb10e83300c447fc5f507346277b280d4a1430786ce901805619a284e07faf545d02e37bc3b3d1d5d42f275cb0cb1aee2e8973c044775aec2ae4d6b2eacca01bae4c99c94647e2d50582c6add84353257845878b2680e74f5aae8c89cb231856d1737e06550b518b92474b7cf9ce199caa2fbae7194ffb5be47741d4f325486b6efe171279377dbe931c7cf2ff6953baebd000000"
+  ) or
+    stop "html_gz"
+  css_deflate = Bytes.from_hex(
+    "789cd3cb482dca57a85648cecfc92fb2525036483337334bb55648cbcf2bd12dceac4ab55230b228a8b056a855d02b2e4d4252696c6c62686a0a940000cd7b144c"
+  ) or
+    stop "css_deflate"
+  gz_bomb = Bytes.from_hex(
+    "1f8b0800000000000203edc13101000000c2a0f54f6d0d0fa000000000000000000000000000000000000000783002532f97204e0000"
+  ) or
+    stop "gz_bomb"
+
+  net = Network.fake_scripted([
+    (
+      "GET",
+      "/page",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "text/html"), ("Content-Encoding", "gzip")],
+            body: html_gz
+          )
+        )
+      ]
+    ),
+    (
+      "GET",
+      "/style.css",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "text/css"), ("Content-Encoding", "deflate")],
+            body: css_deflate
+          )
+        )
+      ]
+    ),
+    (
+      "GET",
+      "/bomb",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "text/html"), ("Content-Encoding", "gzip")],
+            body: gz_bomb
+          )
+        )
+      ]
+    )
+  ])
+
+  v0 = Session.default_tab(1100.0, 800.0)
+  assert Session.navigate(net, v0.state, "http://example.org/page") is Ok(v1)
+  assert v1.doc.title == "Compressed Doc"
+  assert v1.state.broken_assets.empty?
+  assert Paint.to_plain_text(v1.doc, v1.styles) == "Gzip Works\nDeflate CSS OK"
+  assert Paint.to_svg(v1.display_list).contains?("#0f766e")
+
+  # Verify Accept-Encoding header sent on wire
+  calls = Network.recorded_calls(net)
+  page_call = calls.first or stop "page_call"
+  ae_hdr = page_call.headers.find(fn(kv) kv.0.ascii_lowercase == "accept-encoding" end) or
+    stop "Accept-Encoding header missing"
+  assert ae_hdr.1.contains?("gzip") and ae_hdr.1.contains?("deflate")
+
+  # Bomb guard blocks oversized decompressed payload via FetchConfig
+  var strict_cfg = Net.default_config()
+  strict_cfg.max_decompressed_bytes = 4096
+  assert Session.navigate_with_config(net, v0.state, "http://example.org/bomb", strict_cfg) is
+    Error(bomb_msg)
+  assert bomb_msg.contains?("max_output_bytes")
+  assert Gzip.default_max_output_bytes == 524288
+end
+
+test "v0.2 Pillar 2 & 3: @layer, @supports, var(), calc(), CSS Grid, position, z-index, and version"
+  assert Mobrowse.version == "0.2.0"
+
+  html = """
+    <html>
+      <body>
+        <div id="grid" class="grid">
+          <div id="banner" class="banner">Banner</div>
+          <div id="aside" class="aside">Aside</div>
+          <div id="stage" class="stage">
+            <div id="back-box" class="z-back">BACK</div>
+            <div id="front-box" class="z-front">FRONT</div>
+          </div>
+          <div id="toast" class="toast">Fixed Toast</div>
+        </div>
+      </body>
+    </html>
+    """
+  css = """
+    @layer base, components;
+    @layer base {
+      :root { --unit: .5rem; --accent: #0b57d0; --fallback-used: var(--missing, #15803d); }
+      body { margin: 0; }
+      .grid { color: #333333; }
+    }
+    @layer components {
+      @supports (display: grid) {
+        .grid {
+          display: grid;
+          grid-template-columns: 120px repeat(2, minmax(0, 1fr));
+          gap: calc(var(--unit) * 2);
+          width: 600px;
+          color: var(--accent);
+        }
+        .banner { grid-column: span 2 / span 2; background-color: var(--fallback-used); height: 40px; }
+        .aside { height: 40px; }
+      }
+      .stage { position: relative; grid-column: 1 / -1; width: 240px; height: 80px; }
+      .z-back { position: absolute; top: 8px; left: 8px; width: 100px; height: 40px; background: #ef4444; z-index: 1; }
+      .z-front { position: absolute; top: 8px; left: 8px; width: 100px; height: 40px; background: #22c55e; z-index: 20; }
+      .toast { position: fixed; right: 16px; bottom: 12px; width: 100px; height: 30px; z-index: 50; }
+    }
+    """
+  view = Mobrowse.render_html(html, css, 1000.0, 600.0)
+  banner_b = Layout.box_for_node(view.layout, Selector.query_selector(view.doc, "#banner") or 0) or
+    stop "banner"
+  aside_b = Layout.box_for_node(view.layout, Selector.query_selector(view.doc, "#aside") or 0) or
+    stop "aside"
+  toast_b = Layout.box_for_node(view.layout, Selector.query_selector(view.doc, "#toast") or 0) or
+    stop "toast"
+
+  # 600px total with two 16px gaps -> 120px + 224px + 224px; banner spans col0 + gap + col1 = 360px
+  assert banner_b.border_box.w == 360.0
+  assert aside_b.border_box.y == banner_b.border_box.y
+  assert aside_b.border_box.x == 376.0
+  assert aside_b.border_box.w == 224.0
+  assert toast_b.border_box.x == 1000.0 - 16.0 - 100.0
+  assert toast_b.border_box.y == 600.0 - 12.0 - 30.0
+
+  # z-index stacking paints #front-box (#22c55e) AFTER #back-box (#ef4444)
+  svg = Paint.to_svg(view.display_list)
+  red_idx = (svg.split("#ef4444").first or "").byte_count
+  green_idx = (svg.split("#22c55e").first or "").byte_count
+  assert green_idx > red_idx
 end

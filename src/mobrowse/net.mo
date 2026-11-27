@@ -1,8 +1,16 @@
 ## HTTP/1.1 + TLS browser fetcher with redirect handling, cookie jar integration, and CSS fetching.
 module Mobrowse.Net
-expose FetchConfig(..), FetchResponse(..), default_config, fetch, fetch_stylesheets
+expose FetchConfig(..),
+FetchResponse(..),
+default_config,
+fetch,
+fetch_with_crc_table,
+fetch_raw,
+fetch_stylesheets,
+fetch_stylesheets_with_crc_table
 use Http
 use Mobrowse.Cookie
+use Mobrowse.Gzip
 use Mobrowse.Url
 
 ## Network fetch limits and client metadata.
@@ -10,6 +18,9 @@ struct FetchConfig
   max_redirects: Int
   timeout: Duration
   max_body_bytes: Int
+  max_decompressed_bytes: Int
+  max_stylesheet_bytes: Int
+  max_total_stylesheet_bytes: Int
   max_stylesheets: Int
   user_agent: Text
 end
@@ -23,14 +34,17 @@ struct FetchResponse
   redirects: Int
 end
 
-## Default browser fetch configuration (`5` redirects, `15s` timeout, `2 MiB` body limit, `8` stylesheets).
+## Default browser fetch configuration (`5` redirects, `15s` timeout, `2 MiB` body limit, `512 KiB` decompressed cap, `512 KiB`/`1 MiB` stylesheet caps, `8` stylesheets).
 fn default_config() : FetchConfig
   FetchConfig(
     max_redirects: 5,
     timeout: 15.seconds,
     max_body_bytes: 2097152,
+    max_decompressed_bytes: Gzip.default_max_output_bytes,
+    max_stylesheet_bytes: 524288,
+    max_total_stylesheet_bytes: 1048576,
     max_stylesheets: 8,
-    user_agent: "MoBrowse/0.1 (Pure-Mo Browser Engine)"
+    user_agent: "MoBrowse/0.2 (Pure-Mo Browser Engine)"
   )
 end
 
@@ -52,7 +66,7 @@ fn build_request(
     cfg.max_body_bytes
   ).header("User-Agent", cfg.user_agent).header("Accept", accept).header(
     "Accept-Encoding",
-    "identity"
+    "gzip, deflate, identity"
   )
   if Cookie.header_for(jar, url) is Some(cookie_hdr)
     req = req.header("Cookie", cookie_hdr)
@@ -100,7 +114,110 @@ fn fetch(
   )
 end
 
+## Fetches `url` over `network` and reuses an optional gzip CRC table across responses.
+fn fetch_with_crc_table(
+  network: Network,
+  jar: Cookie.CookieJar,
+  method: Text,
+  url: Url.Url,
+  body_opt: Option((Bytes, Text)),
+  referer: Option(Text),
+  extra_headers: List((Text, Text)),
+  cfg: FetchConfig,
+  crc_tbl: Option(Gzip.CrcTables)
+) : Result((FetchResponse, Cookie.CookieJar, Option(Gzip.CrcTables)), Text)
+  fetch_with_accept_crc_table(
+    network,
+    jar,
+    method,
+    url,
+    body_opt,
+    referer,
+    extra_headers,
+    cfg,
+    "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8",
+    crc_tbl
+  )
+end
+
 fn fetch_with_accept(
+  network: Network,
+  jar: Cookie.CookieJar,
+  method: Text,
+  url: Url.Url,
+  body_opt: Option((Bytes, Text)),
+  referer: Option(Text),
+  extra_headers: List((Text, Text)),
+  cfg: FetchConfig,
+  accept: Text
+) : Result((FetchResponse, Cookie.CookieJar), Text)
+  (resp, next_jar, _) = try fetch_with_accept_crc_table(
+    network,
+    jar,
+    method,
+    url,
+    body_opt,
+    referer,
+    extra_headers,
+    cfg,
+    accept,
+    None
+  )
+  Ok((resp, next_jar))
+end
+
+fn fetch_with_accept_crc_table(
+  network: Network,
+  jar: Cookie.CookieJar,
+  method: Text,
+  url: Url.Url,
+  body_opt: Option((Bytes, Text)),
+  referer: Option(Text),
+  extra_headers: List((Text, Text)),
+  cfg: FetchConfig,
+  accept: Text,
+  crc_tbl: Option(Gzip.CrcTables)
+) : Result((FetchResponse, Cookie.CookieJar, Option(Gzip.CrcTables)), Text)
+  (raw_resp, next_jar) = try fetch_raw(
+    network,
+    jar,
+    method,
+    url,
+    body_opt,
+    referer,
+    extra_headers,
+    cfg,
+    accept
+  )
+  var ce = None
+  for (hk, hv) in raw_resp.headers
+    if hk.ascii_lowercase == "content-encoding"
+      ce = Some(hv)
+      break
+    end
+  end
+  req_url = Url.to_request_url(raw_resp.final_url)
+  (decoded_body, next_tbl) = try Gzip.decompress_http_with_crc_table(
+    ce,
+    raw_resp.body,
+    cfg.max_decompressed_bytes,
+    crc_tbl
+  ).map_error(fn(e) "decompression failed for #{req_url}: #{e}" end)
+  Ok((
+    FetchResponse(
+      final_url: raw_resp.final_url,
+      status: raw_resp.status,
+      headers: raw_resp.headers,
+      body: decoded_body,
+      redirects: raw_resp.redirects
+    ),
+    next_jar,
+    next_tbl
+  ))
+end
+
+## Performs HTTP(S) fetch following redirects and updating `jar` without decompressing `Content-Encoding`.
+fn fetch_raw(
   network: Network,
   jar: Cookie.CookieJar,
   method: Text,
@@ -136,6 +253,7 @@ fn fetch_with_accept(
       Error(e): return Error("network error fetching #{Url.to_request_url(cur_url)}: #{e}")
     end
     cur_jar = Cookie.absorb_headers(cur_jar, cur_url, res.headers)
+    req_url = Url.to_request_url(cur_url)
     if redirect_status?(res.status)
       case res.header("Location")
         None: return Ok((
@@ -156,7 +274,7 @@ fn fetch_with_accept(
             cur_method = "GET"
             cur_body = None
           end
-          cur_referer = Some(Url.to_request_url(cur_url))
+          cur_referer = Some(req_url)
           cur_url = next_url
           hop += 1
       end
@@ -176,27 +294,32 @@ fn fetch_with_accept(
   Error("exceeded max redirects (#{cfg.max_redirects})")
 end
 
-## Fetches linked stylesheets relative to `base_url`, returning `(loaded_pairs, broken_urls, jar)`.
-fn fetch_stylesheets(
+## Fetches linked stylesheets relative to `base_url`, reusing `crc_tbl` across gzip responses.
+fn fetch_stylesheets_with_crc_table(
   network: Network,
   jar: Cookie.CookieJar,
   base_url: Url.Url,
   hrefs: List(Text),
-  cfg: FetchConfig
-) : (List((Text, Text)), List(Text), Cookie.CookieJar)
+  cfg: FetchConfig,
+  crc_tbl: Option(Gzip.CrcTables)
+) : (List((Text, Text)), List(Text), Cookie.CookieJar, Option(Gzip.CrcTables))
   var loaded = []
   var broken = []
   var cur_jar = jar
+  var cur_tbl = crc_tbl
   var count = 0
+  var total_bytes = 0
   ref_url = Some(Url.to_request_url(base_url))
   for href in hrefs
     break if count >= cfg.max_stylesheets
+    rem = cfg.max_total_stylesheet_bytes - total_bytes
+    break if rem <= 0
     count += 1
     case Url.resolve(base_url, href)
       Error(_): broken = broken.append(href)
       Ok(target):
         continue if target.scheme != "http" and target.scheme != "https"
-        case fetch_with_accept(
+        case fetch_raw(
           network,
           cur_jar,
           "GET",
@@ -211,14 +334,60 @@ fn fetch_stylesheets(
           Ok((resp, next_jar)):
             cur_jar = next_jar
             if resp.status >= 200 and resp.status < 300
-              loaded = loaded.append((Url.to_text(resp.final_url), Url.lossy_utf8(resp.body)))
+              cap = if cfg.max_stylesheet_bytes < rem: cfg.max_stylesheet_bytes else: rem
+              var ce = None
+              for (hk, hv) in resp.headers
+                if hk.ascii_lowercase == "content-encoding"
+                  ce = Some(hv)
+                  break
+                end
+              end
+              low_ce = (ce or "").trim.ascii_lowercase
+              var too_big? = false
+              if low_ce.empty? or low_ce == "identity"
+                too_big? = resp.body.size > cap
+              else if low_ce == "gzip" or low_ce == "x-gzip"
+                if Gzip.gzip_isize_hint(resp.body) is Some(hint)
+                  too_big? = hint > cap
+                end
+              end
+              if too_big?
+                broken = broken.append(Url.to_text(resp.final_url))
+              else
+                case Gzip.decompress_http_with_crc_table(ce, resp.body, cap, cur_tbl)
+                  Error(_): broken = broken.append(Url.to_text(resp.final_url))
+                  Ok((decoded, next_tbl)):
+                    cur_tbl = next_tbl
+                    total_bytes += decoded.size
+                    loaded = loaded.append((Url.to_text(resp.final_url), Url.lossy_utf8(decoded)))
+                end
+              end
             else
               broken = broken.append(Url.to_text(resp.final_url))
             end
         end
     end
   end
-  (loaded, broken, cur_jar)
+  (loaded, broken, cur_jar, cur_tbl)
+end
+
+## Fetches linked stylesheets relative to `base_url`, returning `(loaded_pairs, broken_urls, jar)`.
+fn fetch_stylesheets(
+  network: Network,
+  jar: Cookie.CookieJar,
+  base_url: Url.Url,
+  hrefs: List(Text),
+  cfg: FetchConfig
+) : (List((Text, Text)), List(Text), Cookie.CookieJar)
+  (loaded, broken, next_jar, _) = fetch_stylesheets_with_crc_table(
+    network,
+    jar,
+    base_url,
+    hrefs,
+    cfg,
+    None
+  )
+  (loaded, broken, next_jar)
 end
 
 test "fetcher follows redirects, updates cookies, and loads external stylesheets"
@@ -269,4 +438,101 @@ test "fetcher follows redirects, updates cookies, and loads external stylesheets
   (sheets, broken, _) = fetch_stylesheets(net, jar, resp.final_url, ["/app.css"], cfg)
   assert broken.empty?
   assert sheets.size == 1
+end
+
+test "fetcher advertises Accept-Encoding and decompresses gzip HTML, gzip CSS, and deflate JSON"
+  html_gz = Bytes.from_hex(
+    "1f8b080000000000000325cd310ec3201044d1ab200e10e47ebd4d0a17297c06274c04f23a20761be7f446a67d23fda1648730256c91c9b209f8598edaa08a48610849feedae4166af760a3401e65d6af8ce3ee8e3a3ea99c288bc4b3c7b70e2e59fab5b5fdda73e0e0ef7dd05df036c7c75000000"
+  ) or
+    stop "html_gz"
+  css_gz = Bytes.from_hex(
+    "1f8b08000000000000034bca4fa954a85648cecfc92fb25250364832354f31b056a80500030d93d618000000"
+  ) or
+    stop "css_gz"
+  json_zlib = Bytes.from_hex(
+    "789cab564aafca2c28484d51b22a292a4dd551ca2d4e57b2524a494dcb492c4955c8cf56aa0500df070c2e"
+  ) or
+    stop "json_zlib"
+  json_raw = Bytes.from_hex(
+    "ab564aafca2c28484d51b22a292a4dd551ca2d4e57b2524a494dcb492c4955c8cf56aa0500"
+  ) or
+    stop "json_raw"
+
+  net = Network.fake_scripted([
+    (
+      "GET",
+      "/page",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "text/html"), ("Content-Encoding", "gzip")],
+            body: html_gz
+          )
+        )
+      ]
+    ),
+    (
+      "GET",
+      "/s.css",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "text/css"), ("Content-Encoding", "gzip")],
+            body: css_gz
+          )
+        )
+      ]
+    ),
+    (
+      "GET",
+      "/z.json",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "application/json"), ("Content-Encoding", "deflate")],
+            body: json_zlib
+          )
+        )
+      ]
+    ),
+    (
+      "GET",
+      "/r.json",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "application/json"), ("Content-Encoding", "deflate")],
+            body: json_raw
+          )
+        )
+      ]
+    )
+  ])
+
+  cfg = default_config()
+  assert Url.parse("http://example.org/page") is Ok(page_url)
+  assert fetch(net, Cookie.empty(), "GET", page_url, None, None, [], cfg) is Ok((resp, jar))
+  assert Url.lossy_utf8(resp.body).contains?("<h1>Gzip OK</h1>")
+
+  (sheets, broken, _) = fetch_stylesheets(net, jar, resp.final_url, ["/s.css"], cfg)
+  assert broken.empty?
+  assert sheets == [("http://example.org/s.css", "body { color: #0b57d0; }")]
+
+  assert Url.parse("http://example.org/z.json") is Ok(z_url)
+  assert fetch(net, jar, "GET", z_url, None, None, [], cfg) is Ok((z_resp, _))
+  assert Url.lossy_utf8(z_resp.body) == "{\"gzipped\":true,\"msg\":\"deflate ok\"}"
+
+  assert Url.parse("http://example.org/r.json") is Ok(r_url)
+  assert fetch(net, jar, "GET", r_url, None, None, [], cfg) is Ok((r_resp, _))
+  assert Url.lossy_utf8(r_resp.body) == "{\"gzipped\":true,\"msg\":\"deflate ok\"}"
+
+  calls = Network.recorded_calls(net)
+  first_call = calls.first or stop "call"
+  assert first_call.headers.any?(fn(kv)
+    kv.0.ascii_lowercase == "accept-encoding" and kv.1 == "gzip, deflate, identity"
+  end)
 end

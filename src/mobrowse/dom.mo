@@ -7,6 +7,7 @@ FormControl(..),
 FormSpec(..),
 empty,
 add_element,
+add_element_lower,
 add_text,
 add_comment,
 set_title,
@@ -88,10 +89,22 @@ fn attach_child(doc: Document, parent_id: Int, new_node: Node) : (Document, Int)
     Some(p):
       var updated = p
       updated.children = updated.children.append(new_id)
-      d.nodes = d.nodes.set(parent_id, updated) or d.nodes
+      d.nodes = d.nodes.set(parent_id, updated) or stop "dom parent"
     None: Unit
   end
   (d, new_id)
+end
+
+## Appends an element node with pre-lowercased tag and attribute names under `parent_id`.
+fn add_element_lower(doc: Document, parent_id: Int, tag: Text, attrs: List((Text, Text))) : (
+  Document,
+  Int
+)
+  attach_child(
+    doc,
+    parent_id,
+    Node(id: 0, kind: NodeElement(tag: tag, attrs: attrs), parent: Some(parent_id), children: [])
+  )
 end
 
 ## Appends an element node under `parent_id` and returns `(updated_doc, new_node_id)`.
@@ -298,11 +311,23 @@ fn style_texts(doc: Document) : List(Text)
 end
 
 ## Extracts `href` URLs of all `<link rel="stylesheet" href="...">` elements.
+fn stylesheet_media_applies?(doc: Document, lid: Int) : Bool
+  case attr(doc, lid, "media")
+    None: true
+    Some(raw):
+      low = raw.trim.ascii_lowercase
+      return true if low.empty?
+      return false if low == "print"
+      return false if low.contains?("prefers-color-scheme: dark") and not low.contains?("light")
+      true
+  end
+end
+
 fn stylesheet_hrefs(doc: Document) : List(Text)
   var out = []
   for lid in find_by_tag(doc, "link")
     rel = (attr(doc, lid, "rel") or "").ascii_lowercase
-    if rel.words.contains?("stylesheet")
+    if rel.words.contains?("stylesheet") and stylesheet_media_applies?(doc, lid)
       if attr(doc, lid, "href") is Some(href)
         trimmed = href.trim
         if not trimmed.empty?

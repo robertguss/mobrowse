@@ -4,11 +4,17 @@ expose InertiaPage(..),
 ArvoBrowser(..),
 new,
 with_viewport,
+with_csrf,
 with_inertia,
 without_inertia,
 visit,
 post_form,
 post_json,
+patch_form,
+patch_json,
+delete,
+delete_json,
+follow_inertia_location,
 fill,
 check,
 submit,
@@ -16,6 +22,7 @@ click_link,
 click_button,
 click_at,
 status,
+header,
 url,
 path,
 title,
@@ -54,6 +61,7 @@ end
 struct ArvoBrowser
   view: Session.PageView
   inertia_version: Option(Text)
+  csrf_enabled?: Bool
   origin: Text
   last_status: Int
   last_headers: List((Text, Text))
@@ -66,6 +74,7 @@ fn new() : ArvoBrowser
   ArvoBrowser(
     view: Session.default_tab(1280.0, 800.0),
     inertia_version: None,
+    csrf_enabled?: true,
     origin: "http://localhost",
     last_status: 200,
     last_headers: [],
@@ -78,6 +87,13 @@ end
 fn with_viewport(b: ArvoBrowser, w: Float, h: Float) : ArvoBrowser
   var out = b
   out.view = Session.resize(b.view.state, w, h)
+  out
+end
+
+## Controls whether unsafe requests automatically inject the `X-XSRF-TOKEN` header from cookies.
+fn with_csrf(b: ArvoBrowser, enabled?: Bool) : ArvoBrowser
+  var out = b
+  out.csrf_enabled? = enabled?
   out
 end
 
@@ -105,13 +121,14 @@ fn build_api_request(
   method: Text,
   target_url: Url.Url,
   body_opt: Option((Bytes, Text)),
+  include_inertia?: Bool,
   inject_csrf?: Bool
 ) : Api.Request
   var req = Api.request(method, Url.path_and_query(target_url)).with_header("Host", target_url.host)
   if Cookie.header_for(jar, target_url) is Some(c_hdr)
     req = req.with_header("Cookie", c_hdr)
   end
-  if b.inertia_version is Some(ver)
+  if include_inertia? and b.inertia_version is Some(ver)
     req = req.with_header("X-Inertia", "true")
     if not ver.empty?
       req = req.with_header("X-Inertia-Version", ver)
@@ -146,7 +163,7 @@ fn fetch_app_stylesheets(
     case Url.resolve(base_url, href)
       Error(_): broken = broken.append(href)
       Ok(target):
-        req = build_api_request(b, cur_jar, "GET", target, None, false)
+        req = build_api_request(b, cur_jar, "GET", target, None, false, false)
         res = app.send(req)
         cur_jar = Cookie.absorb_headers(cur_jar, target, res.headers)
         if res.status >= 200 and res.status < 300
@@ -161,11 +178,18 @@ end
 
 fn initial_checked_boxes(doc: Dom.Document) : List(Int)
   var out = []
-  for f in Dom.forms(doc)
-    for c in f.controls
-      if c.checked?
-        out = out.append(c.node_id)
-      end
+  for n in doc.nodes
+    case n.kind
+      Dom.NodeElement(tag: "input", attrs: attrs):
+        for (k, _) in attrs
+          if k == "checked"
+            out = out.append(n.id)
+            break
+          end
+        end
+      Dom.NodeElement(tag: _, attrs: _) | Dom.NodeDocument | Dom.NodeText(text: _) | Dom.NodeComment(
+        text: _
+      ): Unit
     end
   end
   out
@@ -190,20 +214,10 @@ fn send_request(
   var cur_hist = b.history_log
   var hop = 0
   while hop <= 8
-    req = build_api_request(b, cur_jar, cur_method, cur_url, cur_body, true)
+    req = build_api_request(b, cur_jar, cur_method, cur_url, cur_body, true, b.csrf_enabled?)
     res = app.send(req)
     cur_jar = Cookie.absorb_headers(cur_jar, cur_url, res.headers)
     cur_hist = cur_hist.append((Url.path_and_query(cur_url), res.status))
-
-    if res.status == 409
-      if Session.header_value(res.headers, "X-Inertia-Location") is Some(loc)
-        cur_url = try Url.resolve(cur_url, loc)
-        cur_method = "GET"
-        cur_body = None
-        hop += 1
-        continue
-      end
-    end
 
     if redirect_status?(res.status)
       if Session.header_value(res.headers, "Location") is Some(loc)
@@ -247,11 +261,12 @@ fn send_request(
       viewport_h: b.view.state.viewport_h,
       scroll_y: 0.0
     )
-    rendered = Session.render_state(tab)
+    rendered = Session.render_with_doc(tab, doc)
     return Ok(
       ArvoBrowser(
         view: rendered,
         inertia_version: b.inertia_version,
+        csrf_enabled?: b.csrf_enabled?,
         origin: b.origin,
         last_status: res.status,
         last_headers: res.headers,
@@ -283,6 +298,44 @@ fn post_json(b: ArvoBrowser, app: ApiTest.App, target: Text, payload: Json) : Re
   Text
 )
   send_request(b, app, "POST", target, Some((payload.to_text.bytes, "application/json")))
+end
+
+## Submits `pairs` via `PATCH` `application/x-www-form-urlencoded` with auto-CSRF.
+fn patch_form(b: ArvoBrowser, app: ApiTest.App, target: Text, pairs: List((Text, Text))) : Result(
+  ArvoBrowser,
+  Text
+)
+  encoded = Url.encode_form(pairs)
+  send_request(b, app, "PATCH", target, Some((encoded.bytes, "application/x-www-form-urlencoded")))
+end
+
+## Sends a JSON `PATCH` payload to `target` with auto-CSRF and redirect following.
+fn patch_json(b: ArvoBrowser, app: ApiTest.App, target: Text, payload: Json) : Result(
+  ArvoBrowser,
+  Text
+)
+  send_request(b, app, "PATCH", target, Some((payload.to_text.bytes, "application/json")))
+end
+
+## Sends a `DELETE` request to `target` with auto-CSRF and redirect following.
+fn delete(b: ArvoBrowser, app: ApiTest.App, target: Text) : Result(ArvoBrowser, Text)
+  send_request(b, app, "DELETE", target, None)
+end
+
+## Sends a JSON `DELETE` payload to `target` with auto-CSRF and redirect following.
+fn delete_json(b: ArvoBrowser, app: ApiTest.App, target: Text, payload: Json) : Result(
+  ArvoBrowser,
+  Text
+)
+  send_request(b, app, "DELETE", target, Some((payload.to_text.bytes, "application/json")))
+end
+
+## Follows an HTTP 409 `X-Inertia-Location` hard-reload header via full-document `GET`.
+fn follow_inertia_location(b: ArvoBrowser, app: ApiTest.App) : Result(ArvoBrowser, Text)
+  loc = try Session.header_value(b.last_headers, "X-Inertia-Location").or_fail(
+    "response has no X-Inertia-Location header"
+  )
+  visit(without_inertia(b), app, loc)
 end
 
 fn label_matches?(lbl_text: Text, query: Text) : Bool
@@ -352,7 +405,7 @@ fn check(b: ArvoBrowser, target: Text, checked?: Bool) : Result(ArvoBrowser, Tex
   if checked?
     st.checked_boxes = st.checked_boxes.append(nid)
   end
-  out.view = Session.render_state(st)
+  out.view = Session.render_with_doc(st, b.view.doc)
   Ok(out)
 end
 
@@ -493,6 +546,11 @@ end
 ## Returns the HTTP status code of the final response.
 fn status(b: ArvoBrowser) : Int
   b.last_status
+end
+
+## Looks up a response header value case-insensitively on the final response.
+fn header(b: ArvoBrowser, name: Text) : Option(Text)
+  Session.header_value(b.last_headers, name)
 end
 
 ## Returns the current full URL.

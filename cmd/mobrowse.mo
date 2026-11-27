@@ -1,0 +1,391 @@
+## MoBrowse CLI and interactive terminal / AI-agent browser (`mo run cmd/mobrowse.mo ...`).
+module Mobrowse
+use Http
+use Json
+use Mobrowse.Dom
+use Mobrowse.Layout
+use Mobrowse.Paint
+use Mobrowse.Selector
+use Mobrowse.Session
+use Mobrowse.Url
+
+struct InspectLink
+  index: Int
+  label: Text
+  href: Text
+end
+
+struct InspectReport
+  url: Text
+  status: Int
+  title: Text
+  viewport_w: Float
+  viewport_h: Float
+  content_height: Float
+  node_count: Int
+  rule_count: Int
+  box_count: Int
+  overflow_count: Int
+  broken_assets: List(Text)
+  links: List(InspectLink)
+  forms: List(Dom.FormSpec)
+  plain_text: Text
+  display_list: Paint.DisplayList
+end
+
+struct CliOptions
+  allow_hosts: Option(List(Text))
+  width: Float
+  height: Float
+  json?: Bool
+  pos: List(Text)
+end
+
+fn parse_cli(raw_args: List(Text)) : Result(CliOptions, Text)
+  var allow_hosts = None
+  var width = 1100.0
+  var height = 800.0
+  var json? = false
+  var pos = []
+  var i = 0
+  while i < raw_args.size
+    a = raw_args.get(i) or ""
+    if a == "--allow-hosts"
+      raw = try raw_args.get(i + 1).or_fail("--allow-hosts expects comma-separated hosts")
+      hosts = raw.split(",").map(fn(h) h.trim end).filter(fn(h) not h.empty? end)
+      allow_hosts = Some(hosts)
+      i += 2
+    else if a == "--width"
+      raw = try raw_args.get(i + 1).or_fail("--width expects a number")
+      w = try raw.to_float.or_fail("invalid --width: #{raw}")
+      width = if w > 120.0: w else: 120.0
+      i += 2
+    else if a == "--height"
+      raw = try raw_args.get(i + 1).or_fail("--height expects a number")
+      h = try raw.to_float.or_fail("invalid --height: #{raw}")
+      height = if h > 120.0: h else: 120.0
+      i += 2
+    else if a == "--json"
+      json? = true
+      i += 1
+    else
+      pos = pos.append(a)
+      i += 1
+    end
+  end
+  Ok(CliOptions(allow_hosts: allow_hosts, width: width, height: height, json?: json?, pos: pos))
+end
+
+fn resolved_links(view: Session.PageView) : List(InspectLink)
+  base_res = Url.parse(view.state.url)
+  var out = []
+  for (idx, item) in Dom.links(view.doc).enumerate
+    (_, label, href) = item
+    resolved = case base_res
+      Ok(base):
+        case Url.resolve(base, href)
+          Ok(u): Url.to_text(u)
+          Error(_): href
+        end
+      Error(_): href
+    end
+    out = out.append(InspectLink(index: idx + 1, label: label, href: resolved))
+  end
+  out
+end
+
+fn build_report(view: Session.PageView) : InspectReport
+  overflows = Layout.overflows_viewport_x(view.layout)
+  InspectReport(
+    url: view.state.url,
+    status: view.state.status,
+    title: view.doc.title,
+    viewport_w: view.layout.viewport_w,
+    viewport_h: view.layout.viewport_h,
+    content_height: view.layout.content_height,
+    node_count: view.doc.nodes.size,
+    rule_count: view.styles.rule_count,
+    box_count: view.layout.boxes.size,
+    overflow_count: overflows.size,
+    broken_assets: view.state.broken_assets,
+    links: resolved_links(view),
+    forms: Dom.forms(view.doc),
+    plain_text: Paint.to_plain_text(view.doc, view.styles),
+    display_list: view.display_list
+  )
+end
+
+fn usage_text() : Text
+  """
+    MoBrowse v0.1 — Pure-Mo Web Browser Engine
+
+    Usage:
+      mo run cmd/mobrowse.mo [--allow-hosts h1,h2] [--width N] [--height N] <command> ...
+
+    Commands:
+      fetch <url>              Fetch URL and print page & layout metrics
+      text <url>               Render clean plain text (respecting display: none)
+      links <url>              List all resolved links on the page
+      query <url> <selector>   Query elements using CSS selectors
+      layout <url>             Print laid-out box tree & horizontal overflow report
+      svg <url> <out-file>     Export computed display list as standalone SVG
+      inspect <url> [--json]   Emit full structured DOM/links/forms/display-list snapshot
+      repl [url]               Start interactive terminal browser
+    """
+end
+
+fn print_links(console: Console, view: Session.PageView)
+  ls = resolved_links(view)
+  if ls.empty?
+    console.print("(no links)")
+    return
+  end
+  for l in ls
+    console.print("[#{l.index}] #{l.label} -> #{l.href}")
+  end
+end
+
+fn run_repl(
+  console: Console,
+  net: Network,
+  files: Files,
+  start_url: Option(Text),
+  width: Float,
+  height: Float
+) : Result(Unit, Text)
+  var view = case start_url
+    Some(u): try Session.navigate(net, Session.default_tab(width, height).state, u)
+    None: Session.default_tab(width, height)
+  end
+  console.print("MoBrowse REPL — #{view.state.url} (#{view.doc.title})")
+  console.print(
+    "Commands: open <url>, text, links, click <n|text>, fill <field> <val>, submit, back, forward, query <sel>, svg <file>, quit"
+  )
+  while true
+    line_opt = console.read_line
+    break if line_opt is None
+    raw = (line_opt or "").trim
+    continue if raw.empty?
+    parts = raw.words
+    cmd = (parts.first or "").ascii_lowercase
+    if cmd == "quit" or cmd == "exit" or cmd == "q"
+      break
+    else if cmd == "help"
+      console.print(
+        "open <url> | text | links | click <n|text> | fill <field> <val> | submit | back | forward | query <sel> | svg <file> | quit"
+      )
+    else if cmd == "open" or cmd == "go"
+      target = parts.drop(1).join(" ")
+      case Session.navigate(net, view.state, target)
+        Ok(nv):
+          view = nv
+          console.print("[#{view.state.status}] #{view.state.url} — #{view.doc.title}")
+        Error(e): console.print("error: #{e}")
+      end
+    else if cmd == "text"
+      console.print(Paint.to_plain_text(view.doc, view.styles))
+    else if cmd == "links"
+      print_links(console, view)
+    else if cmd == "back"
+      case Session.back(net, view.state)
+        Ok(nv):
+          view = nv
+          console.print("<- #{view.state.url} (#{view.doc.title})")
+        Error(e): console.print("error: #{e}")
+      end
+    else if cmd == "forward"
+      case Session.forward(net, view.state)
+        Ok(nv):
+          view = nv
+          console.print("-> #{view.state.url} (#{view.doc.title})")
+        Error(e): console.print("error: #{e}")
+      end
+    else if cmd == "query"
+      sel = parts.drop(1).join(" ")
+      hits = Selector.query_selector_all(view.doc, sel)
+      console.print("matched #{hits.size} element(s):")
+      for nid in hits
+        console.print("  [#{nid}] #{Dom.inner_text(view.doc, nid)}")
+      end
+    else if cmd == "click"
+      arg = parts.drop(1).join(" ")
+      ls = resolved_links(view)
+      chosen = case arg.to_int
+        Some(idx): ls.find(fn(l) l.index == idx end)
+        None:
+          low = arg.ascii_lowercase
+          ls.find(fn(l) l.label.ascii_lowercase.contains?(low) end)
+      end
+      case chosen
+        Some(link):
+          case Session.navigate(net, view.state, link.href)
+            Ok(nv):
+              view = nv
+              console.print("[#{view.state.status}] #{view.state.url} — #{view.doc.title}")
+            Error(e): console.print("error: #{e}")
+          end
+        None: console.print("no link matching '#{arg}'")
+      end
+    else if cmd == "fill"
+      field = parts.get(1) or ""
+      val = parts.drop(2).join(" ")
+      var matched_id = None
+      for f in Dom.forms(view.doc)
+        for c in f.controls
+          if c.name == field or c.placeholder == field
+            matched_id = Some(c.node_id)
+            break
+          end
+        end
+        break if matched_id is Some(_)
+      end
+      case matched_id
+        Some(nid):
+          view = Session.set_input_value(view, nid, val)
+          console.print("filled '#{field}' = '#{val}'")
+        None: console.print("no input matching '#{field}'")
+      end
+    else if cmd == "submit"
+      case Dom.forms(view.doc).first
+        Some(f):
+          case Session.submit_form(net, view, f.form_id, None, None)
+            Ok(nv):
+              view = nv
+              console.print("submitted -> #{view.state.url} (#{view.doc.title})")
+            Error(e): console.print("error: #{e}")
+          end
+        None: console.print("no <form> on page")
+      end
+    else if cmd == "svg"
+      out_path = parts.get(1) or "page.svg"
+      case files.write_text(out_path, Paint.to_svg(view.display_list))
+        Ok(_): console.print("wrote #{out_path}")
+        Error(e): console.print("write failed: #{e.to_text}")
+      end
+    else
+      console.print("unknown command '#{cmd}' (type 'help')")
+    end
+  end
+  Ok(Unit)
+end
+
+fn main(args: Args, console: Console, network: Network, files: Files) : Result(Unit, Text)
+  opts = try parse_cli(args.list)
+  net = case opts.allow_hosts
+    Some(hs): network.allow_hosts(hs)
+    None: network
+  end
+  sub = (opts.pos.first or "").ascii_lowercase
+  if sub.empty? or sub == "help" or sub == "--help" or sub == "-h"
+    console.print(usage_text())
+    return Ok(Unit)
+  end
+
+  if sub == "repl"
+    start = opts.pos.get(1)
+    return run_repl(console, net, files, start, opts.width, opts.height)
+  end
+
+  url_arg = try opts.pos.get(1).or_fail("expected <url> after '#{sub}'")
+  view = try Session.navigate(net, Session.default_tab(opts.width, opts.height).state, url_arg)
+
+  if sub == "fetch"
+    console.print("URL: #{view.state.url}")
+    console.print("Status: #{view.state.status}")
+    console.print("Title: #{view.doc.title}")
+    console.print(
+      "Nodes: #{view.doc.nodes.size}  Rules: #{view.styles.rule_count}  Boxes: #{view.layout.boxes
+        .size}  Commands: #{view.display_list.commands.size}"
+    )
+    console.print(
+      "Links: #{Dom.links(view.doc).size}  Forms: #{Dom.forms(view.doc).size}  ContentHeight: #{view
+        .layout.content_height.round}px"
+    )
+  else if sub == "text"
+    console.print(Paint.to_plain_text(view.doc, view.styles))
+  else if sub == "links"
+    print_links(console, view)
+  else if sub == "query"
+    sel = try opts.pos.get(2).or_fail("expected <selector> after <url>")
+    hits = Selector.query_selector_all(view.doc, sel)
+    for nid in hits
+      console.print(Dom.inner_text(view.doc, nid))
+    end
+  else if sub == "layout"
+    console.print(Layout.to_outline(view.layout, 120))
+    ovs = Layout.overflows_viewport_x(view.layout)
+    console.print("Horizontal overflows (#{opts.width.round}px): #{ovs.size}")
+  else if sub == "svg"
+    out_path = try opts.pos.get(2).or_fail("expected <out-file> after <url>")
+    try files.write_text(out_path, Paint.to_svg(view.display_list)).map_error(fn(e) e.to_text end)
+    console.print("Wrote SVG (#{view.display_list.commands.size} paint commands) to #{out_path}")
+  else if sub == "inspect"
+    rep = build_report(view)
+    if opts.json?
+      console.print(Json.encode(rep))
+    else
+      console.print("URL: #{rep.url} [#{rep.status}]")
+      console.print("Title: #{rep.title}")
+      console.print(
+        "Stats: #{rep.node_count} nodes, #{rep.rule_count} rules, #{rep.box_count} boxes, #{rep
+          .overflow_count} overflows"
+      )
+      console.print("Links: #{rep.links.size}, Forms: #{rep.forms.size}")
+      console.print(rep.plain_text)
+    end
+  else
+    return Error("unknown command '#{sub}'\n#{usage_text()}")
+  end
+  Ok(Unit)
+end
+
+test "CLI renders text, queries selectors, writes SVG, emits JSON inspect, and runs REPL"
+  html = """
+    <html>
+      <head><title>CLI Test</title></head>
+      <body>
+        <h1>Hello CLI</h1>
+        <p class="intro">Pure Mo browser.</p>
+        <a href="/next">Next Page</a>
+      </body>
+    </html>
+    """
+  net = Network.fake_scripted([
+    ("GET", "/start", [Network.Respond(response: Http.reply(200, html))]),
+    (
+      "GET",
+      "/next",
+      [
+        Network.Respond(
+          response: Http.reply(200, "<html><title>Next</title><body><p>Arrived</p></body></html>")
+        )
+      ]
+    )
+  ])
+
+  c1 = Console.fake()
+  f1 = Files.in_memory({})
+  assert main(Args.of(["text", "http://example.org/start"]), c1, net, f1) == Ok(Unit)
+  assert c1.printed == ["Hello CLI\nPure Mo browser.\nNext Page"]
+
+  c2 = Console.fake()
+  assert main(Args.of(["query", "http://example.org/start", "p.intro"]), c2, net, f1) == Ok(Unit)
+  assert c2.printed == ["Pure Mo browser."]
+
+  c3 = Console.fake()
+  f3 = Files.in_memory({})
+  assert main(Args.of(["svg", "http://example.org/start", "out.svg"]), c3, net, f3) == Ok(Unit)
+  assert f3.read_text("out.svg") is Ok(svg_txt)
+  assert svg_txt.starts_with?("<svg ") and svg_txt.contains?("Hello CLI")
+
+  c4 = Console.fake()
+  assert main(Args.of(["inspect", "http://example.org/start", "--json"]), c4, net, f1) == Ok(Unit)
+  raw_json = c4.printed.first or stop "json"
+  assert Json.decode[InspectReport](raw_json) is Ok(rep)
+  assert rep.title == "CLI Test"
+  assert rep.links.size == 1
+
+  c5 = Console.fake_input(["open http://example.org/start", "click 1", "text", "quit"])
+  assert main(Args.of(["repl"]), c5, net, f1) == Ok(Unit)
+  assert c5.printed.any?(fn(ln) ln.contains?("Arrived") end)
+end

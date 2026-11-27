@@ -1,0 +1,6 @@
+[package]
+name = "mobrowse-tests"
+version = "0.1.0"
+
+[dependencies]
+mobrowse = { path = ".." }

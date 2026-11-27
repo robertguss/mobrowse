@@ -4,9 +4,9 @@ A web browser engine built from scratch in pure **Mo** — zero Chromium, zero F
 
 MoBrowse is designed around a clean **Display List** boundary so the same pure-Mo browser engine powers three workflows:
 
-1. **Live Visual Canvas Viewer** (`viewer/main.mo`): runs the entire browser engine in pure Mo under `mo serve` and streams only computed drawing primitives (`FillRect`, `StrokeRect`, `DrawText`, `DrawLine`) to a thin `<canvas>` shell — untrusted website HTML/CSS/JS never enters the viewer DOM.
+1. **Live Visual Canvas Viewer** (`viewer/main.mo`): multi-tab browser engine in pure Mo under `mo serve` that streams only computed drawing primitives (`FillRect`, `StrokeRect`, `DrawText`, `DrawLine`, `FillCircle`, `StrokeCircle`, `DrawPolyline`, `BoxShadow`, `PushClip`/`PopClip`, `DrawImage`) to a thin `<canvas>` shell with click-to-inspect box-model DevTools — untrusted website HTML/CSS/JS never enters the viewer DOM.
 2. **CLI & Agent Browser** (`cmd/mobrowse.mo`): headless/terminal browser with `fetch`, `text`, `links`, `query`, `layout`, `svg`, `inspect --json`, and an interactive `repl`, enforcing Mo's monotonic `Network.allow_hosts([...])` capability allowlists.
-3. **Zero-Socket Arvo E2E Test Driver** (`Mobrowse.Arvo`): Playwright-style full-stack E2E testing directly in memory against `ApiTest.App` inside `mo test` — handling cookies, `XSRF-TOKEN`, redirects, external CSS assets, HTML forms, layout visibility, responsive viewport overflow detection, and Inertia v2 `data-page` / XHR JSON in milliseconds.
+3. **Zero-Socket Arvo E2E Test Driver** (`Mobrowse.Arvo`): Playwright-style full-stack E2E testing directly in memory against `ApiTest.App` inside `mo test` — handling cookies, `XSRF-TOKEN`, redirects, `multipart/form-data` uploads, external CSS assets, HTML forms, layout visibility, responsive viewport overflow detection, and Inertia v2 `data-page` / XHR JSON in milliseconds.
 
 ---
 
@@ -16,8 +16,8 @@ MoBrowse is designed around a clean **Display List** boundary so the same pure-M
   Network (TCP + TLS) / ApiTest.App (zero-socket in-memory)
                        │
                        ▼
-     Mobrowse.Net + Mobrowse.Gzip + Mobrowse.Cookie
-    (redirects, gzip/deflate, cookies, CSS fetch)
+  Mobrowse.Net + Gzip + Cookie + Png + Svg
+  (redirects, gzip/deflate, PNG/SVG decode, CSS)
                        │
                        ▼
            Mobrowse.Html → Mobrowse.Dom
@@ -25,19 +25,19 @@ MoBrowse is designed around a clean **Display List** boundary so the same pure-M
                        │
                        ▼
     Mobrowse.Css + Selector + Style Cascade
-  (@layer/@supports, var(), calc(), @media, UA CSS)
+  (@layer/@supports, var(), calc(), :is/:where, UA)
                        │
                        ▼
                Mobrowse.Layout
-    (Block, Inline, Flexbox, Grid, Table, Position)
+   (Block, Inline, Flex+wrap, Grid, Table, Position)
                        │
                        ▼
                Mobrowse.Paint
-   (DisplayList, z-index Stacking, HitRegions, SVG, Text)
+  (DisplayList, Clip, Shadows, Images, z-index, SVG)
          │             │               │
          ▼             ▼               ▼
-   CLI / REPL    Mobrowse.Arvo    Canvas Viewer
-  (cmd/mobrowse) (Arvo E2E tests) (mo serve UI)
+   CLI / REPL    Mobrowse.Arvo    Multi-Tab Viewer
+  (cmd/mobrowse) (Arvo E2E tests) (mo serve + DevTools)
 ```
 
 ---
@@ -51,7 +51,7 @@ mkdir -p /tmp/mobrowse-data
 mo serve viewer/main.mo --port 8090 --data /tmp/mobrowse-data
 ```
 
-Open `http://127.0.0.1:8090` in any browser to browse `about:mobrowse`, `about:showcase`, `https://simple.wikipedia.org/wiki/Web_browser`, `https://docs.python.org/3/`, `https://example.com`, or `https://news.ycombinator.com` visually, resize between **Desktop / Tablet / Mobile** viewports, open the **DOM / Layout / Links / DisplayList Inspector**, or export SVG.
+Open `http://127.0.0.1:8090` in any browser to open multiple tabs, browse `about:mobrowse`, `about:showcase`, `https://simple.wikipedia.org/wiki/Web_browser`, `https://docs.python.org/3/`, `https://example.com`, or `https://news.ycombinator.com` visually, resize between **Desktop / Tablet / Mobile** viewports, use **Pick** to highlight element box models + computed CSS on canvas, view **DOM / Element / Layout / Network / Links / DisplayList** panels, or export SVG.
 
 ### 2. CLI & AI-Agent Browser
 
@@ -127,11 +127,13 @@ mo test viewer/main.mo
 
 ---
 
-## Supported Web Standards & Current Scope (v0.2)
+## Supported Web Standards & Current Scope (v0.3)
 
-- **Networking & Compression:** HTTP/1.1 & TLS 1.2+ (`rustls`), pure-Mo RFC 1951 DEFLATE (stored / fixed / dynamic Huffman with table-driven lookup), RFC 1952 `gzip` (header flags, concatenated members, SWAR CRC-32 & ISIZE validation), RFC 1950 `zlib` `Content-Encoding: deflate` with raw-DEFLATE fallback, configurable bomb guards, redirects (`301`/`302`/`303`/`307`/`308`), RFC 6265-style cookie jar, external `<link rel="stylesheet">` loading.
+- **Networking & Compression:** HTTP/1.1 & TLS 1.2+ (`rustls`), pure-Mo RFC 1951 DEFLATE (stored / fixed / dynamic Huffman with table-driven lookup), RFC 1952 `gzip` (header flags, concatenated members, SWAR CRC-32 & ISIZE validation), RFC 1950 `zlib` `Content-Encoding: deflate` with raw-DEFLATE fallback, wire vs. decoded byte metrics, configurable bomb guards, redirects (`301`/`302`/`303`/`307`/`308`), RFC 6265-style cookie jar, external `<link rel="stylesheet">` loading.
+- **Images & Vector Graphics (`Mobrowse.Png` + `Mobrowse.Svg`):** Pure-Mo PNG decoder (color types `0/2/3/4/6`, 1/2/4/8/16-bit, `PLTE` + `tRNS`, filters `0–4`, non-interlaced & Adam7, pixel-cap guards & downscaling) and pure-Mo SVG parser (`viewBox`, `<g>` style & `transform`, `currentColor`, `<rect>`, `<circle>`, `<ellipse>`, `<line>`, `<polyline>`, `<polygon>`, `<path>`, `<text>`), including `data:image/png` and `data:image/svg+xml` URIs and standalone SVG `<image>` export.
 - **HTML & DOM:** Forgiving HTML5 tokenizer, auto-closing tags, named + numeric character entities, `<style>`/`<script>` raw-text handling, arena DOM.
-- **CSS & Selectors:** `@layer` & `@supports` unwrapping, CSS Custom Properties (`--*`), `var(--name, fallback)` with nested resolution & cycle guard, `calc()` expressions, comments, specificity, `!important`, inline `style=""`, `@media (min-width / max-width)`, combinators (` `, `>`, `+`, `~`), attributes (`=`, `~=`, `^=`, `$=`, `*=`), pseudos (`:first-child`, `:last-child`, `:nth-child`, `:not(...)`, `:empty`, `:root`), hex/rgb/rgba/named colors, presentational HTML attributes (`bgcolor`, `width`, `align`, `cellpadding`).
-- **Layout & Paint:** Block formatting context (`margin: 0 auto`, `box-sizing`, `max-width`), line-wrapped inline runs (`text-align`, `white-space: pre`), CSS Grid (`grid-template-columns`/`rows`, `px`/`%`/`fr`/`auto`/`minmax`/`repeat`, `gap`/`row-gap`/`column-gap`, `grid-column`/`grid-row` spans), Flexbox (`row`/`column`, `gap`, `flex-grow`, `justify-content`, `align-items`), Positioning (`static`/`relative`/`absolute`/`fixed`, `top`/`right`/`bottom`/`left`/`inset`), CSS `z-index` stacking contexts, HTML tables, replaced form inputs/buttons/checkboxes/textareas/images, DisplayList + hit-testing + SVG + plain text.
-- **Arvo E2E Driver (`Mobrowse.Arvo`):** Zero-socket `ApiTest.App` testing with cookies, `with_csrf` auto-`X-XSRF-TOKEN` toggling, `visit`, `post_form`, `post_json`, `patch_form`, `patch_json`, `delete`, `delete_json`, `follow_inertia_location` on HTTP 409 `X-Inertia-Location`, `header`, `fill`, `check`, `submit`, `click_link`, `click_button`, `click_at`, responsive `with_viewport`, `visible?`, `has_horizontal_overflow?`, and `inertia_page`.
-- **Out of scope in v0.2 (future roadmap):** Client-side JavaScript execution (for React/SPA rendering, `Mobrowse.Arvo.inertia_page` decodes Inertia `data-page` and XHR payloads directly), HTTP/2, Brotli (`br`), multi-tab viewer UI, and raster PNG/SVG image decoding (`<img>` renders styled alt-text / spacer boxes).
+- **CSS & Selectors:** `@layer` & `@supports` unwrapping, CSS Custom Properties (`--*`), `var(--name, fallback)` with nested resolution & cycle guard, `calc()` expressions, comments, specificity, `!important`, inline `style=""`, `@media (min-width / max-width)`, combinators (` `, `>`, `+`, `~`), attributes (`=`, `~=`, `^=`, `$=`, `*=`), pseudos (`:first-child`, `:last-child`, `:nth-child`, `:not(...)`, `:is(...)`, `:where(...)`, `:empty`, `:root`), hex/rgb/rgba/named colors, presentational HTML attributes (`bgcolor`, `width`, `align`, `cellpadding`).
+- **Layout & Paint:** Block formatting context (`margin: 0 auto`, `box-sizing`, `min-width`/`max-width`, `min-height`/`max-height`), line-wrapped inline runs (`text-align`, `white-space: pre`), CSS Grid (`grid-template-columns`/`rows`, `px`/`%`/`fr`/`auto`/`minmax`/`repeat`, `gap`/`row-gap`/`column-gap`, `grid-column`/`grid-row` spans), Flexbox (`row`/`column`, `flex-wrap: wrap`, `gap`, `flex-grow`, weighted `flex-shrink`, `justify-content`, `align-items`), Positioning (`static`/`relative`/`absolute`/`fixed`, `top`/`right`/`bottom`/`left`/`inset`), CSS `z-index` stacking contexts, `overflow: hidden` clipping (`PushClip`/`PopClip`), `box-shadow`, HTML tables, replaced form inputs/buttons/checkboxes/textareas/images/SVGs, DisplayList + hit-testing + SVG + plain text.
+- **Multi-Tab Canvas Viewer (`viewer/main.mo` + `viewer/ui.mo`):** SQLite-backed browser tabs (`GET /api/tabs`, `POST /api/tabs/new`, `switch`, `close`), progressive external PNG/SVG image hydration (`POST /api/load_images`), **Pick** canvas element box-model overlay (`POST /api/inspect_at`), computed style & custom property inspector, and **Network** compression/subresource inspector.
+- **Arvo E2E Driver (`Mobrowse.Arvo`):** Zero-socket `ApiTest.App` testing with cookies, `with_csrf` auto-`X-XSRF-TOKEN` toggling, `visit`, `post_form`, `post_json`, `post_multipart` (`MultipartFile`), `patch_form`, `patch_json`, `delete`, `delete_json`, `follow_inertia_location` on HTTP 409 `X-Inertia-Location`, `header`, `fill`, `check`, `submit`, `click_link`, `click_button`, `click_at`, responsive `with_viewport`, `visible?`, `has_horizontal_overflow?`, and `inertia_page`.
+- **Out of scope in v0.3 (future roadmap):** Client-side JavaScript execution (for React/SPA rendering, `Mobrowse.Arvo.inertia_page` decodes Inertia `data-page` and XHR payloads directly), HTTP/2, Brotli (`br`), JPEG/WebP image decoding, and HTTP `ETag`/`Cache-Control` disk caching.

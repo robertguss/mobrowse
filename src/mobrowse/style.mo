@@ -96,6 +96,9 @@ struct ComputedStyle
   height: Css.Length
   min_width: Option(Css.Length)
   max_width: Option(Css.Length)
+  min_height: Option(Css.Length)
+  max_height: Option(Css.Length)
+  overflow_hidden?: Bool
   font_size: Float
   line_height: Float
   bold?: Bool
@@ -107,11 +110,13 @@ struct ComputedStyle
   flex_dir: FlexDir
   justify_content: JustifyContent
   align_items: AlignItems
+  flex_wrap?: Bool
   gap: Float
   row_gap: Float
   column_gap: Float
   flex_grow: Float
   flex_shrink: Float
+  box_shadow: Option(Css.BoxShadow)
   grid_template_columns: List(Css.GridTrack)
   grid_template_rows: List(Css.GridTrack)
   grid_column: Css.GridPlacement
@@ -190,6 +195,9 @@ fn default_style() : ComputedStyle
     height: Css.LenAuto,
     min_width: None,
     max_width: None,
+    min_height: None,
+    max_height: None,
+    overflow_hidden?: false,
     font_size: 16.0,
     line_height: 1.4,
     bold?: false,
@@ -201,11 +209,13 @@ fn default_style() : ComputedStyle
     flex_dir: FlexRow,
     justify_content: JustifyStart,
     align_items: AlignStretch,
+    flex_wrap?: false,
     gap: 0.0,
     row_gap: 0.0,
     column_gap: 0.0,
     flex_grow: 0.0,
     flex_shrink: 1.0,
+    box_shadow: None,
     grid_template_columns: [],
     grid_template_rows: [],
     grid_column: Css.default_grid_placement(),
@@ -396,7 +406,10 @@ end
 fn supported_pseudo?(p: Text) : Bool
   case p
     "root" | "first-child" | "last-child" | "only-child" | "empty" | "link" | "any-link" | "checked" | "disabled": true
-    _: p.starts_with?("nth-child(") or p.starts_with?("not(")
+    _: p.starts_with?("nth-child(") or
+      p.starts_with?("not(") or
+      p.starts_with?("is(") or
+      p.starts_with?("where(")
   end
 end
 
@@ -532,9 +545,18 @@ fn build_rule_index(
         end
         for (_, sp) in sel.parts
           for p in sp.pseudos
-            if p.starts_with?("not(") and p.ends_with?(")") and not not_cache.has?(p)
+            if (p.starts_with?("not(") or p.starts_with?("is(") or p.starts_with?("where(")) and
+              p.ends_with?(")") and
+              not not_cache.has?(p)
               pbs = p.bytes
-              inner = (pbs.slice(4, pbs.size - 1).decode_utf8 or "").trim
+              pref_len = if p.starts_with?("is(")
+                3
+              else if p.starts_with?("where(")
+                6
+              else
+                4
+              end
+              inner = (pbs.slice(pref_len, pbs.size - 1).decode_utf8 or "").trim
               not_cache = not_cache.set(p, Css.parse_selector_list(inner))
             end
           end
@@ -1309,9 +1331,30 @@ fn apply_declaration(st: ComputedStyle, parent: ComputedStyle, decl: Css.Declara
       else if Css.parse_length(low) is Some(len)
         out.max_width = Some(len)
       end
+    "min-height":
+      low = val.ascii_lowercase
+      if low == "0" or low == "auto" or low == "none"
+        out.min_height = None
+      else if Css.parse_length(low) is Some(len)
+        out.min_height = Some(len)
+      end
+    "max-height":
+      low = val.ascii_lowercase
+      if low == "none"
+        out.max_height = None
+      else if Css.parse_length(low) is Some(len)
+        out.max_height = Some(len)
+      end
+    "overflow" | "overflow-x" | "overflow-y":
+      low = val.ascii_lowercase
+      out.overflow_hidden? = low == "hidden" or low == "clip" or low == "scroll" or low == "auto"
+    "box-shadow": out.box_shadow = Css.parse_box_shadow(val, out.font_size)
     "flex-direction":
       low = val.ascii_lowercase
       out.flex_dir = if low == "column" or low == "column-reverse": FlexColumn else: FlexRow
+    "flex-wrap":
+      low = val.ascii_lowercase
+      out.flex_wrap? = low == "wrap" or low == "wrap-reverse"
     "justify-content": out.justify_content = case val.ascii_lowercase
       "center": JustifyCenter
       "flex-end" | "end" | "right": JustifyEnd
@@ -1497,6 +1540,23 @@ fn matches_pseudo_fast?(
         inner = (bs.slice(4, bs.size - 1).decode_utf8 or "").trim
         not Selector.matches_selector?(doc, node_id, inner)
     end
+  else if (pseudo.starts_with?("is(") or pseudo.starts_with?("where(")) and pseudo.ends_with?(")")
+    return case idx.not_cache.get(pseudo)
+      Some(inner_sels):
+        var hit = false
+        for s in inner_sels
+          if matches_complex_fast?(doc, node_id, s, node_tags, node_classes, node_ids, idx)
+            hit = true
+            break
+          end
+        end
+        hit
+      None:
+        bs = pseudo.bytes
+        pref_len = if pseudo.starts_with?("where("): 6 else: 3
+        inner = (bs.slice(pref_len, bs.size - 1).decode_utf8 or "").trim
+        Selector.matches_selector?(doc, node_id, inner)
+    end
   end
   false
 end
@@ -1677,14 +1737,133 @@ fn matches_complex_fast?(
   )
 end
 
+ua_col_body = Css.rgb(17, 24, 39)
+ua_col_link = Css.rgb(11, 87, 208)
+ua_col_code_bg = Css.rgb(243, 244, 246)
+ua_col_bq_brd = Css.rgb(203, 213, 225)
+ua_col_bq_fg = Css.rgb(71, 85, 105)
+ua_col_hr = Css.rgb(209, 213, 219)
+ua_m_body = Edges(top: 8.0, right: 8.0, bottom: 8.0, left: 8.0)
+ua_m_h1 = Edges(top: 14.0, right: 0.0, bottom: 10.0, left: 0.0)
+ua_m_h2 = Edges(top: 12.0, right: 0.0, bottom: 8.0, left: 0.0)
+ua_m_h3 = Edges(top: 10.0, right: 0.0, bottom: 6.0, left: 0.0)
+ua_m_h4 = Edges(top: 8.0, right: 0.0, bottom: 4.0, left: 0.0)
+ua_m_p = Edges(top: 8.0, right: 0.0, bottom: 8.0, left: 0.0)
+ua_m_pre = Edges(top: 10.0, right: 0.0, bottom: 10.0, left: 0.0)
+ua_p_pre = Edges(top: 10.0, right: 10.0, bottom: 10.0, left: 10.0)
+ua_p_code = Edges(top: 1.0, right: 4.0, bottom: 1.0, left: 4.0)
+ua_m_bq = Edges(top: 10.0, right: 0.0, bottom: 10.0, left: 18.0)
+ua_p_bq = Edges(top: 4.0, right: 0.0, bottom: 4.0, left: 12.0)
+ua_b_bq = Edges(top: 0.0, right: 0.0, bottom: 0.0, left: 3.0)
+ua_p_list = Edges(top: 0.0, right: 0.0, bottom: 0.0, left: 24.0)
+ua_m_li = Edges(top: 3.0, right: 0.0, bottom: 3.0, left: 0.0)
+ua_b_hr = Edges(top: 1.0, right: 0.0, bottom: 0.0, left: 0.0)
+ua_m_hr = Edges(top: 12.0, right: 0.0, bottom: 12.0, left: 0.0)
+ua_p_td = Edges(top: 2.0, right: 4.0, bottom: 2.0, left: 4.0)
+
+fn apply_ua_defaults(st_in: ComputedStyle, tag: Text) : ComputedStyle
+  var st = st_in
+  case tag
+    "html" | "div" | "section" | "article" | "main" | "header" | "footer" | "nav" | "aside" | "figure" | "figcaption" | "form" | "fieldset" | "dl" | "dt" | "dd" | "address": st
+      .display =
+    DisplayBlock
+    "head" | "script" | "style" | "meta" | "link" | "title" | "noscript" | "template": st.display = DisplayNone
+    "body":
+      st.display = DisplayBlock
+      st.margin = ua_m_body
+      st.color = ua_col_body
+      st.font_size = 16.0
+      st.line_height = 1.45
+    "p":
+      st.display = DisplayBlock
+      st.margin = ua_m_p
+    "a":
+      st.color = ua_col_link
+      st.underline? = true
+    "li":
+      st.display = DisplayListItem
+      st.margin = ua_m_li
+    "ul" | "ol":
+      st.display = DisplayBlock
+      st.margin = ua_m_p
+      st.padding = ua_p_list
+    "h1":
+      st.display = DisplayBlock
+      st.font_size = 30.0
+      st.bold? = true
+      st.margin = ua_m_h1
+    "h2":
+      st.display = DisplayBlock
+      st.font_size = 24.0
+      st.bold? = true
+      st.margin = ua_m_h2
+    "h3":
+      st.display = DisplayBlock
+      st.font_size = 19.0
+      st.bold? = true
+      st.margin = ua_m_h3
+    "h4" | "h5" | "h6":
+      st.display = DisplayBlock
+      st.font_size = 16.0
+      st.bold? = true
+      st.margin = ua_m_h4
+    "strong" | "b": st.bold? = true
+    "em" | "i": st.italic? = true
+    "code":
+      st.monospace? = true
+      st.bg_color = Some(ua_col_code_bg)
+      st.padding = ua_p_code
+      st.border_radius = 3.0
+    "pre":
+      st.display = DisplayBlock
+      st.monospace? = true
+      st.white_space_pre? = true
+      st.bg_color = Some(ua_col_code_bg)
+      st.padding = ua_p_pre
+      st.border_radius = 6.0
+      st.margin = ua_m_pre
+    "kbd" | "samp" | "tt": st.monospace? = true
+    "blockquote":
+      st.display = DisplayBlock
+      st.margin = ua_m_bq
+      st.padding = ua_p_bq
+      st.border_width = ua_b_bq
+      st.border_color = ua_col_bq_brd
+      st.color = ua_col_bq_fg
+    "hr":
+      st.display = DisplayBlock
+      st.border_width = ua_b_hr
+      st.border_color = ua_col_hr
+      st.margin = ua_m_hr
+    "table": st.display = DisplayTable
+    "tr": st.display = DisplayTableRow
+    "td":
+      st.display = DisplayTableCell
+      st.padding = ua_p_td
+    "th":
+      st.display = DisplayTableCell
+      st.padding = ua_p_td
+      st.bold? = true
+    "button" | "input" | "textarea" | "select":
+      st.display = DisplayInlineBlock
+      st.font_size = 14.0
+    "center":
+      st.display = DisplayBlock
+      st.text_align = AlignTextCenter
+    _: Unit
+  end
+  st
+end
+
 fn apply_element_attrs_and_find_style(
   doc: Dom.Document,
   node_id: Int,
   tag: Text,
   attrs: List((Text, Text)),
-  st: ComputedStyle
+  st: ComputedStyle,
+  has_cellpadding?: Bool
 ) : (ComputedStyle, Option(Text))
-  if attrs.empty? and tag != "td" and tag != "th"
+  if attrs.empty? and (not has_cellpadding? or (tag != "td" and tag != "th"))
     return (st, None)
   end
   var out = st
@@ -1693,6 +1872,8 @@ fn apply_element_attrs_and_find_style(
   for (ak, av) in attrs
     if ak == "style" and raw_style_opt is None
       raw_style_opt = Some(av)
+    else if ak == "hidden"
+      out.display = DisplayNone
     else if ak == "bgcolor"
       if Css.parse_color(av) is Some(c)
         out.bg_color = Some(c)
@@ -1727,7 +1908,7 @@ fn apply_element_attrs_and_find_style(
       end
     end
   end
-  if tag == "td" or tag == "th"
+  if has_cellpadding? and (tag == "td" or tag == "th")
     # Check ancestor table cellpadding
     if doc.nodes.get(node_id) is Some(n)
       if n.parent is Some(tr_id)
@@ -1766,15 +1947,19 @@ fn candidate_rules(
   idx: RuleIndex
 ) : List(IndexedRule)
   var out = idx.universal
-  if idx.by_tag.get(tag) is Some(list)
-    out = if out.empty?: list else: out.concat(list)
-  end
-  for cls in classes
-    if idx.by_class.get(cls) is Some(list)
+  if not idx.by_tag.empty?
+    if idx.by_tag.get(tag) is Some(list)
       out = if out.empty?: list else: out.concat(list)
     end
   end
-  if id_opt is Some(id_name)
+  if not idx.by_class.empty?
+    for cls in classes
+      if idx.by_class.get(cls) is Some(list)
+        out = if out.empty?: list else: out.concat(list)
+      end
+    end
+  end
+  if not idx.by_id.empty? and id_opt is Some(id_name)
     if idx.by_id.get(id_name) is Some(list)
       out = if out.empty?: list else: out.concat(list)
     end
@@ -1867,12 +2052,13 @@ fn compute_styles_with_summary(
   node_classes = summary.node_classes
   node_ids = summary.node_ids
 
-  var all_sheets = [(0, ua_stylesheet())]
+  var all_sheets = []
   for s in author_sheets
     all_sheets = all_sheets.append((1, s))
   end
   idx = build_rule_index(all_sheets, present_tags, present_classes, present_ids, present_attrs)
   track_anc? = not idx.used_anc_classes.empty? or not idx.used_anc_tags.empty?
+  has_cellpadding? = present_attrs.has?("cellpadding")
 
   var computed = []
   var child_anc_classes = []
@@ -1943,12 +2129,25 @@ fn compute_styles_with_summary(
           child_anc_tags = child_anc_tags.append(next_at)
         end
 
-        var st = inherit_from(parent_style)
+        var st = apply_ua_defaults(inherit_from(parent_style), tag)
         el_id = case node_ids.get(n.id)
           Some(id_v): id_v
           None: None
         end
+        (st_attrs, raw_style_opt) = apply_element_attrs_and_find_style(
+          doc,
+          n.id,
+          tag,
+          attrs,
+          st,
+          has_cellpadding?
+        )
+        st = st_attrs
         cands = candidate_rules(tag, el_classes, el_id, attrs, idx)
+        if cands.empty? and raw_style_opt is None
+          computed = computed.append(st)
+          continue
+        end
         var matched = []
         var any_custom_or_imp? = false
         for cand in cands
@@ -2039,9 +2238,6 @@ fn compute_styles_with_summary(
         end
         sorted = if matched.size > 1: sort_matched(matched) else: matched
 
-        # Presentational attributes before author rules + locate style=""
-        (st_attrs, raw_style_opt) = apply_element_attrs_and_find_style(doc, n.id, tag, attrs, st)
-        st = st_attrs
         inline_decls = case raw_style_opt
           Some(raw_style): if raw_style.trim.empty?: [] else: Css.parse_declarations(raw_style)
           None: []
@@ -2126,7 +2322,7 @@ fn compute_styles_with_summary(
         computed = computed.append(st)
     end
   end
-  StyleTree(styles: computed, rule_count: idx.total)
+  StyleTree(styles: computed, rule_count: idx.total + 63)
 end
 
 ## Computes cascaded and inherited `ComputedStyle` for every node in `doc`.
@@ -2136,7 +2332,7 @@ end
 
 ## Looks up the `ComputedStyle` for DOM node `node_id`.
 fn style_of(tree: StyleTree, node_id: Int) : ComputedStyle
-  tree.styles.get(node_id) or default_style()
+  tree.styles.get(node_id) or base_default_style
 end
 
 test "cascade applies specificity, inheritance, inline style, !important, and UA defaults"

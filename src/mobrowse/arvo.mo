@@ -1,6 +1,7 @@
 ## Zero-socket end-to-end browser test driver for Arvo and `Api` apps via `ApiTest.App`.
 module Mobrowse.Arvo
 expose InertiaPage(..),
+MultipartFile(..),
 ArvoBrowser(..),
 new,
 with_viewport,
@@ -10,6 +11,7 @@ without_inertia,
 visit,
 post_form,
 post_json,
+post_multipart,
 patch_form,
 patch_json,
 delete,
@@ -55,6 +57,14 @@ struct InertiaPage
   props: Map(Text, Json)
   url: Text
   version: Text
+end
+
+## File upload entry passed to `Arvo.post_multipart`.
+struct MultipartFile
+  field_name: Text
+  filename: Text
+  content_type: Text
+  bytes: Bytes
 end
 
 ## Stateful in-memory browser session driving an `ApiTest.App` with zero sockets.
@@ -251,7 +261,15 @@ fn send_request(
       content_type: ct,
       html: page_html,
       stylesheets: sheets,
+      images: [],
       broken_assets: broken,
+      network_stats: Session.NetworkStats(
+        wire_bytes: res.body.size,
+        decoded_bytes: res.body.size,
+        content_encoding: "identity",
+        stylesheet_count: sheets.size,
+        image_count: 0
+      ),
       cookies: next_jar,
       back_stack: b.view.state.back_stack,
       forward_stack: [],
@@ -298,6 +316,30 @@ fn post_json(b: ArvoBrowser, app: ApiTest.App, target: Text, payload: Json) : Re
   Text
 )
   send_request(b, app, "POST", target, Some((payload.to_text.bytes, "application/json")))
+end
+
+## Sends a `multipart/form-data` `POST` request with `fields` and `files`, auto-CSRF, and redirect following.
+fn post_multipart(
+  b: ArvoBrowser,
+  app: ApiTest.App,
+  target: Text,
+  fields: List((Text, Text)),
+  files: List(MultipartFile)
+) : Result(ArvoBrowser, Text)
+  boundary = "----MoBrowseBoundary7f9a2c"
+  var parts = []
+  for (fname, fval) in fields
+    part = "--#{boundary}\r\nContent-Disposition: form-data; name=\"#{fname}\"\r\n\r\n#{fval}\r\n"
+    parts = parts.append(part.bytes)
+  end
+  for f in files
+    hdr = "--#{boundary}\r\nContent-Disposition: form-data; name=\"#{f.field_name}\"; filename=\"#{f
+      .filename}\"\r\nContent-Type: #{f.content_type}\r\n\r\n"
+    parts = parts.append(hdr.bytes).append(f.bytes).append("\r\n".bytes)
+  end
+  parts = parts.append("--#{boundary}--\r\n".bytes)
+  body = Bytes.join(parts)
+  send_request(b, app, "POST", target, Some((body, "multipart/form-data; boundary=#{boundary}")))
 end
 
 ## Submits `pairs` via `PATCH` `application/x-www-form-urlencoded` with auto-CSRF.

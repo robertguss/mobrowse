@@ -8,6 +8,7 @@ use Mobrowse.Gzip
 use Mobrowse.Layout
 use Mobrowse.Net
 use Mobrowse.Paint
+use Mobrowse.Png
 use Mobrowse.Selector
 use Mobrowse.Session
 use Mobrowse.Url
@@ -309,7 +310,7 @@ test "v0.2 Pillar 1: transparent HTTP gzip HTML, deflate external CSS, Accept-En
 end
 
 test "v0.2 Pillar 2 & 3: @layer, @supports, var(), calc(), CSS Grid, position, z-index, and version"
-  assert Mobrowse.version == "0.2.0"
+  assert Mobrowse.version == "0.3.0"
 
   html = """
     <html>
@@ -372,4 +373,205 @@ test "v0.2 Pillar 2 & 3: @layer, @supports, var(), calc(), CSS Grid, position, z
   red_idx = (svg.split("#ef4444").first or "").byte_count
   green_idx = (svg.split("#22c55e").first or "").byte_count
   assert green_idx > red_idx
+end
+
+test "v0.3: pure-Mo PNG & SVG rendering, overflow clipping, flex-wrap/shrink, min/max-height, box-shadow, :is/:where"
+  px = Bytes.from_hex("ff0000ff00ff00ff0000ffffffffffff") or stop "px"
+  png_bytes = Png.encode_rgba_png(2, 2, px)
+  svg_ext = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"20\" viewBox=\"0 0 20 20\"><circle cx=\"10\" cy=\"10\" r=\"8\" fill=\"#0ea5e9\"/></svg>"
+
+  net = Network.fake_scripted([
+    (
+      "GET",
+      "/v03",
+      [
+        Network.Respond(
+          response: Http.reply(
+            200,
+            """
+            <html>
+              <head>
+                <title>v0.3 Page</title>
+                <style>
+                  body { margin: 0; }
+                  :where(#card1) { color: #ef4444; }
+                  p { color: #0f172a; }
+                  div:is(.card, .panel) { box-shadow: 0 4px 10px rgba(0, 0, 0, 0.25); background-color: #ffffff; }
+                  .clip-box { overflow: hidden; width: 120px; height: 40px; min-height: 50px; max-height: 50px; border-radius: 6px; }
+                  .wrap-row { display: flex; flex-wrap: wrap; gap: 10px; width: 200px; }
+                  .witem { width: 90px; height: 24px; flex-shrink: 0; }
+                </style>
+              </head>
+              <body>
+                <div id="card1" class="card clip-box">
+                  <p id="p1">Clipped Card</p>
+                </div>
+                <svg id="logo" width="24" height="24" viewBox="0 0 24 24">
+                  <rect x="2" y="2" width="20" height="20" fill="#16a34a"/>
+                </svg>
+                <img src="/badge.png" alt="PNG"/>
+                <img src="/icon.svg" alt="SVG"/>
+                <div class="wrap-row">
+                  <div id="w1" class="witem">A</div>
+                  <div id="w2" class="witem">B</div>
+                  <div id="w3" class="witem">C</div>
+                </div>
+              </body>
+            </html>
+            """
+          )
+        )
+      ]
+    ),
+    (
+      "GET",
+      "/badge.png",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "image/png")],
+            body: png_bytes
+          )
+        )
+      ]
+    ),
+    (
+      "GET",
+      "/icon.svg",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "image/svg+xml")],
+            body: svg_ext.bytes
+          )
+        )
+      ]
+    )
+  ])
+
+  v0 = Session.default_tab(800.0, 600.0)
+  assert Session.navigate(net, v0.state, "http://example.org/v03") is Ok(v1)
+  assert v1.state.broken_assets.empty?
+  assert v1.state.network_stats.image_count == 2
+
+  # :where(#card1) has 0 specificity, so `p` (#0f172a) wins over inherited #ef4444
+  p1_id = Selector.query_selector(v1.doc, "#p1") or stop "p1"
+  assert v1.display_list.commands.any?(fn(c)
+    case c
+      Paint.DrawText(
+        x: _,
+        y: _,
+        text: t,
+        color: col,
+        font_size: _,
+        bold?: _,
+        italic?: _,
+        monospace?: _,
+        underline?: _
+      ): t.contains?("Clipped Card") and col == "#0f172a"
+      Paint.FillRect(x: _, y: _, w: _, h: _, color: _, radius: _) | Paint.StrokeRect(
+        x: _,
+        y: _,
+        w: _,
+        h: _,
+        color: _,
+        line_width: _,
+        radius: _
+      ) | Paint.DrawLine(x1: _, y1: _, x2: _, y2: _, color: _, line_width: _) | Paint.PushClip(
+        x: _,
+        y: _,
+        w: _,
+        h: _,
+        radius: _
+      ) | Paint.PopClip | Paint.BoxShadow(
+        x: _,
+        y: _,
+        w: _,
+        h: _,
+        radius: _,
+        dx: _,
+        dy: _,
+        blur: _,
+        color: _
+      ) | Paint.FillCircle(cx: _, cy: _, r: _, color: _) | Paint.StrokeCircle(
+        cx: _,
+        cy: _,
+        r: _,
+        color: _,
+        line_width: _
+      ) | Paint.DrawPolyline(points: _, fill_color: _, stroke_color: _, line_width: _, closed?: _) | Paint
+        .DrawImage(x: _, y: _, w: _, h: _, img_w: _, img_h: _, rgba_b64: _, alt: _): false
+    end
+  end)
+
+  # min-height/max-height clamp #card1 to 50px
+  card_b = Layout.box_for_node(v1.layout, Selector.query_selector(v1.doc, "#card1") or 0) or
+    stop "card1"
+  assert card_b.border_box.h == 50.0
+  _ = p1_id
+
+  # flex-wrap wraps 3rd 90px item inside 200px container (90+10+90=190 fits, +10+90=290 wraps)
+  w1 = Layout.box_for_node(v1.layout, Selector.query_selector(v1.doc, "#w1") or 0) or stop "w1"
+  w2 = Layout.box_for_node(v1.layout, Selector.query_selector(v1.doc, "#w2") or 0) or stop "w2"
+  w3 = Layout.box_for_node(v1.layout, Selector.query_selector(v1.doc, "#w3") or 0) or stop "w3"
+  assert w1.border_box.w == 90.0 and w2.border_box.w == 90.0 and w3.border_box.w == 90.0
+  assert w2.border_box.y == w1.border_box.y and w3.border_box.y > w1.border_box.y
+
+  # DisplayList has BoxShadow, DrawImage (PNG), FillCircle (external SVG), FillRect (#16a34a inline SVG), balanced PushClip/PopClip
+  var pushes = 0
+  var pops = 0
+  var saw_shadow? = false
+  var saw_png? = false
+  var saw_circle? = false
+  for cmd in v1.display_list.commands
+    case cmd
+      Paint.PushClip(x: _, y: _, w: _, h: _, radius: _): pushes += 1
+      Paint.PopClip: pops += 1
+      Paint.BoxShadow(x: _, y: _, w: _, h: _, radius: _, dx: _, dy: _, blur: _, color: _): saw_shadow? =
+      true
+      Paint.DrawImage(x: _, y: _, w: _, h: _, img_w: iw, img_h: ih, rgba_b64: _, alt: _):
+        if iw == 2 and ih == 2
+          saw_png? = true
+        end
+      Paint.FillCircle(cx: _, cy: _, r: _, color: c):
+        if c == "#0ea5e9"
+          saw_circle? = true
+        end
+      Paint.FillRect(x: _, y: _, w: _, h: _, color: _, radius: _) | Paint.StrokeRect(
+        x: _,
+        y: _,
+        w: _,
+        h: _,
+        color: _,
+        line_width: _,
+        radius: _
+      ) | Paint.DrawText(
+        x: _,
+        y: _,
+        text: _,
+        color: _,
+        font_size: _,
+        bold?: _,
+        italic?: _,
+        monospace?: _,
+        underline?: _
+      ) | Paint.DrawLine(x1: _, y1: _, x2: _, y2: _, color: _, line_width: _) | Paint.StrokeCircle(
+        cx: _,
+        cy: _,
+        r: _,
+        color: _,
+        line_width: _
+      ) | Paint.DrawPolyline(points: _, fill_color: _, stroke_color: _, line_width: _, closed?: _): Unit
+    end
+  end
+  assert pushes == 1 and pops == 1
+  assert saw_shadow? and saw_png? and saw_circle?
+
+  out_svg = Paint.to_svg(v1.display_list)
+  assert out_svg.contains?("data:image/png;base64,") and
+    out_svg.contains?("<clipPath") and
+    out_svg.contains?("#0ea5e9") and
+    out_svg.contains?("#16a34a")
 end

@@ -7,6 +7,7 @@ LayoutTree(..),
 measure_text_width,
 compute_layout,
 compute_layout_with_forms,
+compute_layout_with_assets,
 box_for_node,
 visible?,
 overflows_viewport_x,
@@ -15,6 +16,7 @@ to_outline
 use Mobrowse.Css
 use Mobrowse.Dom
 use Mobrowse.Style
+use Mobrowse.Svg
 use Unicode16
 
 ## Axis-aligned rectangle in CSS pixels.
@@ -38,6 +40,7 @@ enum BoxKind
   BoxInput(input_type: Text, name: Text, value: Text, placeholder: Text, checked?: Bool)
   BoxButton(label: Text, form_id: Option(Int), name: Text, value: Text)
   BoxImage(alt: Text, src: Text)
+  BoxSvg(node_id: Int)
   BoxHr
   BoxListMarker(marker: Text)
 end
@@ -71,6 +74,7 @@ struct LayoutCtx
   viewport_h: Float
   form_values: Map(Int, Text)
   checked_boxes: Set(Int)
+  image_dims: Map(Text, (Int, Int))
 end
 
 struct SubLayout
@@ -446,27 +450,62 @@ fn measure_button_or_input(
       w,
       h
     )
+  else if tag == "svg"
+    (nat_w, nat_h) = Svg.intrinsic_size(ctx.doc, node_id)
+    w_opt = resolve_length(st.width, avail_w, st.font_size)
+    h_opt = resolve_length(st.height, avail_w, st.font_size)
+    (raw_w, raw_h) = case (w_opt, h_opt)
+      (Some(ew), Some(eh)): (ew, eh)
+      (Some(ew), None): (ew, if nat_w > 0.0: ew * nat_h / nat_w else: nat_h)
+      (None, Some(eh)): (if nat_h > 0.0: eh * nat_w / nat_h else: nat_w, eh)
+      (None, None): (nat_w, nat_h)
+    end
+    w = min_f(max_f(raw_w, 4.0), max_f(avail_w, 4.0))
+    h = if raw_w > w and raw_w > 0.0: max_f(raw_h * w / raw_w, 4.0) else: max_f(raw_h, 4.0)
+    return (BoxSvg(node_id: node_id), w, h)
   else
     # img
     alt = Dom.attr(ctx.doc, node_id, "alt") or ""
-    src = Dom.attr(ctx.doc, node_id, "src") or ""
+    src = (Dom.attr(ctx.doc, node_id, "src") or "").trim
     w_opt = resolve_length(st.width, avail_w, st.font_size)
     h_opt = resolve_length(st.height, avail_w, st.font_size)
     attr_w = html_px_attr(ctx.doc, node_id, "width")
     attr_h = html_px_attr(ctx.doc, node_id, "height")
+    spec_w = if w_opt is Some(_): w_opt else: attr_w
+    spec_h = if h_opt is Some(_): h_opt else: attr_h
+    case ctx.image_dims.get(src)
+      Some((nw_i, nh_i)) if nw_i > 0 and nh_i > 0:
+        nw = nw_i.to_float
+        nh = nh_i.to_float
+        (raw_w, raw_h) = case (spec_w, spec_h)
+          (Some(ew), Some(eh)): (ew, eh)
+          (Some(ew), None): (ew, ew * nh / nw)
+          (None, Some(eh)): (eh * nw / nh, eh)
+          (None, None): (nw, nh)
+        end
+        w = min_f(max_f(raw_w, 4.0), max_f(avail_w, 4.0))
+        h = if raw_w > w and raw_w > 0.0: max_f(raw_h * w / raw_w, 4.0) else: max_f(raw_h, 4.0)
+        return (BoxImage(alt: alt, src: src), w, h)
+      Some(_) | None: Unit
+    end
     fallback_w = if alt.empty?
       24.0
     else
       min_f(max_f(measure_text_width(alt, 12.0, false, false) + 16.0, 48.0), max_f(avail_w, 48.0))
     end
-    w = w_opt or (attr_w or fallback_w)
-    h = h_opt or (attr_h or (if alt.empty?: 24.0 else: 32.0))
+    w = spec_w or fallback_w
+    h = spec_h or (if alt.empty?: 24.0 else: 32.0)
     return (BoxImage(alt: alt, src: src), w, h)
   end
 end
 
 fn form_or_img_tag?(tag: Text) : Bool
-  tag == "input" or tag == "textarea" or tag == "button" or tag == "select" or tag == "img"
+  tag == "input" or
+    tag == "textarea" or
+    tag == "button" or
+    tag == "select" or
+    tag == "img" or
+    tag == "svg"
 end
 
 fn split_text_tokens(raw: Text, pre?: Bool) : List(Text)
@@ -523,27 +562,19 @@ fn ascii_ws_byte?(b: Int) : Bool
   b == 32 or b == 9 or b == 10 or b == 13 or b == 12 or b == 11
 end
 
-fn collect_inline_items_run(
+fn collect_inline_into(
   ctx: LayoutCtx,
   parent_box_id: Int,
-  inline_node_ids: List(Int),
-  avail_w: Float
+  node_ids: List(Int),
+  avail_w: Float,
+  out_in: List(InlineItem),
+  abs_in: List((Int, Int)),
+  fix_in: List(Int)
 ) : (List(InlineItem), List((Int, Int)), List(Int))
-  var out = []
-  var p_abs = []
-  var p_fix = []
-  var stack = []
-  var ri = inline_node_ids.size - 1
-  while ri >= 0
-    if inline_node_ids.get(ri) is Some(nid)
-      stack = stack.append(nid)
-    end
-    ri -= 1
-  end
-
-  while not stack.empty?
-    node_id = stack.last or 0
-    stack = stack.take(stack.size - 1)
+  var out = out_in
+  var p_abs = abs_in
+  var p_fix = fix_in
+  for node_id in node_ids
     n = case ctx.doc.nodes.get(node_id)
       Some(v): v
       None: continue
@@ -560,6 +591,7 @@ fn collect_inline_items_run(
     case n.kind
       Dom.NodeComment(text: _) | Dom.NodeDocument: Unit
       Dom.NodeText(text: raw_txt):
+        continue if raw_txt.empty?
         line_h = st.font_size * st.line_height
         factor = if st.monospace?
           0.60
@@ -614,36 +646,37 @@ fn collect_inline_items_run(
         else
           ws = raw_txt.words
           if ws.empty?
-            if not raw_txt.empty?
-              out = out.append(
-                InlineItem(
-                  node_id: node_id,
-                  kind: BoxText(text: " "),
-                  w: char_w,
-                  h: line_h,
-                  margin_left: 0.0,
-                  margin_right: 0.0,
-                  padding_x: 0.0,
-                  padding_y: 0.0,
-                  border_x: 0.0,
-                  border_y: 0.0,
-                  space_before?: false,
-                  space_w: 0.0,
-                  break_before?: false
-                )
+            out = out.append(
+              InlineItem(
+                node_id: node_id,
+                kind: BoxText(text: " "),
+                w: char_w,
+                h: line_h,
+                margin_left: 0.0,
+                margin_right: 0.0,
+                padding_x: 0.0,
+                padding_y: 0.0,
+                border_x: 0.0,
+                border_y: 0.0,
+                space_before?: false,
+                space_w: 0.0,
+                break_before?: false
               )
-            end
+            )
           else
             rbs = raw_txt.bytes
+            raw_ascii? = raw_txt.byte_count == raw_txt.char_count
             lead_ws? = ascii_ws_byte?((rbs.get(0) or 0).to_int)
             trail_ws? = ascii_ws_byte?((rbs.get(rbs.size - 1) or 0).to_int)
-            for (widx, tok) in ws.enumerate
-              tw = if tok.byte_count == tok.char_count
+            var first_w? = true
+            for tok in ws
+              tw = if raw_ascii? or tok.byte_count == tok.char_count
                 tok.byte_count.to_float * char_w
               else
                 Unicode16.display_width(tok).to_float * char_w
               end
-              sp_before? = widx > 0 or lead_ws?
+              sp_before? = not first_w? or lead_ws?
+              first_w? = false
               out = out.append(
                 InlineItem(
                   node_id: node_id,
@@ -732,19 +765,32 @@ fn collect_inline_items_run(
               break_before?: false
             )
           )
-        else
-          kids = n.children
-          var ki = kids.size - 1
-          while ki >= 0
-            if kids.get(ki) is Some(cid)
-              stack = stack.append(cid)
-            end
-            ki -= 1
-          end
+        else if not n.children.empty?
+          (next_out, next_abs, next_fix) = collect_inline_into(
+            ctx,
+            parent_box_id,
+            n.children,
+            avail_w,
+            out,
+            p_abs,
+            p_fix
+          )
+          out = next_out
+          p_abs = next_abs
+          p_fix = next_fix
         end
     end
   end
   (out, p_abs, p_fix)
+end
+
+fn collect_inline_items_run(
+  ctx: LayoutCtx,
+  parent_box_id: Int,
+  inline_node_ids: List(Int),
+  avail_w: Float
+) : (List(InlineItem), List((Int, Int)), List(Int))
+  collect_inline_into(ctx, parent_box_id, inline_node_ids, avail_w, [], [], [])
 end
 
 fn flush_text_run(merged: List(InlineItem), pending: Option((InlineItem, List(Text), Float))) : List(
@@ -794,11 +840,18 @@ fn flush_inline_line(
 
   var merged = []
   var pending = None
+  var total_w = 0.0
+  var line_h = 0.0
   for item in trimmed
     case item.kind
       BoxText(text: t):
         piece = if item.space_before?: " #{t}" else: t
         pw = item.space_w + item.w
+        total_w += pw
+        ih = item.h + item.padding_y + item.border_y
+        if ih > line_h
+          line_h = ih
+        end
         case pending
           Some((first, parts, w_sum)) if first.node_id == item.node_id: pending = Some((
             first,
@@ -815,25 +868,20 @@ fn flush_inline_line(
         value: _,
         placeholder: _,
         checked?: _
-      ) | BoxButton(label: _, form_id: _, name: _, value: _) | BoxImage(alt: _, src: _) | BoxHr | BoxListMarker(
-        marker: _
-      ):
+      ) | BoxButton(label: _, form_id: _, name: _, value: _) | BoxImage(alt: _, src: _) | BoxSvg(
+        node_id: _
+      ) | BoxHr | BoxListMarker(marker: _):
         merged = flush_text_run(merged, pending)
         pending = None
         merged = merged.append(item)
+        total_w += item.margin_left + item.border_x + item.padding_x + item.w + item.margin_right
+        ih = item.h + item.padding_y + item.border_y
+        if ih > line_h
+          line_h = ih
+        end
     end
   end
   merged = flush_text_run(merged, pending)
-
-  var total_w = 0.0
-  var line_h = 0.0
-  for item in merged
-    total_w += item.margin_left + item.border_x + item.padding_x + item.w + item.margin_right
-    ih = item.h + item.padding_y + item.border_y
-    if ih > line_h
-      line_h = ih
-    end
-  end
 
   offset_x = case text_align
     Style.AlignLeft: 0.0
@@ -866,9 +914,9 @@ fn flush_inline_line(
         value: _,
         placeholder: _,
         checked?: _
-      ) | BoxButton(label: _, form_id: _, name: _, value: _) | BoxImage(alt: _, src: _) | BoxHr | BoxListMarker(
-        marker: _
-      ):
+      ) | BoxButton(label: _, form_id: _, name: _, value: _) | BoxImage(alt: _, src: _) | BoxSvg(
+        node_id: _
+      ) | BoxHr | BoxListMarker(marker: _):
         ist = Style.style_of(ctx.styles, item.node_id)
         content_x = cx + item.margin_left + ist.border_width.left + ist.padding.left
         content_y = cy + ist.border_width.top + ist.padding.top
@@ -1468,35 +1516,8 @@ fn layout_node_inner(
   end
 
   my_id = next_id
-  var my_boxes = [
-    make_box(
-      my_id,
-      node_id,
-      box_kind,
-      Rect(x: content_x, y: content_y, w: content_w, h: 0.0),
-      st.padding,
-      st.border_width,
-      st.margin
-    )
-  ]
-  var base_kids = []
-  if st.display == Style.DisplayListItem
-    mid = my_id + 1
-    my_boxes = my_boxes.append(
-      make_box(
-        mid,
-        node_id,
-        BoxListMarker(marker: "•"),
-        Rect(x: content_x - 14.0, y: content_y, w: 12.0, h: st.font_size * st.line_height),
-        zero_edges,
-        zero_edges,
-        zero_edges
-      )
-    )
-    base_kids = [mid]
-  end
-
-  child_next = next_id + my_boxes.size
+  is_li? = st.display == Style.DisplayListItem
+  child_next = next_id + (if is_li?: 2 else: 1)
   children_ids = case ctx.doc.nodes.get(node_id)
     Some(n): n.children
     None: []
@@ -1513,36 +1534,71 @@ fn layout_node_inner(
   end
 
   intrinsic_h = max_f(end_y - content_y, 0.0)
-  final_h = case resolve_length(st.height, ctx.viewport_h, st.font_size)
+  v_chrome = st.padding.top + st.padding.bottom + st.border_width.top + st.border_width.bottom
+  var final_h = case resolve_length(st.height, ctx.viewport_h, st.font_size)
     Some(eh):
       if st.box_sizing == Style.BorderBox
-        max_f(
-          eh - st.padding.top - st.padding.bottom - st.border_width.top - st.border_width.bottom,
-          intrinsic_h
-        )
+        max_f(eh - v_chrome, intrinsic_h)
       else
         max_f(eh, intrinsic_h)
       end
     None: intrinsic_h
   end
+  if st.min_height is Some(min_len)
+    if resolve_length(min_len, ctx.viewport_h, st.font_size) is Some(mh)
+      floor_h = if st.box_sizing == Style.BorderBox: max_f(mh - v_chrome, 0.0) else: max_f(mh, 0.0)
+      final_h = max_f(final_h, floor_h)
+    end
+  end
+  if st.max_height is Some(max_len)
+    if resolve_length(max_len, ctx.viewport_h, st.font_size) is Some(xh)
+      cap_h = if st.box_sizing == Style.BorderBox: max_f(xh - v_chrome, 0.0) else: max_f(xh, 0.0)
+      final_h = min_f(final_h, cap_h)
+    end
+  end
 
   final_content = Rect(x: content_x, y: content_y, w: content_w, h: final_h)
   (pb, bb, mb) = make_boxes(final_content, st.padding, st.border_width, st.margin)
   cb_rect = pb
-  my_boxes = my_boxes.set(
-    0,
-    LayoutBox(
-      id: my_id,
-      node_id: node_id,
-      kind: box_kind,
-      content: final_content,
-      padding_box: pb,
-      border_box: bb,
-      margin_box: mb,
-      children: base_kids.concat(child_sub.direct_kids)
-    )
-  ) or
-    stop "layout set"
+  var my_boxes = if is_li?
+    mid = my_id + 1
+    mr = Rect(x: content_x - 14.0, y: content_y, w: 12.0, h: st.font_size * st.line_height)
+    [
+      LayoutBox(
+        id: my_id,
+        node_id: node_id,
+        kind: box_kind,
+        content: final_content,
+        padding_box: pb,
+        border_box: bb,
+        margin_box: mb,
+        children: [mid].concat(child_sub.direct_kids)
+      ),
+      LayoutBox(
+        id: mid,
+        node_id: node_id,
+        kind: BoxListMarker(marker: "•"),
+        content: mr,
+        padding_box: mr,
+        border_box: mr,
+        margin_box: mr,
+        children: []
+      )
+    ]
+  else
+    [
+      LayoutBox(
+        id: my_id,
+        node_id: node_id,
+        kind: box_kind,
+        content: final_content,
+        padding_box: pb,
+        border_box: bb,
+        margin_box: mb,
+        children: child_sub.direct_kids
+      )
+    ]
+  end
 
   my_boxes = append_boxes(my_boxes, child_sub.boxes)
 
@@ -2151,102 +2207,158 @@ fn layout_flex_box(
 
   col_gap = st.column_gap
   n_items = visible_children.size
-  gap_count = if n_items > 1: n_items - 1 else: 0
-  total_gap = col_gap * gap_count.to_float
-  avail_for_items = max_f(content_w - total_gap, 0.0)
-  var basis_widths = []
+  var raw_widths = []
   var grows = []
-  var total_basis = 0.0
-  var total_grow = 0.0
+  var shrinks = []
   for cid in visible_children
     cst = Style.style_of(ctx.styles, cid)
-    bw = case resolve_length(cst.width, avail_for_items, cst.font_size)
+    bw = case resolve_length(cst.width, content_w, cst.font_size)
       Some(explicit): explicit + cst.margin.left + cst.margin.right
-      None:
-        if cst.flex_grow > 0.0
-          min_f(
-            measure_min_max_width(ctx, cid, avail_for_items),
-            avail_for_items / n_items.to_float
-          )
-        else
-          measure_min_max_width(ctx, cid, avail_for_items)
-        end
+      None: measure_min_max_width(ctx, cid, content_w)
     end
-    basis_widths = basis_widths.append(bw)
+    raw_widths = raw_widths.append(bw)
     grows = grows.append(cst.flex_grow)
-    total_basis += bw
-    total_grow += cst.flex_grow
+    shrinks = shrinks.append(cst.flex_shrink)
   end
 
-  extra = max_f(avail_for_items - total_basis, 0.0)
-  var item_widths = []
-  for idx in 0..n_items
-    bw = basis_widths.get(idx) or 0.0
-    g = grows.get(idx) or 0.0
-    final_w = if total_grow > 0.0 and extra > 0.0
-      bw + extra * (g / total_grow)
-    else if total_basis > avail_for_items and total_basis > 0.0
-      bw * (avail_for_items / total_basis)
-    else
-      bw
+  # Partition into wrapped lines when flex-wrap: wrap is enabled, otherwise one line
+  var lines = []
+  if st.flex_wrap?
+    var cur_line = []
+    var cur_w = 0.0
+    for (idx, cid) in visible_children.enumerate
+      bw = raw_widths.get(idx) or 0.0
+      g = grows.get(idx) or 0.0
+      s = shrinks.get(idx) or 1.0
+      needed = if cur_line.empty?: bw else: col_gap + bw
+      if not cur_line.empty? and cur_w + needed > content_w + 0.5
+        lines = lines.append(cur_line)
+        cur_line = [(cid, bw, g, s)]
+        cur_w = bw
+      else
+        cur_line = cur_line.append((cid, bw, g, s))
+        cur_w += needed
+      end
     end
-    item_widths = item_widths.append(max_f(final_w, 24.0))
-  end
-
-  used_sum = item_widths.sum + total_gap
-  free_space = max_f(content_w - used_sum, 0.0)
-  (lead_x, between_gap) = case st.justify_content
-    Style.JustifyStart: (0.0, col_gap)
-    Style.JustifyCenter: (free_space / 2.0, col_gap)
-    Style.JustifyEnd: (free_space, col_gap)
-    Style.JustifySpaceBetween: if n_items > 1: (0.0, col_gap + free_space / (n_items - 1).to_float) else: (
-      0.0,
-      col_gap
-    )
-    Style.JustifySpaceAround:
-      pad_gap = free_space / n_items.to_float
-      (pad_gap / 2.0, col_gap + pad_gap)
-  end
-
-  var cx = content_x + lead_x
-  var max_h = 0.0
-  var cur_next = next_id
-  var item_entries = []
-  for (idx, cid) in visible_children.enumerate
-    iw = item_widths.get(idx) or 80.0
-    item_base = cur_next
-    sub = layout_node(ctx, item_base, cid, cx, content_y, iw)
-    cur_next += sub.boxes.size
-    ih = case sub.boxes.first
-      Some(cb): cb.margin_box.h
-      None: 0.0
+    if not cur_line.empty?
+      lines = lines.append(cur_line)
     end
-    if ih > max_h
-      max_h = ih
+  else
+    var one_line = []
+    for (idx, cid) in visible_children.enumerate
+      bw0 = raw_widths.get(idx) or 0.0
+      g0 = grows.get(idx) or 0.0
+      s0 = shrinks.get(idx) or 1.0
+      bw = if g0 > 0.0 and
+        not (
+          resolve_length(
+            Style.style_of(ctx.styles, cid).width,
+            content_w,
+            Style.style_of(ctx.styles, cid).font_size
+          ) is
+            Some(_)
+        )
+        min_f(
+          bw0,
+          max_f(content_w - col_gap * (if n_items > 1: n_items - 1 else: 0).to_float, 0.0) /
+            n_items.to_float
+        )
+      else
+        bw0
+      end
+      one_line = one_line.append((cid, bw, g0, s0))
     end
-    item_entries = item_entries.append((item_base, sub, ih))
-    cx += iw + between_gap
+    lines = [one_line]
   end
 
   var boxes = []
   var direct_kids = []
   var p_rel = []
-  for (item_base, sub, ih) in item_entries
-    dy = case st.align_items
-      Style.AlignCenter: (max_h - ih) / 2.0
-      Style.AlignEnd: max_h - ih
-      Style.AlignStart | Style.AlignStretch: 0.0
+  var cur_next = next_id
+  var cur_y = content_y
+
+  for (line_idx, line_items) in lines.enumerate
+    ln_n = line_items.size
+    ln_gap_cnt = if ln_n > 1: ln_n - 1 else: 0
+    ln_total_gap = col_gap * ln_gap_cnt.to_float
+    ln_avail = max_f(content_w - ln_total_gap, 0.0)
+    var ln_basis = 0.0
+    var ln_grow = 0.0
+    var ln_shrink_w = 0.0
+    for (_, bw, g, s) in line_items
+      ln_basis += bw
+      ln_grow += g
+      ln_shrink_w += bw * s
     end
-    ibs = if dy > 0.0
-      shift_subtree_offset(sub.boxes, ctx.styles, item_base, item_base, 0.0, dy, false)
-    else
-      sub.boxes
+    extra = max_f(ln_avail - ln_basis, 0.0)
+    overflow_w = max_f(ln_basis - ln_avail, 0.0)
+    var item_widths = []
+    for (_, bw, g, s) in line_items
+      final_w = if ln_grow > 0.0 and extra > 0.0
+        bw + extra * (g / ln_grow)
+      else if overflow_w > 0.0 and ln_shrink_w > 0.0
+        max_f(bw - overflow_w * ((bw * s) / ln_shrink_w), 0.0)
+      else if overflow_w > 0.0 and ln_basis > 0.0
+        bw * (ln_avail / ln_basis)
+      else
+        bw
+      end
+      floor_w = if s == 0.0: bw else: min_f(bw, 24.0)
+      item_widths = item_widths.append(max_f(final_w, floor_w))
     end
-    boxes = append_boxes(boxes, ibs)
-    direct_kids = append_ints(direct_kids, sub.direct_kids)
-    p_abs = append_pairs(p_abs, sub.pending_abs)
-    p_fix = append_ints(p_fix, sub.pending_fixed)
-    p_rel = append_rel_shifts(p_rel, sub.pending_rel_shifts)
+
+    used_sum = item_widths.sum + ln_total_gap
+    free_space = max_f(content_w - used_sum, 0.0)
+    (lead_x, between_gap) = case st.justify_content
+      Style.JustifyStart: (0.0, col_gap)
+      Style.JustifyCenter: (free_space / 2.0, col_gap)
+      Style.JustifyEnd: (free_space, col_gap)
+      Style.JustifySpaceBetween: if ln_n > 1: (0.0, col_gap + free_space / (ln_n - 1).to_float) else: (
+        0.0,
+        col_gap
+      )
+      Style.JustifySpaceAround:
+        pad_gap = free_space / ln_n.to_float
+        (pad_gap / 2.0, col_gap + pad_gap)
+    end
+
+    var cx = content_x + lead_x
+    var max_h = 0.0
+    var item_entries = []
+    for (idx, (cid, _, _, _)) in line_items.enumerate
+      iw = item_widths.get(idx) or 80.0
+      item_base = cur_next
+      sub = layout_node(ctx, item_base, cid, cx, cur_y, iw)
+      cur_next += sub.boxes.size
+      ih = case sub.boxes.first
+        Some(cb): cb.margin_box.h
+        None: 0.0
+      end
+      if ih > max_h
+        max_h = ih
+      end
+      item_entries = item_entries.append((item_base, sub, ih))
+      cx += iw + between_gap
+    end
+
+    for (item_base, sub, ih) in item_entries
+      dy = case st.align_items
+        Style.AlignCenter: (max_h - ih) / 2.0
+        Style.AlignEnd: max_h - ih
+        Style.AlignStart | Style.AlignStretch: 0.0
+      end
+      ibs = if dy > 0.0
+        shift_subtree_offset(sub.boxes, ctx.styles, item_base, item_base, 0.0, dy, false)
+      else
+        sub.boxes
+      end
+      boxes = append_boxes(boxes, ibs)
+      direct_kids = append_ints(direct_kids, sub.direct_kids)
+      p_abs = append_pairs(p_abs, sub.pending_abs)
+      p_fix = append_ints(p_fix, sub.pending_fixed)
+      p_rel = append_rel_shifts(p_rel, sub.pending_rel_shifts)
+    end
+    cur_y += max_h + (if line_idx + 1 < lines.size: st.row_gap else: 0.0)
   end
 
   (
@@ -2257,7 +2369,7 @@ fn layout_flex_box(
       pending_fixed: p_fix,
       pending_rel_shifts: p_rel
     ),
-    content_y + max_h
+    cur_y
   )
 end
 
@@ -2407,6 +2519,19 @@ fn compute_layout_with_forms(
   form_values: Map(Int, Text),
   checked_boxes: Set(Int)
 ) : LayoutTree
+  compute_layout_with_assets(doc, styles, viewport_w, viewport_h, form_values, checked_boxes, {})
+end
+
+## Computes layout taking live form values, checkboxes, and decoded natural image dimensions into account.
+fn compute_layout_with_assets(
+  doc: Dom.Document,
+  styles: Style.StyleTree,
+  viewport_w: Float,
+  viewport_h: Float,
+  form_values: Map(Int, Text),
+  checked_boxes: Set(Int),
+  image_dims: Map(Text, (Int, Int))
+) : LayoutTree
   vw = max_f(viewport_w, 120.0)
   vh = max_f(viewport_h, 120.0)
   ctx = LayoutCtx(
@@ -2415,7 +2540,8 @@ fn compute_layout_with_forms(
     viewport_w: vw,
     viewport_h: vh,
     form_values: form_values,
-    checked_boxes: checked_boxes
+    checked_boxes: checked_boxes,
+    image_dims: image_dims
   )
   root_box_id = 0
   var all_boxes = [
@@ -2541,7 +2667,7 @@ fn compute_layout_with_forms(
         form_id: _,
         name: _,
         value: _
-      ) | BoxImage(alt: _, src: _):
+      ) | BoxImage(alt: _, src: _) | BoxSvg(node_id: _):
         if not node_to_box.has?(lb.node_id)
           node_to_box = node_to_box.set(lb.node_id, lb.id)
         end
@@ -2633,6 +2759,7 @@ fn render_box_outline(tree: LayoutTree, box_id: Int, depth: Int, rem: Int, acc: 
         BoxInput(input_type: it, name: n, value: _, placeholder: _, checked?: _): "Input(#{it}, #{n})"
         BoxButton(label: l, form_id: _, name: _, value: _): "Button(\"#{l}\")"
         BoxImage(alt: a, src: _): "Img(\"#{a}\")"
+        BoxSvg(node_id: nid): "Svg(##{nid})"
         BoxHr: "Hr"
         BoxListMarker(marker: m): "Marker(#{m})"
       end

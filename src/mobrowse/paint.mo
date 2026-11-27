@@ -3,15 +3,25 @@ module Mobrowse.Paint
 expose PaintCmd(..),
 HitKind(..),
 HitRegion(..),
+LoadedImage(..),
 DisplayList(..),
 paint,
+paint_with_images,
 hit_test,
 to_svg,
 to_plain_text
 use Mobrowse.Css
 use Mobrowse.Dom
 use Mobrowse.Layout
+use Mobrowse.Png
 use Mobrowse.Style
+use Mobrowse.Svg
+
+## Decoded raster or vector image cached per-tab to avoid re-decoding on viewport resize.
+enum LoadedImage
+  ImgRaster(width: Int, height: Int, rgba_b64: Text)
+  ImgSvg(xml: Text)
+end
 
 ## Low-level 2D drawing instruction emitted by the MoBrowse layout engine.
 enum PaintCmd
@@ -29,6 +39,38 @@ enum PaintCmd
     underline?: Bool
   )
   DrawLine(x1: Float, y1: Float, x2: Float, y2: Float, color: Text, line_width: Float)
+  PushClip(x: Float, y: Float, w: Float, h: Float, radius: Float)
+  PopClip
+  BoxShadow(
+    x: Float,
+    y: Float,
+    w: Float,
+    h: Float,
+    radius: Float,
+    dx: Float,
+    dy: Float,
+    blur: Float,
+    color: Text
+  )
+  FillCircle(cx: Float, cy: Float, r: Float, color: Text)
+  StrokeCircle(cx: Float, cy: Float, r: Float, color: Text, line_width: Float)
+  DrawPolyline(
+    points: List((Float, Float)),
+    fill_color: Option(Text),
+    stroke_color: Option(Text),
+    line_width: Float,
+    closed?: Bool
+  )
+  DrawImage(
+    x: Float,
+    y: Float,
+    w: Float,
+    h: Float,
+    img_w: Int,
+    img_h: Int,
+    rgba_b64: Text,
+    alt: Text
+  )
 end
 
 ## Interactive target classification for a hit region.
@@ -179,9 +221,68 @@ fn paint_borders(bb: Layout.Rect, st: Style.ComputedStyle, cmds: List(PaintCmd))
   out
 end
 
+fn svg_primitives_to_cmds(prims: List(Svg.SvgPrimitive), cmds: List(PaintCmd)) : List(PaintCmd)
+  var out = cmds
+  for pr in prims
+    case pr
+      Svg.SvgFillRect(x: x, y: y, w: w, h: h, color: c, radius: r): out = out.append(
+        FillRect(x: x, y: y, w: w, h: h, color: c, radius: r)
+      )
+      Svg.SvgStrokeRect(x: x, y: y, w: w, h: h, color: c, line_width: lw, radius: r): out = out
+        .append(StrokeRect(x: x, y: y, w: w, h: h, color: c, line_width: lw, radius: r))
+      Svg.SvgFillCircle(cx: cx, cy: cy, r: r, color: c): out = out.append(
+        FillCircle(cx: cx, cy: cy, r: r, color: c)
+      )
+      Svg.SvgStrokeCircle(cx: cx, cy: cy, r: r, color: c, line_width: lw): out = out.append(
+        StrokeCircle(cx: cx, cy: cy, r: r, color: c, line_width: lw)
+      )
+      Svg.SvgLine(x1: x1, y1: y1, x2: x2, y2: y2, color: c, line_width: lw): out = out.append(
+        DrawLine(x1: x1, y1: y1, x2: x2, y2: y2, color: c, line_width: lw)
+      )
+      Svg.SvgPolyline(points: pts, fill_color: fc, stroke_color: sc, line_width: lw, closed?: cl): out =
+      out.append(
+        DrawPolyline(points: pts, fill_color: fc, stroke_color: sc, line_width: lw, closed?: cl)
+      )
+      Svg.SvgText(x: x, y: y, text: txt, color: c, font_size: fs, bold?: b): out = out.append(
+        DrawText(
+          x: x,
+          y: y,
+          text: txt,
+          color: c,
+          font_size: fs,
+          bold?: b,
+          italic?: false,
+          monospace?: false,
+          underline?: false
+        )
+      )
+    end
+  end
+  out
+end
+
+fn resolve_inline_image(src: Text, images: Map(Text, LoadedImage)) : Option(LoadedImage)
+  if images.get(src) is Some(found)
+    return Some(found)
+  end
+  low = src.trim.ascii_lowercase
+  if low.starts_with?("data:image/png")
+    if Png.decode_data_uri_png(src, 131072, 160) is Ok(dec)
+      return Some(ImgRaster(width: dec.width, height: dec.height, rgba_b64: dec.rgba_b64))
+    end
+  else if low.starts_with?("data:image/svg+xml")
+    if Svg.decode_data_uri_svg(src) is Some(xml)
+      return Some(ImgSvg(xml: xml))
+    end
+  end
+  None
+end
+
 fn emit_box_self(
+  doc: Dom.Document,
   styles: Style.StyleTree,
   node_links: List(Option((Int, Text))),
+  images: Map(Text, LoadedImage),
   lb: Layout.LayoutBox
 ) : (List(PaintCmd), List(HitRegion))
   st = Style.style_of(styles, lb.node_id)
@@ -414,33 +515,58 @@ fn emit_box_self(
             )
           end
       end
-    Layout.BoxImage(alt: alt, src: _):
-      if bb.w >= 12.0 and bb.h >= 12.0 and not alt.empty?
-        out_cmds = out_cmds.append(
-          FillRect(x: bb.x, y: bb.y, w: bb.w, h: bb.h, color: "#f1f5f9", radius: 4.0)
-        ).append(
-          StrokeRect(
-            x: bb.x,
-            y: bb.y,
-            w: bb.w,
-            h: bb.h,
-            color: "#cbd5e1",
-            line_width: 1.0,
-            radius: 4.0
-          )
-        ).append(
-          DrawText(
-            x: bb.x + 6.0,
-            y: bb.y + max_f((bb.h - 14.0) / 2.0, 2.0),
-            text: "[#{alt}]",
-            color: "#64748b",
-            font_size: 12.0,
-            bold?: false,
-            italic?: true,
-            monospace?: false,
-            underline?: false
+    Layout.BoxImage(alt: alt, src: src):
+      case resolve_inline_image(src.trim, images)
+        Some(ImgRaster(width: iw, height: ih, rgba_b64: b64)): out_cmds = out_cmds.append(
+          DrawImage(
+            x: lb.content.x,
+            y: lb.content.y,
+            w: lb.content.w,
+            h: lb.content.h,
+            img_w: iw,
+            img_h: ih,
+            rgba_b64: b64,
+            alt: alt
           )
         )
+        Some(ImgSvg(xml: xml)):
+          scene = Svg.render_svg_text(
+            xml,
+            lb.content.x,
+            lb.content.y,
+            lb.content.w,
+            lb.content.h,
+            Css.color_to_css(st.color)
+          )
+          out_cmds = svg_primitives_to_cmds(scene.primitives, out_cmds)
+        None:
+          if bb.w >= 12.0 and bb.h >= 12.0 and not alt.empty?
+            out_cmds = out_cmds.append(
+              FillRect(x: bb.x, y: bb.y, w: bb.w, h: bb.h, color: "#f1f5f9", radius: 4.0)
+            ).append(
+              StrokeRect(
+                x: bb.x,
+                y: bb.y,
+                w: bb.w,
+                h: bb.h,
+                color: "#cbd5e1",
+                line_width: 1.0,
+                radius: 4.0
+              )
+            ).append(
+              DrawText(
+                x: bb.x + 6.0,
+                y: bb.y + max_f((bb.h - 14.0) / 2.0, 2.0),
+                text: "[#{alt}]",
+                color: "#64748b",
+                font_size: 12.0,
+                bold?: false,
+                italic?: true,
+                monospace?: false,
+                underline?: false
+              )
+            )
+          end
       end
       if (node_links.get(lb.node_id) or None) is Some((aid, href))
         out_hits = out_hits.append(
@@ -455,9 +581,60 @@ fn emit_box_self(
           )
         )
       end
+    Layout.BoxSvg(node_id: svg_nid):
+      if st.bg_color is Some(bg) and bb.w > 0.0 and bb.h > 0.0
+        out_cmds = out_cmds.append(
+          FillRect(
+            x: bb.x,
+            y: bb.y,
+            w: bb.w,
+            h: bb.h,
+            color: Css.color_to_css(bg),
+            radius: st.border_radius
+          )
+        )
+      end
+      scene = Svg.render_dom_svg(
+        doc,
+        svg_nid,
+        lb.content.x,
+        lb.content.y,
+        lb.content.w,
+        lb.content.h,
+        Css.color_to_css(st.color)
+      )
+      out_cmds = svg_primitives_to_cmds(scene.primitives, out_cmds)
+      if (node_links.get(lb.node_id) or None) is Some((aid, href))
+        out_hits = out_hits.append(
+          HitRegion(
+            node_id: aid,
+            x: bb.x,
+            y: bb.y,
+            w: bb.w,
+            h: bb.h,
+            kind: HitLink(href: href),
+            label: "svg"
+          )
+        )
+      end
     Layout.BoxBlock | Layout.BoxInline | Layout.BoxFlex | Layout.BoxGrid | Layout.BoxTable | Layout
       .BoxTableRow | Layout.BoxTableCell:
       if lb.node_id != 0 and bb.w > 0.0 and bb.h > 0.0
+        if st.box_shadow is Some(sh)
+          out_cmds = out_cmds.append(
+            BoxShadow(
+              x: bb.x - sh.spread,
+              y: bb.y - sh.spread,
+              w: bb.w + sh.spread * 2.0,
+              h: bb.h + sh.spread * 2.0,
+              radius: st.border_radius,
+              dx: sh.offset_x,
+              dy: sh.offset_y,
+              blur: sh.blur,
+              color: Css.color_to_css(sh.color)
+            )
+          )
+        end
         if st.bg_color is Some(bg)
           out_cmds = out_cmds.append(
             FillRect(
@@ -477,8 +654,10 @@ fn emit_box_self(
 end
 
 fn paint_stacking_context(
+  doc: Dom.Document,
   styles: Style.StyleTree,
   node_links: List(Option((Int, Text))),
+  images: Map(Text, LoadedImage),
   tree: Layout.LayoutTree,
   sc_box_id: Int
 ) : (List(PaintCmd), List(HitRegion))
@@ -491,7 +670,11 @@ fn paint_stacking_context(
     return ([], [])
   end
 
-  (self_cmds, self_hits) = emit_box_self(styles, node_links, lb)
+  (self_cmds, self_hits) = emit_box_self(doc, styles, node_links, images, lb)
+  clip? = st.overflow_hidden? and
+    lb.node_id != 0 and
+    lb.padding_box.w > 0.0 and
+    lb.padding_box.h > 0.0
 
   var neg_scs = []
   var pos_scs = []
@@ -526,22 +709,43 @@ fn paint_stacking_context(
       else
         pos_scs = pos_scs.append((z, cid))
       end
-    else
-      (c2, h2) = emit_box_self(styles, node_links, cb)
+    else if cst.overflow_hidden? and
+      cb.node_id != 0 and
+      cb.padding_box.w > 0.0 and
+      cb.padding_box.h > 0.0
+      (sub_c, sub_h) = paint_stacking_context(doc, styles, node_links, images, tree, cid)
       pos_auto? = in_pos_auto? or cst.position != Css.PosStatic
       if pos_auto?
-        for c in c2
-          auto_cmds = auto_cmds.append(c)
+        if not sub_c.empty?
+          auto_cmds = auto_cmds.concat(sub_c)
         end
-        for h in h2
-          auto_hits = auto_hits.append(h)
+        if not sub_h.empty?
+          auto_hits = auto_hits.concat(sub_h)
         end
       else
-        for c in c2
-          norm_cmds = norm_cmds.append(c)
+        if not sub_c.empty?
+          norm_cmds = norm_cmds.concat(sub_c)
         end
-        for h in h2
-          norm_hits = norm_hits.append(h)
+        if not sub_h.empty?
+          norm_hits = norm_hits.concat(sub_h)
+        end
+      end
+    else
+      (c2, h2) = emit_box_self(doc, styles, node_links, images, cb)
+      pos_auto? = in_pos_auto? or cst.position != Css.PosStatic
+      if pos_auto?
+        if not c2.empty?
+          auto_cmds = auto_cmds.concat(c2)
+        end
+        if not h2.empty?
+          auto_hits = auto_hits.concat(h2)
+        end
+      else
+        if not c2.empty?
+          norm_cmds = norm_cmds.concat(c2)
+        end
+        if not h2.empty?
+          norm_hits = norm_hits.concat(h2)
         end
       end
       var gj = cb.children.size - 1
@@ -556,50 +760,64 @@ fn paint_stacking_context(
 
   var out_cmds = self_cmds
   var out_hits = self_hits
+  if clip?
+    pb = lb.padding_box
+    inner_r = max_f(st.border_radius - st.border_width.left, 0.0)
+    out_cmds = out_cmds.append(PushClip(x: pb.x, y: pb.y, w: pb.w, h: pb.h, radius: inner_r))
+  end
 
   neg_sorted = neg_scs.sort_by(fn(p) p.0 end)
   for (_, child_sc) in neg_sorted
-    (nc, nh) = paint_stacking_context(styles, node_links, tree, child_sc)
-    for c in nc
-      out_cmds = out_cmds.append(c)
+    (nc, nh) = paint_stacking_context(doc, styles, node_links, images, tree, child_sc)
+    if not nc.empty?
+      out_cmds = out_cmds.concat(nc)
     end
-    for h in nh
-      out_hits = out_hits.append(h)
+    if not nh.empty?
+      out_hits = out_hits.concat(nh)
     end
   end
 
-  for c in norm_cmds
-    out_cmds = out_cmds.append(c)
+  if not norm_cmds.empty?
+    out_cmds = out_cmds.concat(norm_cmds)
   end
-  for h in norm_hits
-    out_hits = out_hits.append(h)
+  if not norm_hits.empty?
+    out_hits = out_hits.concat(norm_hits)
   end
-  for c in auto_cmds
-    out_cmds = out_cmds.append(c)
+  if not auto_cmds.empty?
+    out_cmds = out_cmds.concat(auto_cmds)
   end
-  for h in auto_hits
-    out_hits = out_hits.append(h)
+  if not auto_hits.empty?
+    out_hits = out_hits.concat(auto_hits)
   end
 
   pos_sorted = pos_scs.sort_by(fn(p) p.0 end)
   for (_, child_sc) in pos_sorted
-    (nc, nh) = paint_stacking_context(styles, node_links, tree, child_sc)
-    for c in nc
-      out_cmds = out_cmds.append(c)
+    (nc, nh) = paint_stacking_context(doc, styles, node_links, images, tree, child_sc)
+    if not nc.empty?
+      out_cmds = out_cmds.concat(nc)
     end
-    for h in nh
-      out_hits = out_hits.append(h)
+    if not nh.empty?
+      out_hits = out_hits.concat(nh)
     end
+  end
+
+  if clip?
+    out_cmds = out_cmds.append(PopClip)
   end
 
   (out_cmds, out_hits)
 end
 
-## Generates a `DisplayList` and clickable `HitRegion` list from `doc`, `styles`, and `layout`.
-fn paint(doc: Dom.Document, styles: Style.StyleTree, layout: Layout.LayoutTree) : DisplayList
+## Generates a `DisplayList` and hit regions using decoded cached `images` for `<img>` tags.
+fn paint_with_images(
+  doc: Dom.Document,
+  styles: Style.StyleTree,
+  layout: Layout.LayoutTree,
+  images: Map(Text, LoadedImage)
+) : DisplayList
   bg = root_canvas_bg(doc, styles)
   node_links = compute_node_links(doc)
-  (cmds, hits) = paint_stacking_context(styles, node_links, layout, layout.root)
+  (cmds, hits) = paint_stacking_context(doc, styles, node_links, images, layout, layout.root)
   DisplayList(
     width: layout.viewport_w,
     height: layout.content_height,
@@ -607,6 +825,11 @@ fn paint(doc: Dom.Document, styles: Style.StyleTree, layout: Layout.LayoutTree) 
     commands: cmds,
     hit_regions: hits
   )
+end
+
+## Generates a `DisplayList` and clickable `HitRegion` list from `doc`, `styles`, and `layout`.
+fn paint(doc: Dom.Document, styles: Style.StyleTree, layout: Layout.LayoutTree) : DisplayList
+  paint_with_images(doc, styles, layout, {})
 end
 
 ## Returns the top-most interactive `HitRegion` at `(x, y)` in CSS document coordinates.
@@ -641,6 +864,8 @@ fn to_svg(dl: DisplayList) : Text
       dl.bg_color
     )}\"/>"
   ]
+  var clip_seq = 0
+  var clip_depth = 0
   for cmd in dl.commands
     case cmd
       FillRect(x: x, y: y, w: w, h: h, color: c, radius: r): lines = lines.append(
@@ -656,6 +881,60 @@ fn to_svg(dl: DisplayList) : Text
       DrawLine(x1: x1, y1: y1, x2: x2, y2: y2, color: c, line_width: lw): lines = lines.append(
         "  <line x1=\"#{x1}\" y1=\"#{y1}\" x2=\"#{x2}\" y2=\"#{y2}\" stroke=\"#{escape_xml(c)}\" stroke-width=\"#{lw}\"/>"
       )
+      PushClip(x: x, y: y, w: w, h: h, radius: r):
+        clip_seq += 1
+        clip_depth += 1
+        cid = "clip-#{clip_seq}"
+        lines = lines.append(
+          "  <defs><clipPath id=\"#{cid}\"><rect x=\"#{x}\" y=\"#{y}\" width=\"#{w}\" height=\"#{h}\" rx=\"#{r}\"/></clipPath></defs>"
+        ).append("  <g clip-path=\"url(##{cid})\">")
+      PopClip:
+        if clip_depth > 0
+          clip_depth -= 1
+          lines = lines.append("  </g>")
+        end
+      BoxShadow(x: x, y: y, w: w, h: h, radius: r, dx: dx, dy: dy, blur: _, color: c): lines = lines
+        .append(
+          "  <rect x=\"#{x + dx}\" y=\"#{y + dy}\" width=\"#{w}\" height=\"#{h}\" rx=\"#{r}\" fill=\"#{escape_xml(
+            c
+          )}\"/>"
+        )
+      FillCircle(cx: cx, cy: cy, r: r, color: c): lines = lines.append(
+        "  <circle cx=\"#{cx}\" cy=\"#{cy}\" r=\"#{r}\" fill=\"#{escape_xml(c)}\"/>"
+      )
+      StrokeCircle(cx: cx, cy: cy, r: r, color: c, line_width: lw): lines = lines.append(
+        "  <circle cx=\"#{cx}\" cy=\"#{cy}\" r=\"#{r}\" fill=\"none\" stroke=\"#{escape_xml(c)}\" stroke-width=\"#{lw}\"/>"
+      )
+      DrawPolyline(points: pts, fill_color: fc, stroke_color: sc, line_width: lw, closed?: cl):
+        pts_str = pts.map(fn(p) "#{p.0},#{p.1}" end).join(" ")
+        f_attr = case fc
+          Some(fcol): escape_xml(fcol)
+          None: "none"
+        end
+        s_attr = case sc
+          Some(scol): escape_xml(scol)
+          None: "none"
+        end
+        tag = if cl: "polygon" else: "polyline"
+        lines = lines.append(
+          "  <#{tag} points=\"#{pts_str}\" fill=\"#{f_attr}\" stroke=\"#{s_attr}\" stroke-width=\"#{lw}\"/>"
+        )
+      DrawImage(x: x, y: y, w: w, h: h, img_w: iw, img_h: ih, rgba_b64: b64, alt: _):
+        png_href = case Png.base64_to_bytes(b64)
+          Some(rgba): "data:image/png;base64,#{Png.rgba_to_base64(Png.encode_rgba_png(iw, ih, rgba))}"
+          None: ""
+        end
+        if not png_href.empty?
+          lines = lines.append(
+            "  <image x=\"#{x}\" y=\"#{y}\" width=\"#{w}\" height=\"#{h}\" href=\"#{escape_xml(
+              png_href
+            )}\"/>"
+          )
+        else
+          lines = lines.append(
+            "  <rect x=\"#{x}\" y=\"#{y}\" width=\"#{w}\" height=\"#{h}\" fill=\"#f1f5f9\"/>"
+          )
+        end
       DrawText(
         x: x,
         y: y,
@@ -678,6 +957,10 @@ fn to_svg(dl: DisplayList) : Text
           )}</text>"
         )
     end
+  end
+  while clip_depth > 0
+    clip_depth -= 1
+    lines = lines.append("  </g>")
   end
   lines = lines.append("</svg>")
   lines.join("\n")
@@ -843,7 +1126,24 @@ test "z-index stacking order governs both PaintCmd draw order and HitRegion hit 
         italic?: _,
         monospace?: _,
         underline?: _
-      ) | DrawLine(x1: _, y1: _, x2: _, y2: _, color: _, line_width: _): None
+      ) | DrawLine(x1: _, y1: _, x2: _, y2: _, color: _, line_width: _) | PushClip(
+        x: _,
+        y: _,
+        w: _,
+        h: _,
+        radius: _
+      ) | PopClip | BoxShadow(x: _, y: _, w: _, h: _, radius: _, dx: _, dy: _, blur: _, color: _) | FillCircle(
+        cx: _,
+        cy: _,
+        r: _,
+        color: _
+      ) | StrokeCircle(cx: _, cy: _, r: _, color: _, line_width: _) | DrawPolyline(
+        points: _,
+        fill_color: _,
+        stroke_color: _,
+        line_width: _,
+        closed?: _
+      ) | DrawImage(x: _, y: _, w: _, h: _, img_w: _, img_h: _, rgba_b64: _, alt: _): None
     end
   end)
   assert rect_colors == ["#e2ddd2", "#b85c2b", "#1f3a33"]

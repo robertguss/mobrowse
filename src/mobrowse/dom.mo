@@ -24,6 +24,7 @@ inner_text,
 find_by_tag,
 style_texts,
 stylesheet_hrefs,
+image_srcs,
 links,
 forms,
 find_label_for,
@@ -333,6 +334,22 @@ fn stylesheet_hrefs(doc: Document) : List(Text)
         if not trimmed.empty?
           out = out.append(trimmed)
         end
+      end
+    end
+  end
+  out
+end
+
+## Extracts unique non-empty `src` URLs of all `<img>` elements in document order.
+fn image_srcs(doc: Document) : List(Text)
+  var seen = Set.empty
+  var out = []
+  for iid in find_by_tag(doc, "img")
+    if attr(doc, iid, "src") is Some(src)
+      trimmed = src.trim
+      if not trimmed.empty? and not seen.has?(trimmed)
+        seen = seen.add(trimmed)
+        out = out.append(trimmed)
       end
     end
   end

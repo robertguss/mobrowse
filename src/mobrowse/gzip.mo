@@ -1241,6 +1241,20 @@ fn adler32(data: Bytes) : Int
   var i = 0
   while i < n
     chunk_end = if i + 5552 < n: i + 5552 else: n
+    while i + 4 <= chunk_end
+      w = data.u32_be_at(i) or 0
+      hi = w / 65536
+      lo = w % 65536
+      s1 += hi / 256
+      s2 += s1
+      s1 += hi % 256
+      s2 += s1
+      s1 += lo / 256
+      s2 += s1
+      s1 += lo % 256
+      s2 += s1
+      i += 4
+    end
     while i < chunk_end
       s1 += (data.get(i) or zero_byte).to_int
       s2 += s1
@@ -1379,6 +1393,34 @@ fn reverse_bits(code: Int, len: Int) : Int
   rev
 end
 
+fn build_rev8_table() : List(Int)
+  var out = []
+  var i = 0
+  while i < 256
+    out = out.append(reverse_bits(i, 8))
+    i += 1
+  end
+  out
+end
+
+rev8_table = build_rev8_table()
+
+fn reverse_bits_fast(code: Int, len: Int) : Int
+  if len == 10
+    (rev8_table.get(code % 256) or 0) * 4 + (rev8_table.get(code / 256) or 0) / 64
+  else if len == 9
+    (rev8_table.get(code % 256) or 0) * 2 + (code / 256)
+  else if len == 8
+    rev8_table.get(code) or 0
+  else if len == 7
+    (rev8_table.get(code) or 0) / 2
+  else if len <= 8
+    (rev8_table.get(code) or 0) / (pow2_table.get(8 - len) or 1)
+  else
+    reverse_bits(code, len)
+  end
+end
+
 fn pack_litlen_entry(sym: Int, step: Int, len: Int) : Int
   if sym <= 256
     (sym * 2048 + step) * 16 + len
@@ -1419,9 +1461,10 @@ fn build_huff_table_mode(lengths: List(Int), primary_bits: Int, allow_incomplete
 )
   primary_size = pow2_table.get(primary_bits) or 512
   var bl_count = make_zero_ints(16)
+  var by_len = [[], [], [], [], [], [], [], [], [], [], [], [], [], [], [], []]
   var num_syms = 0
   var max_len = 0
-  for len in lengths
+  for (sym, len) in lengths.enumerate
     if len < 0 or len > 15
       return Error("invalid Huffman code length: #{len}")
     end
@@ -1432,6 +1475,8 @@ fn build_huff_table_mode(lengths: List(Int), primary_bits: Int, allow_incomplete
       end
       prev = bl_count.get(len) or 0
       bl_count = bl_count.set(len, prev + 1) or stop "huff bl_count set"
+      bucket = by_len.get(len) or []
+      by_len = by_len.set(len, bucket.append(sym)) or stop "huff by_len set"
     end
   end
 
@@ -1459,81 +1504,105 @@ fn build_huff_table_mode(lengths: List(Int), primary_bits: Int, allow_incomplete
     return Error("incomplete Huffman tree")
   end
 
-  var next_code = make_zero_ints(16)
+  var next_code = [0]
   var code = 0
   var b = 1
   while b <= 15
     prev_cnt = bl_count.get(b - 1) or 0
     code = (code + prev_cnt) * 2
-    next_code = next_code.set(b, code) or stop "huff next_code set"
+    next_code = next_code.append(code)
     b += 1
   end
 
-  var primary = make_zero_ints(primary_size)
-  var sub_max = make_zero_ints(primary_size)
-  var long_syms = []
-
-  for (sym, len) in lengths.enumerate
-    continue if len == 0
-    c = next_code.get(len) or 0
-    next_code = next_code.set(len, c + 1) or stop "huff next_code inc set"
-    rev = reverse_bits(c, len)
-    if len <= primary_bits
-      step = pow2_table.get(len) or 1
-      entry = pack_huff_entry(mode, sym, step, len)
-      continue if entry == 0
-      var k = rev
-      while k < primary_size
-        primary = primary.set(k, entry) or stop "huff primary set"
-        k += step
+  var canon = []
+  var long_entries = []
+  prim_cap = if max_len < primary_bits: max_len else: primary_bits
+  var l = 1
+  while l <= prim_cap
+    step = pow2_table.get(l) or 1
+    rep = primary_size / step
+    for sym in (by_len.get(l) or [])
+      entry = pack_huff_entry(mode, sym, step, l)
+      var r = 0
+      while r < rep
+        canon = canon.append(entry)
+        r += 1
       end
-    else
-      continue if (mode == 1 and sym > 285) or (mode == 2 and sym >= 30)
-      prefix = rev % primary_size
-      need_sub = len - primary_bits
-      cur_sub = sub_max.get(prefix) or 0
-      if need_sub > cur_sub
-        sub_max = sub_max.set(prefix, need_sub) or stop "huff sub_max set"
-      end
-      long_syms = long_syms.append((sym, len, rev))
     end
+    l += 1
+  end
+
+  while l <= max_len
+    var c = next_code.get(l) or 0
+    slen = l - primary_bits
+    shift = pow2_table.get(slen) or 1
+    for sym in (by_len.get(l) or [])
+      cval = c
+      c += 1
+      continue if (mode == 1 and sym > 285) or (mode == 2 and sym >= 30)
+      long_entries = long_entries.append((cval / shift, sym, slen, cval % shift))
+    end
+    l += 1
   end
 
   var secondary = []
-  if not long_syms.empty?
-    var p = 0
-    while p < primary_size
-      sb = sub_max.get(p) or 0
-      if sb > 0
-        sub_off = secondary.size
-        sub_sz = pow2_table.get(sb) or 2
-        var z = 0
-        while z < sub_sz
-          secondary = secondary.append(0)
-          z += 1
-        end
-        primary = primary.set(p, -(sub_off * 32 + sb)) or stop "huff primary sub set"
+  var li = 0
+  while li < long_entries.size
+    (cur_prefix, _, _, _) = long_entries.get(li) or (0, 0, 1, 0)
+    var lj = li
+    var sb = 0
+    while lj < long_entries.size
+      (gp, _, gslen, _) = long_entries.get(lj) or (0, 0, 1, 0)
+      break if gp != cur_prefix
+      if gslen > sb
+        sb = gslen
       end
-      p += 1
+      lj += 1
     end
+    while canon.size < cur_prefix
+      canon = canon.append(0)
+    end
+    sub_sz = pow2_table.get(sb) or 2
+    var sub_canon = []
+    var lk = li
+    while lk < lj
+      (_, lsym, lslen, lscode) = long_entries.get(lk) or (0, 0, 1, 0)
+      s_step = pow2_table.get(lslen) or 1
+      s_rep = sub_sz / s_step
+      start_idx = lscode * s_rep
+      while sub_canon.size < start_idx
+        sub_canon = sub_canon.append(0)
+      end
+      s_entry = pack_huff_entry(mode, lsym, s_step, lslen)
+      var sr = 0
+      while sr < s_rep
+        sub_canon = sub_canon.append(s_entry)
+        sr += 1
+      end
+      lk += 1
+    end
+    while sub_canon.size < sub_sz
+      sub_canon = sub_canon.append(0)
+    end
+    sub_off = secondary.size
+    var sk = 0
+    while sk < sub_sz
+      secondary = secondary.append(sub_canon.get(reverse_bits_fast(sk, sb)) or 0)
+      sk += 1
+    end
+    canon = canon.append(-(sub_off * 32 + sb))
+    li = lj
+  end
 
-    for (sym, len, rev) in long_syms
-      prefix = rev % primary_size
-      neg = -(primary.get(prefix) or 0)
-      sb = neg % 32
-      sub_off = neg / 32
-      sub_sz = pow2_table.get(sb) or 2
-      sub_len = len - primary_bits
-      sub_rev = rev / primary_size
-      sub_step = pow2_table.get(sub_len) or 1
-      entry = pack_huff_entry(mode, sym, sub_step, sub_len)
-      continue if entry == 0
-      var k = sub_rev
-      while k < sub_sz
-        secondary = secondary.set(sub_off + k, entry) or stop "huff secondary set"
-        k += sub_step
-      end
-    end
+  while canon.size < primary_size
+    canon = canon.append(0)
+  end
+
+  var primary = []
+  var k = 0
+  while k < primary_size
+    primary = primary.append(canon.get(reverse_bits_fast(k, primary_bits)) or 0)
+    k += 1
   end
 
   Ok(
@@ -1553,7 +1622,53 @@ fn build_huff_table(lengths: List(Int), primary_bits: Int, allow_incomplete?: Bo
   build_huff_table_mode(lengths, primary_bits, allow_incomplete?, 0)
 end
 
-fn build_fixed_litlen() : HuffTable
+struct LitLenTable
+  prim: List((Byte, Int, Int))
+  secondary: List(Int)
+end
+
+struct DistTable
+  prim: List((Int, Int, Int, Int, Int))
+  secondary: List(Int)
+end
+
+fn to_litlen_table(tbl: HuffTable) : LitLenTable
+  zb = zero_byte
+  bt = byte_table
+  var prim = []
+  for e in tbl.primary
+    if e > 0 and e < 8388608
+      nbits = e % 16
+      q = e / 16
+      prim = prim.append((bt.get(q / 2048) or zb, q % 2048, nbits))
+    else
+      prim = prim.append((zb, e, 0))
+    end
+  end
+  LitLenTable(prim: prim, secondary: tbl.secondary)
+end
+
+fn to_dist_table(tbl: HuffTable) : DistTable
+  var prim = []
+  for e in tbl.primary
+    if e > 0
+      nbits = e % 16
+      dq = e / 16
+      step = dq % 1024
+      dp = dq / 1024
+      extra_db = dp % 16
+      dpq = dp / 16
+      dmask = dpq % 16384
+      base_d = dpq / 16384
+      prim = prim.append((base_d, dmask, extra_db, step, nbits))
+    else
+      prim = prim.append((0, 0, 0, e, 0))
+    end
+  end
+  DistTable(prim: prim, secondary: tbl.secondary)
+end
+
+fn build_fixed_litlen() : LitLenTable
   var lens = []
   var i = 0
   while i <= 143
@@ -1573,12 +1688,12 @@ fn build_fixed_litlen() : HuffTable
     i += 1
   end
   case build_huff_table_mode(lens, 10, false, 1)
-    Ok(t): t
+    Ok(t): to_litlen_table(t)
     Error(_): stop "fixed litlen table"
   end
 end
 
-fn build_fixed_dist() : HuffTable
+fn build_fixed_dist() : DistTable
   var lens = []
   var i = 0
   while i < 32
@@ -1586,10 +1701,14 @@ fn build_fixed_dist() : HuffTable
     i += 1
   end
   case build_huff_table_mode(lens, 9, false, 2)
-    Ok(t): t
+    Ok(t): to_dist_table(t)
     Error(_): stop "fixed dist table"
   end
 end
+
+fixed_litlen_table = build_fixed_litlen()
+
+fixed_dist_table = build_fixed_dist()
 
 fn read_dynamic_huff_tables(
   data: Bytes,
@@ -1597,7 +1716,7 @@ fn read_dynamic_huff_tables(
   end_pos: Int,
   bit_buf_in: Int,
   bit_cnt_in: Int
-) : Result((HuffTable, HuffTable, Int, Int, Int), Text)
+) : Result((LitLenTable, DistTable, Int, Int, Int), Text)
   zb = zero_byte
   p2 = pow2_table
   var pos = pos_in
@@ -1727,9 +1846,9 @@ fn read_dynamic_huff_tables(
     return Error("missing end-of-block symbol in dynamic Huffman tree")
   end
   dist_lens = all_lens.drop(hlit)
-  ll_tbl = try build_huff_table_mode(lit_lens, 10, true, 1)
-  d_tbl = try build_huff_table_mode(dist_lens, 9, true, 2)
-  Ok((ll_tbl, d_tbl, pos, bit_buf, bit_cnt))
+  ll_raw = try build_huff_table_mode(lit_lens, 10, true, 1)
+  d_raw = try build_huff_table_mode(dist_lens, 9, true, 2)
+  Ok((to_litlen_table(ll_raw), to_dist_table(d_raw), pos, bit_buf, bit_cnt))
 end
 
 fn inflate_raw_from(data: Bytes, start_pos: Int, end_pos: Int, max_output_bytes: Int) : Result(
@@ -1790,13 +1909,14 @@ fn inflate_raw_from(data: Bytes, start_pos: Int, end_pos: Int, max_output_bytes:
       if pos + len > end_pos
         return Error("stored block exceeds input length")
       end
-      if out_len + len > max_output_bytes
-        return Error("decompressed output exceeds max_output_bytes (#{max_output_bytes})")
-      end
       if not lit_buf.empty?
         pending = pending.append(Bytes.from_list(lit_buf))
         pend_len += lit_buf.size
+        out_len += lit_buf.size
         lit_buf = []
+      end
+      if out_len + len > max_output_bytes
+        return Error("decompressed output exceeds max_output_bytes (#{max_output_bytes})")
       end
       if len > 0
         pending = pending.append(data.slice(pos, pos + len))
@@ -1821,7 +1941,7 @@ fn inflate_raw_from(data: Bytes, start_pos: Int, end_pos: Int, max_output_bytes:
       end
     else if btype == 1 or btype == 2
       (ll_tbl, d_tbl) = if btype == 1
-        (build_fixed_litlen(), build_fixed_dist())
+        (fixed_litlen_table, fixed_dist_table)
       else
         (dyn_ll, dyn_d, n_pos, n_bb, n_bc) = try read_dynamic_huff_tables(
           data,
@@ -1835,10 +1955,12 @@ fn inflate_raw_from(data: Bytes, start_pos: Int, end_pos: Int, max_output_bytes:
         bit_cnt = n_bc
         (dyn_ll, dyn_d)
       end
-      ll_prim = ll_tbl.primary
+      ll_prim = ll_tbl.prim
       ll_sec = ll_tbl.secondary
-      d_prim = d_tbl.primary
+      d_prim = d_tbl.prim
       d_sec = d_tbl.secondary
+      z_lit = (zb, 0, 0)
+      z_dist = (0, 0, 0, 0, 0)
 
       while true
         if bit_cnt <= 28
@@ -1863,19 +1985,77 @@ fn inflate_raw_from(data: Bytes, start_pos: Int, end_pos: Int, max_output_bytes:
           end
         end
 
-        entry = ll_prim.get(bit_buf % 1024) or 0
-        if entry > 0 and entry < 8388608
-          nbits = entry % 16
-          return Error("unexpected end of deflate stream") if nbits > bit_cnt
-          if out_len + 1 > max_output_bytes
-            return Error("decompressed output exceeds max_output_bytes (#{max_output_bytes})")
+        lit_limit = max_output_bytes - out_len
+        var entry = 0
+        var got_nonlit? = false
+        while bit_cnt >= 30 and lit_buf.size + 3 <= lit_limit
+          (b1, st1, n1) = ll_prim.get(bit_buf % 1024) or z_lit
+          if n1 == 0
+            entry = st1
+            got_nonlit? = true
+            break
           end
-          q = entry / 16
-          bit_buf = bit_buf / (q % 2048)
-          bit_cnt -= nbits
-          lit_buf = lit_buf.append(bt.get(q / 2048) or zb)
-          out_len += 1
-          continue
+          bit_buf = bit_buf / st1
+          bit_cnt -= n1
+          lit_buf = lit_buf.append(b1)
+          (b2, st2, n2) = ll_prim.get(bit_buf % 1024) or z_lit
+          if n2 == 0
+            entry = st2
+            got_nonlit? = true
+            break
+          end
+          bit_buf = bit_buf / st2
+          bit_cnt -= n2
+          lit_buf = lit_buf.append(b2)
+          (b3, st3, n3) = ll_prim.get(bit_buf % 1024) or z_lit
+          if n3 == 0
+            entry = st3
+            got_nonlit? = true
+            break
+          end
+          bit_buf = bit_buf / st3
+          bit_cnt -= n3
+          lit_buf = lit_buf.append(b3)
+        end
+
+        if not got_nonlit?
+          if bit_cnt <= 28 and pos < end_pos
+            if pos + 4 <= end_pos
+              w = data.u32_be_at(pos) or 0
+              hi16 = w / 65536
+              lo16 = w % 65536
+              le32 = (hi16 / 256) +
+                (hi16 % 256) * 256 +
+                (lo16 / 256) * 65536 +
+                (lo16 % 256) * 16777216
+              bit_buf += le32 * (p2.get(bit_cnt) or 1)
+              bit_cnt += 32
+              pos += 4
+            else
+              while bit_cnt <= 52 and pos < end_pos
+                b = (data.get(pos) or zb).to_int
+                bit_buf += b * (p2.get(bit_cnt) or 1)
+                bit_cnt += 8
+                pos += 1
+              end
+            end
+            if bit_cnt >= 30 and lit_buf.size + 3 <= lit_limit
+              continue
+            end
+          end
+
+          (b0, st0, n0) = ll_prim.get(bit_buf % 1024) or z_lit
+          if n0 > 0
+            return Error("unexpected end of deflate stream") if n0 > bit_cnt
+            if out_len + lit_buf.size + 1 > max_output_bytes
+              return Error("decompressed output exceeds max_output_bytes (#{max_output_bytes})")
+            end
+            bit_buf = bit_buf / st0
+            bit_cnt -= n0
+            lit_buf = lit_buf.append(b0)
+            continue
+          end
+          entry = st0
         end
 
         var code_val = 0
@@ -1887,6 +2067,27 @@ fn inflate_raw_from(data: Bytes, start_pos: Int, end_pos: Int, max_output_bytes:
           bit_buf = bit_buf / (q % 2048)
           bit_cnt -= nbits
         else if entry < 0
+          if bit_cnt < 15 and pos < end_pos
+            if pos + 4 <= end_pos
+              w = data.u32_be_at(pos) or 0
+              hi16 = w / 65536
+              lo16 = w % 65536
+              le32 = (hi16 / 256) +
+                (hi16 % 256) * 256 +
+                (lo16 / 256) * 65536 +
+                (lo16 % 256) * 16777216
+              bit_buf += le32 * (p2.get(bit_cnt) or 1)
+              bit_cnt += 32
+              pos += 4
+            else
+              while bit_cnt <= 52 and pos < end_pos
+                b = (data.get(pos) or zb).to_int
+                bit_buf += b * (p2.get(bit_cnt) or 1)
+                bit_cnt += 8
+                pos += 1
+              end
+            end
+          end
           return Error("unexpected end of deflate stream") if bit_cnt < 10
           neg = -entry
           sub_bits = neg % 32
@@ -1907,11 +2108,10 @@ fn inflate_raw_from(data: Bytes, start_pos: Int, end_pos: Int, max_output_bytes:
         end
 
         if code_val < 256
-          if out_len + 1 > max_output_bytes
+          if out_len + lit_buf.size + 1 > max_output_bytes
             return Error("decompressed output exceeds max_output_bytes (#{max_output_bytes})")
           end
           lit_buf = lit_buf.append(bt.get(code_val) or zb)
-          out_len += 1
         else if code_val == 256
           break
         else
@@ -1921,6 +2121,27 @@ fn inflate_raw_from(data: Bytes, start_pos: Int, end_pos: Int, max_output_bytes:
           lmask = lpq % 64
           var copy_len = lpq / 64
           if extra_lb > 0
+            if bit_cnt < extra_lb and pos < end_pos
+              if pos + 4 <= end_pos
+                w = data.u32_be_at(pos) or 0
+                hi16 = w / 65536
+                lo16 = w % 65536
+                le32 = (hi16 / 256) +
+                  (hi16 % 256) * 256 +
+                  (lo16 / 256) * 65536 +
+                  (lo16 % 256) * 16777216
+                bit_buf += le32 * (p2.get(bit_cnt) or 1)
+                bit_cnt += 32
+                pos += 4
+              else
+                while bit_cnt <= 52 and pos < end_pos
+                  b = (data.get(pos) or zb).to_int
+                  bit_buf += b * (p2.get(bit_cnt) or 1)
+                  bit_cnt += 8
+                  pos += 1
+                end
+              end
+            end
             return Error("unexpected end reading length extra bits") if bit_cnt < extra_lb
             copy_len += bit_buf % lmask
             bit_buf = bit_buf / lmask
@@ -1948,18 +2169,23 @@ fn inflate_raw_from(data: Bytes, start_pos: Int, end_pos: Int, max_output_bytes:
               end
             end
           end
-          d_entry = d_prim.get(bit_buf % 512) or 0
-          var dp = 0
-          if d_entry > 0
-            d_nbits = d_entry % 16
+
+          (base_d, dmask, extra_db, d_step, d_nbits) = d_prim.get(bit_buf % 512) or z_dist
+          var dist = 0
+          if d_nbits > 0
             return Error("unexpected end reading distance symbol") if d_nbits > bit_cnt
-            dq = d_entry / 16
-            dp = dq / 1024
-            bit_buf = bit_buf / (dq % 1024)
+            bit_buf = bit_buf / d_step
             bit_cnt -= d_nbits
-          else if d_entry < 0
+            dist = base_d
+            if extra_db > 0
+              return Error("unexpected end reading distance extra bits") if bit_cnt < extra_db
+              dist += bit_buf % dmask
+              bit_buf = bit_buf / dmask
+              bit_cnt -= extra_db
+            end
+          else if d_step < 0
             return Error("unexpected end reading distance symbol") if bit_cnt < 9
-            d_neg = -d_entry
+            d_neg = -d_step
             d_sub_bits = d_neg % 32
             d_sub_off = d_neg / 32
             d_buf2 = bit_buf / 512
@@ -1973,32 +2199,31 @@ fn inflate_raw_from(data: Bytes, start_pos: Int, end_pos: Int, max_output_bytes:
             dp = dsq / 1024
             bit_buf = d_buf2 / (dsq % 1024)
             bit_cnt = d_rem - d_sub_len
+            s_extra_db = dp % 16
+            dpq = dp / 16
+            s_dmask = dpq % 16384
+            dist = dpq / 16384
+            if s_extra_db > 0
+              return Error("unexpected end reading distance extra bits") if bit_cnt < s_extra_db
+              dist += bit_buf % s_dmask
+              bit_buf = bit_buf / s_dmask
+              bit_cnt -= s_extra_db
+            end
           else
             return Error("invalid distance Huffman code")
-          end
-
-          extra_db = dp % 16
-          dpq = dp / 16
-          dmask = dpq % 16384
-          var dist = dpq / 16384
-          if extra_db > 0
-            return Error("unexpected end reading distance extra bits") if bit_cnt < extra_db
-            dist += bit_buf % dmask
-            bit_buf = bit_buf / dmask
-            bit_cnt -= extra_db
-          end
-
-          if dist <= 0 or dist > out_len
-            return Error("deflate distance #{dist} exceeds output size #{out_len}")
-          end
-          if out_len + copy_len > max_output_bytes
-            return Error("decompressed output exceeds max_output_bytes (#{max_output_bytes})")
           end
 
           if not lit_buf.empty?
             pending = pending.append(Bytes.from_list(lit_buf))
             pend_len += lit_buf.size
+            out_len += lit_buf.size
             lit_buf = []
+          end
+          if dist <= 0 or dist > out_len
+            return Error("deflate distance #{dist} exceeds output size #{out_len}")
+          end
+          if out_len + copy_len > max_output_bytes
+            return Error("decompressed output exceeds max_output_bytes (#{max_output_bytes})")
           end
           src = out_len - dist
           if src + copy_len <= old_end

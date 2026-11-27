@@ -4,11 +4,17 @@ module Main
 use Api
 use Http
 use Json
+use Mobrowse.Cookie
+use Mobrowse.Css
 use Mobrowse.Dom
+use Mobrowse.Html
 use Mobrowse.Layout
 use Mobrowse.Net
 use Mobrowse.Paint
+use Mobrowse.Png
 use Mobrowse.Session
+use Mobrowse.Style
+use Mobrowse.Url
 use Ui
 
 struct NavInput
@@ -34,7 +40,24 @@ struct ResizeInput
   height: Float
 end
 
+struct NewTabInput
+  url: Option(Text)
+end
+
+struct TabIdInput
+  id: Text
+end
+
+struct TabSummary
+  id: Text
+  title: Text
+  url: Text
+  active?: Bool
+end
+
 struct ViewerFrame
+  active_tab_id: Text
+  tabs: List(TabSummary)
   url: Text
   title: Text
   status: Int
@@ -48,6 +71,8 @@ struct ViewerFrame
   rule_count: Int
   box_count: Int
   overflow_count: Int
+  network_stats: Session.NetworkStats
+  pending_images: Int
   display_list: Paint.DisplayList
 end
 
@@ -64,6 +89,30 @@ struct InspectPayload
   forms: List(Dom.FormSpec)
 end
 
+struct NodeInspectInfo
+  found?: Bool
+  node_id: Int
+  tag: Text
+  id_attr: Text
+  classes: List(Text)
+  attrs: List((Text, Text))
+  text_preview: Text
+  content_box: Layout.Rect
+  padding_box: Layout.Rect
+  border_box: Layout.Rect
+  margin_box: Layout.Rect
+  display: Text
+  position: Text
+  z_index: Text
+  color: Text
+  background: Text
+  font_size: Float
+  overflow_hidden?: Bool
+  flex_summary: Text
+  grid_summary: Text
+  custom_props: List((Text, Text))
+end
+
 enum ViewerError
   BadAction(reason: Text)
   ServerError(reason: Text)
@@ -75,6 +124,10 @@ api
 
   get "/" home
   get "/api/state" get_state
+  get "/api/tabs" get_tabs
+  post "/api/tabs/new" post_tab_new
+  post "/api/tabs/switch" post_tab_switch
+  post "/api/tabs/close" post_tab_close
   post "/api/navigate" post_navigate
   post "/api/click" post_click
   post "/api/input" post_input
@@ -82,8 +135,10 @@ api
   post "/api/back" post_back
   post "/api/forward" post_forward
   post "/api/reload" post_reload
+  post "/api/load_images" post_load_images
   post "/api/resize" post_resize
   get "/api/inspect" get_inspect
+  post "/api/inspect_at" post_inspect_at
   get "/api/svg" get_svg
 
   status BadAction(_) = 400
@@ -99,24 +154,155 @@ fn viewer_fetch_config() : Net.FetchConfig
     max_stylesheet_bytes: 65536,
     max_total_stylesheet_bytes: 98304,
     max_stylesheets: 6,
-    user_agent: "MoBrowse/0.2 (Pure-Mo Browser Engine)"
+    max_images: 0,
+    max_image_bytes: 65536,
+    max_total_image_bytes: 131072,
+    max_image_pixels: 32768,
+    max_image_out_dim: 128,
+    user_agent: "MoBrowse/0.3 (Pure-Mo Browser Engine)"
   )
 end
 
-fn ensure_schema(db: Sqlite.Database) : Result(Unit, ViewerError)
-  try db.run(
-    "CREATE TABLE IF NOT EXISTS tabs (id TEXT PRIMARY KEY, state_json TEXT NOT NULL) STRICT",
-    []
-  ).map_error(fn(e) ServerError(reason: "#{e}") end)
-  db.run(
-    "CREATE TABLE IF NOT EXISTS tab_cache (id TEXT PRIMARY KEY, frame_json TEXT NOT NULL, inspect_json TEXT NOT NULL) STRICT",
-    []
-  ).map_error(fn(e) ServerError(reason: "#{e}") end)
+fn viewer_image_config() : Net.FetchConfig
+  Net.FetchConfig(
+    max_redirects: 5,
+    timeout: 15.seconds,
+    max_body_bytes: 2097152,
+    max_decompressed_bytes: 262144,
+    max_stylesheet_bytes: 65536,
+    max_total_stylesheet_bytes: 98304,
+    max_stylesheets: 6,
+    max_images: 4,
+    max_image_bytes: 65536,
+    max_total_image_bytes: 131072,
+    max_image_pixels: 32768,
+    max_image_out_dim: 128,
+    user_agent: "MoBrowse/0.3 (Pure-Mo Browser Engine)"
+  )
 end
 
-fn to_frame(view: Session.PageView) : ViewerFrame
+fn unsupported_ext?(path: Text) : Bool
+  low = path.ascii_lowercase
+  low.ends_with?(".jpg") or
+    low.ends_with?(".jpeg") or
+    low.ends_with?(".webp") or
+    low.ends_with?(".gif") or
+    low.ends_with?(".avif") or
+    low.ends_with?(".ico") or
+    low.ends_with?(".bmp")
+end
+
+fn collect_pending_image_srcs(doc: Dom.Document, st: Session.TabState) : List(Text)
+  return [] if not st.url.starts_with?("http")
+  return [] if not st.html.contains?("<img") and not st.html.contains?("<IMG")
+  base_url = case Url.parse(st.url)
+    Ok(u): u
+    Error(_): return []
+  end
+  var skip_map = {}
+  for ci in st.images
+    skip_map = skip_map.set(ci.src, true)
+  end
+  for b in st.broken_assets
+    skip_map = skip_map.set(b, true)
+  end
+  var out = []
+  for raw_src in Dom.image_srcs(doc)
+    src = raw_src.trim
+    continue if src.empty? or skip_map.has?(src)
+    low = src.ascii_lowercase
+    continue if low.starts_with?("data:")
+    if Url.resolve(base_url, src) is Ok(target)
+      continue if target.scheme != "http" and target.scheme != "https"
+      continue if unsupported_ext?(target.path)
+      skip_map = skip_map.set(src, true)
+      out = out.append(src)
+    end
+  end
+  out
+end
+
+fn count_pending_images(doc: Dom.Document, st: Session.TabState) : Int
+  cnt = collect_pending_image_srcs(doc, st).size
+  if cnt > 4: 4 else: cnt
+end
+
+fn ensure_schema(db: Sqlite.Database) : Result(Unit, ViewerError)
+  _1 = try db.run(
+    "CREATE TABLE IF NOT EXISTS browser_tabs (id TEXT PRIMARY KEY, title TEXT NOT NULL, url TEXT NOT NULL, sort_order INTEGER NOT NULL, state_json TEXT NOT NULL) STRICT",
+    []
+  ).map_error(fn(e) ServerError(reason: "#{e}") end)
+  _2 = try db.run(
+    "CREATE TABLE IF NOT EXISTS browser_tab_cache (id TEXT PRIMARY KEY, tabs_sig TEXT NOT NULL, frame_json TEXT NOT NULL, inspect_json TEXT NOT NULL) STRICT",
+    []
+  ).map_error(fn(e) ServerError(reason: "#{e}") end)
+  _3 = db.run(
+    "CREATE TABLE IF NOT EXISTS browser_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT",
+    []
+  ).map_error(fn(e) ServerError(reason: "#{e}") end)
+  _3
+end
+
+fn sql_text(val: Option(Sqlite.Value)) : Option(Text)
+  case val
+    Some(Sqlite.String(s)): Some(s)
+    Some(Sqlite.Integer(_)) | Some(Sqlite.Real(_)) | Some(Sqlite.Blob(_)) | Some(Sqlite.Null) | None: None
+  end
+end
+
+fn get_meta(db: Sqlite.Database, key: Text) : Result(Option(Text), ViewerError)
+  rows = try db.query("SELECT value FROM browser_meta WHERE key = ?", [Sqlite.String(key)])
+    .map_error(fn(e) ServerError(reason: "#{e}") end)
+  case rows.rows.first
+    None: Ok(None)
+    Some(row): Ok(sql_text(row.first))
+  end
+end
+
+fn set_meta(db: Sqlite.Database, key: Text, value: Text) : Result(Unit, ViewerError)
+  _ = try db.run(
+    "INSERT INTO browser_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    [Sqlite.String(key), Sqlite.String(value)]
+  ).map_error(fn(e) ServerError(reason: "#{e}") end)
+  Ok(Unit)
+end
+
+fn alloc_tab_seq(db: Sqlite.Database) : Result(Int, ViewerError)
+  cur_s = (try get_meta(db, "next_seq")) or "1"
+  seq = case cur_s.to_int
+    Some(n) if n > 0: n
+    Some(_) | None: 1
+  end
+  try set_meta(db, "next_seq", "#{seq + 1}")
+  Ok(seq)
+end
+
+fn list_tab_summaries(db: Sqlite.Database, active_id: Text) : Result(List(TabSummary), ViewerError)
+  rows = try db.query("SELECT id, title, url FROM browser_tabs ORDER BY sort_order ASC, id ASC", [])
+    .map_error(fn(e) ServerError(reason: "#{e}") end)
+  var out = []
+  for row in rows.rows
+    tid = sql_text(row.get(0)) or ""
+    ttl = sql_text(row.get(1)) or "Tab"
+    url = sql_text(row.get(2)) or ""
+    continue if tid.empty?
+    out = out.append(
+      TabSummary(id: tid, title: if ttl.empty?: url else: ttl, url: url, active?: tid == active_id)
+    )
+  end
+  Ok(out)
+end
+
+fn make_tabs_sig(active_id: Text, tabs: List(TabSummary)) : Text
+  tab_parts = tabs.map(fn(t) "#{t.id}=#{t.title}|#{t.url}" end).join(";")
+  "#{active_id}##{tab_parts}"
+end
+
+fn to_frame(active_id: Text, tabs: List(TabSummary), view: Session.PageView, pending_images: Int) : ViewerFrame
   ovs = Layout.overflows_viewport_x(view.layout)
   ViewerFrame(
+    active_tab_id: active_id,
+    tabs: tabs,
     url: view.state.url,
     title: view.doc.title,
     status: view.state.status,
@@ -130,6 +316,8 @@ fn to_frame(view: Session.PageView) : ViewerFrame
     rule_count: view.styles.rule_count,
     box_count: view.layout.boxes.size,
     overflow_count: ovs.size,
+    network_stats: view.state.network_stats,
+    pending_images: pending_images,
     display_list: view.display_list
   )
 end
@@ -146,67 +334,252 @@ fn to_inspect(view: Session.PageView) : InspectPayload
   )
 end
 
+fn jq(s: Text) : Text
+  Json.to_text(Json.String(s))
+end
+
+fn jb(b: Bool) : Text
+  if b: "true" else: "false"
+end
+
+fn jopt_str(o: Option(Text)) : Text
+  case o
+    Some(s): jq(s)
+    None: "null"
+  end
+end
+
+fn encode_paint_cmd_json(cmd: Paint.PaintCmd) : Text
+  case cmd
+    Paint.FillRect(x: x, y: y, w: w, h: h, color: c, radius: r): "{\"fill_rect\":{\"x\":#{x},\"y\":#{y},\"w\":#{w},\"h\":#{h},\"color\":#{jq(
+      c
+    )},\"radius\":#{r}}}"
+    Paint.StrokeRect(x: x, y: y, w: w, h: h, color: c, line_width: lw, radius: r): "{\"stroke_rect\":{\"x\":#{x},\"y\":#{y},\"w\":#{w},\"h\":#{h},\"color\":#{jq(
+      c
+    )},\"line_width\":#{lw},\"radius\":#{r}}}"
+    Paint.DrawText(
+      x: x,
+      y: y,
+      text: t,
+      color: c,
+      font_size: fs,
+      bold?: bo,
+      italic?: it,
+      monospace?: mo,
+      underline?: un
+    ): "{\"draw_text\":{\"x\":#{x},\"y\":#{y},\"text\":#{jq(t)},\"color\":#{jq(c)},\"font_size\":#{fs},\"bold?\":#{jb(
+      bo
+    )},\"italic?\":#{jb(it)},\"monospace?\":#{jb(mo)},\"underline?\":#{jb(un)}}}"
+    Paint.DrawLine(x1: x1, y1: y1, x2: x2, y2: y2, color: c, line_width: lw): "{\"draw_line\":{\"x1\":#{x1},\"y1\":#{y1},\"x2\":#{x2},\"y2\":#{y2},\"color\":#{jq(
+      c
+    )},\"line_width\":#{lw}}}"
+    Paint.PushClip(x: x, y: y, w: w, h: h, radius: r): "{\"push_clip\":{\"x\":#{x},\"y\":#{y},\"w\":#{w},\"h\":#{h},\"radius\":#{r}}}"
+    Paint.PopClip: "\"pop_clip\""
+    Paint.BoxShadow(x: x, y: y, w: w, h: h, radius: r, dx: dx, dy: dy, blur: bl, color: c): "{\"box_shadow\":{\"x\":#{x},\"y\":#{y},\"w\":#{w},\"h\":#{h},\"radius\":#{r},\"dx\":#{dx},\"dy\":#{dy},\"blur\":#{bl},\"color\":#{jq(
+      c
+    )}}}"
+    Paint.FillCircle(cx: cx, cy: cy, r: r, color: c): "{\"fill_circle\":{\"cx\":#{cx},\"cy\":#{cy},\"r\":#{r},\"color\":#{jq(
+      c
+    )}}}"
+    Paint.StrokeCircle(cx: cx, cy: cy, r: r, color: c, line_width: lw): "{\"stroke_circle\":{\"cx\":#{cx},\"cy\":#{cy},\"r\":#{r},\"color\":#{jq(
+      c
+    )},\"line_width\":#{lw}}}"
+    Paint.DrawPolyline(points: pts, fill_color: fc, stroke_color: sc, line_width: lw, closed?: cl):
+      var ps = []
+      for (px, py) in pts
+        ps = ps.append("[#{px},#{py}]")
+      end
+      "{\"draw_polyline\":{\"points\":[#{ps.join(",")}],\"fill_color\":#{jopt_str(fc)},\"stroke_color\":#{jopt_str(
+        sc
+      )},\"line_width\":#{lw},\"closed?\":#{jb(cl)}}}"
+    Paint.DrawImage(x: x, y: y, w: w, h: h, img_w: iw, img_h: ih, rgba_b64: b64, alt: alt): "{\"draw_image\":{\"x\":#{x},\"y\":#{y},\"w\":#{w},\"h\":#{h},\"img_w\":#{iw},\"img_h\":#{ih},\"rgba_b64\":#{jq(
+      b64
+    )},\"alt\":#{jq(alt)}}}"
+  end
+end
+
+fn encode_hit_region_json(hr: Paint.HitRegion) : Text
+  kind_j = case hr.kind
+    Paint.HitLink(href: h): "{\"hit_link\":{\"href\":#{jq(h)}}}"
+    Paint.HitInput(name: n, input_type: it, value: v, placeholder: ph): "{\"hit_input\":{\"name\":#{jq(
+      n
+    )},\"input_type\":#{jq(it)},\"value\":#{jq(v)},\"placeholder\":#{jq(ph)}}}"
+    Paint.HitCheckbox(name: n, value: v, checked?: ch): "{\"hit_checkbox\":{\"name\":#{jq(n)},\"value\":#{jq(
+      v
+    )},\"checked?\":#{jb(ch)}}}"
+    Paint.HitSubmit(form_node_id: fid, name: n, value: v): "{\"hit_submit\":{\"form_node_id\":#{fid},\"name\":#{jq(
+      n
+    )},\"value\":#{jq(v)}}}"
+  end
+  "{\"node_id\":#{hr.node_id},\"x\":#{hr.x},\"y\":#{hr.y},\"w\":#{hr.w},\"h\":#{hr.h},\"kind\":#{kind_j},\"label\":#{jq(
+    hr.label
+  )}}"
+end
+
+fn encode_frame_json(f: ViewerFrame) : Text
+  var ts = []
+  for t in f.tabs
+    ts = ts.append(
+      "{\"id\":#{jq(t.id)},\"title\":#{jq(t.title)},\"url\":#{jq(t.url)},\"active?\":#{jb(t.active?)}}"
+    )
+  end
+  var bs = []
+  for b in f.broken_assets
+    bs = bs.append(jq(b))
+  end
+  ns = f.network_stats
+  ns_j = "{\"wire_bytes\":#{ns.wire_bytes},\"decoded_bytes\":#{ns.decoded_bytes},\"content_encoding\":#{jq(
+    ns.content_encoding
+  )},\"stylesheet_count\":#{ns.stylesheet_count},\"image_count\":#{ns.image_count}}"
+  dl = f.display_list
+  var cs = []
+  for cmd in dl.commands
+    cs = cs.append(encode_paint_cmd_json(cmd))
+  end
+  var hs = []
+  for hr in dl.hit_regions
+    hs = hs.append(encode_hit_region_json(hr))
+  end
+  dl_j = "{\"width\":#{dl.width},\"height\":#{dl.height},\"bg_color\":#{jq(dl.bg_color)},\"commands\":[#{cs
+    .join(",")}],\"hit_regions\":[#{hs.join(",")}]}"
+  "{\"active_tab_id\":#{jq(f.active_tab_id)},\"tabs\":[#{ts.join(",")}],\"url\":#{jq(f.url)},\"title\":#{jq(
+    f.title
+  )},\"status\":#{f.status},\"can_back?\":#{jb(f.can_back?)},\"can_forward?\":#{jb(f.can_forward?)},\"viewport_w\":#{f
+    .viewport_w},\"viewport_h\":#{f.viewport_h},\"content_height\":#{f.content_height},\"broken_assets\":[#{bs
+    .join(",")}],\"node_count\":#{f.node_count},\"rule_count\":#{f.rule_count},\"box_count\":#{f
+    .box_count},\"overflow_count\":#{f.overflow_count},\"network_stats\":#{ns_j},\"pending_images\":#{f
+    .pending_images},\"display_list\":#{dl_j}}"
+end
+
 fn json_ok(raw: Text) : Result(Api.Response, ViewerError)
   Ok(Api.response(200, [("Content-Type", "application/json; charset=utf-8")], raw.bytes))
 end
 
-fn save_tab_view(db: Sqlite.Database, view: Session.PageView) : Result(Api.Response, ViewerError)
+fn ensure_active_tab(db: Sqlite.Database) : Result(Text, ViewerError)
   try ensure_schema(db)
-  frame = to_frame(view)
-  state_json = Json.encode(view.state)
-  frame_json = Json.encode(frame)
-  try db.run(
-    "INSERT INTO tabs (id, state_json) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json",
-    [Sqlite.String("default"), Sqlite.String(state_json)]
+  active_opt = try get_meta(db, "active_tab_id")
+  tabs = try list_tab_summaries(db, active_opt or "")
+  if not tabs.empty?
+    if active_opt is Some(aid) and tabs.any?(fn(t) t.id == aid end)
+      return Ok(aid)
+    end
+    first_id = (tabs.first or TabSummary(id: "tab-1", title: "Start", url: "", active?: true)).id
+    try set_meta(db, "active_tab_id", first_id)
+    return Ok(first_id)
+  end
+
+  seq = try alloc_tab_seq(db)
+  tab_id = "tab-#{seq}"
+  v0 = Session.default_tab(1100.0, 800.0)
+  ttl = if v0.doc.title.empty?: v0.state.url else: v0.doc.title
+  tabs_now = [TabSummary(id: tab_id, title: ttl, url: v0.state.url, active?: true)]
+  frame = to_frame(tab_id, tabs_now, v0, 0)
+  state_json = Json.encode(v0.state)
+  frame_json = encode_frame_json(frame)
+  _ = try db.run(
+    "INSERT INTO browser_tabs (id, title, url, sort_order, state_json) VALUES (?, ?, ?, ?, ?)",
+    [
+      Sqlite.String(tab_id),
+      Sqlite.String(ttl),
+      Sqlite.String(v0.state.url),
+      Sqlite.Integer(seq),
+      Sqlite.String(state_json)
+    ]
   ).map_error(fn(e) ServerError(reason: "#{e}") end)
-  try db.run(
-    "INSERT INTO tab_cache (id, frame_json, inspect_json) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET frame_json = excluded.frame_json, inspect_json = excluded.inspect_json",
-    [Sqlite.String("default"), Sqlite.String(frame_json), Sqlite.String("")]
+  sig = make_tabs_sig(tab_id, tabs_now)
+  _ = try db.run(
+    "INSERT INTO browser_tab_cache (id, tabs_sig, frame_json, inspect_json) VALUES (?, ?, ?, ?)",
+    [Sqlite.String(tab_id), Sqlite.String(sig), Sqlite.String(frame_json), Sqlite.String("")]
+  ).map_error(fn(e) ServerError(reason: "#{e}") end)
+  try set_meta(db, "active_tab_id", tab_id)
+  Ok(tab_id)
+end
+
+fn save_tab_view_for(
+  db: Sqlite.Database,
+  tab_id: Text,
+  view: Session.PageView,
+  allow_hydrate?: Bool
+) : Result(Api.Response, ViewerError)
+  try ensure_schema(db)
+  ttl = if view.doc.title.empty?: view.state.url else: view.doc.title
+  state_json = Json.encode(view.state)
+  existing = try db.query(
+    "SELECT sort_order FROM browser_tabs WHERE id = ?",
+    [Sqlite.String(tab_id)]
+  ).map_error(fn(e) ServerError(reason: "#{e}") end)
+  if existing.rows.empty?
+    seq = try alloc_tab_seq(db)
+    _ = try db.run(
+      "INSERT INTO browser_tabs (id, title, url, sort_order, state_json) VALUES (?, ?, ?, ?, ?)",
+      [
+        Sqlite.String(tab_id),
+        Sqlite.String(ttl),
+        Sqlite.String(view.state.url),
+        Sqlite.Integer(seq),
+        Sqlite.String(state_json)
+      ]
+    ).map_error(fn(e) ServerError(reason: "#{e}") end)
+  else
+    _ = try db.run(
+      "UPDATE browser_tabs SET title = ?, url = ?, state_json = ? WHERE id = ?",
+      [
+        Sqlite.String(ttl),
+        Sqlite.String(view.state.url),
+        Sqlite.String(state_json),
+        Sqlite.String(tab_id)
+      ]
+    ).map_error(fn(e) ServerError(reason: "#{e}") end)
+  end
+  try set_meta(db, "active_tab_id", tab_id)
+  tabs = try list_tab_summaries(db, tab_id)
+  pend = if allow_hydrate?: count_pending_images(view.doc, view.state) else: 0
+  frame = to_frame(tab_id, tabs, view, pend)
+  frame_json = encode_frame_json(frame)
+  sig = make_tabs_sig(tab_id, tabs)
+  _ = try db.run(
+    "INSERT INTO browser_tab_cache (id, tabs_sig, frame_json, inspect_json) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET tabs_sig = excluded.tabs_sig, frame_json = excluded.frame_json, inspect_json = excluded.inspect_json",
+    [Sqlite.String(tab_id), Sqlite.String(sig), Sqlite.String(frame_json), Sqlite.String("")]
   ).map_error(fn(e) ServerError(reason: "#{e}") end)
   json_ok(frame_json)
 end
 
-fn load_tab_state(db: Sqlite.Database) : Result(Session.TabState, ViewerError)
-  try ensure_schema(db)
-  rows = try db.query("SELECT state_json FROM tabs WHERE id = ?", [Sqlite.String("default")])
+fn load_tab_state_for(db: Sqlite.Database, tab_id: Text) : Result(Session.TabState, ViewerError)
+  rows = try db.query("SELECT state_json FROM browser_tabs WHERE id = ?", [Sqlite.String(tab_id)])
     .map_error(fn(e) ServerError(reason: "#{e}") end)
   case rows.rows.first
-    None:
-      initial_view = Session.default_tab(1100.0, 800.0)
-      _ = try save_tab_view(db, initial_view)
-      Ok(initial_view.state)
+    None: Error(BadAction(reason: "tab '#{tab_id}' not found"))
     Some(row):
-      case row.first
-        Some(Sqlite.String(raw_json)): Json.decode[Session.TabState](raw_json).map_error(
+      case sql_text(row.first)
+        Some(raw_json): Json.decode[Session.TabState](raw_json).map_error(
           fn(e) ServerError(reason: "corrupt tab state: #{e.to_text}") end
         )
-        Some(Sqlite.Null) | Some(Sqlite.Integer(_)) | Some(Sqlite.Real(_)) | Some(Sqlite.Blob(_)) | None: Error(
-          ServerError(reason: "unexpected sqlite value in tabs.state_json")
-        )
+        None: Error(ServerError(reason: "unexpected sqlite value in browser_tabs.state_json"))
       end
   end
 end
 
-fn load_cached_frame_json(db: Sqlite.Database) : Result(Option(Text), ViewerError)
-  try ensure_schema(db)
-  rows = try db.query("SELECT frame_json FROM tab_cache WHERE id = ?", [Sqlite.String("default")])
-    .map_error(fn(e) ServerError(reason: "#{e}") end)
+fn load_cached_frame_json(db: Sqlite.Database, tab_id: Text) : Result(
+  Option((Text, Text)),
+  ViewerError
+)
+  rows = try db.query(
+    "SELECT tabs_sig, frame_json FROM browser_tab_cache WHERE id = ?",
+    [Sqlite.String(tab_id)]
+  ).map_error(fn(e) ServerError(reason: "#{e}") end)
   case rows.rows.first
     None: Ok(None)
     Some(row):
-      case row.first
-        Some(Sqlite.String(raw_json)) if not raw_json.empty?: Ok(Some(raw_json))
-        Some(Sqlite.String(_)) | Some(Sqlite.Null) | Some(Sqlite.Integer(_)) | Some(Sqlite.Real(_)) | Some(
-          Sqlite.Blob(_)
-        ) | None: Ok(None)
-      end
+      sig = sql_text(row.get(0)) or ""
+      fj = sql_text(row.get(1)) or ""
+      if fj.empty?: Ok(None) else: Ok(Some((sig, fj)))
   end
 end
 
-fn load_cached_frame(db: Sqlite.Database) : Result(Option(ViewerFrame), ViewerError)
-  case try load_cached_frame_json(db)
+fn load_cached_frame(db: Sqlite.Database, tab_id: Text) : Result(Option(ViewerFrame), ViewerError)
+  case try load_cached_frame_json(db, tab_id)
     None: Ok(None)
-    Some(raw_json):
+    Some((_, raw_json)):
       case Json.decode[ViewerFrame](raw_json)
         Ok(f): Ok(Some(f))
         Error(_): Ok(None)
@@ -214,18 +587,17 @@ fn load_cached_frame(db: Sqlite.Database) : Result(Option(ViewerFrame), ViewerEr
   end
 end
 
-fn load_cached_inspect_json(db: Sqlite.Database) : Result(Option(Text), ViewerError)
-  try ensure_schema(db)
-  rows = try db.query("SELECT inspect_json FROM tab_cache WHERE id = ?", [Sqlite.String("default")])
-    .map_error(fn(e) ServerError(reason: "#{e}") end)
+fn load_cached_inspect_json(db: Sqlite.Database, tab_id: Text) : Result(Option(Text), ViewerError)
+  rows = try db.query(
+    "SELECT inspect_json FROM browser_tab_cache WHERE id = ?",
+    [Sqlite.String(tab_id)]
+  ).map_error(fn(e) ServerError(reason: "#{e}") end)
   case rows.rows.first
     None: Ok(None)
     Some(row):
-      case row.first
-        Some(Sqlite.String(raw_json)) if not raw_json.empty?: Ok(Some(raw_json))
-        Some(Sqlite.String(_)) | Some(Sqlite.Null) | Some(Sqlite.Integer(_)) | Some(Sqlite.Real(_)) | Some(
-          Sqlite.Blob(_)
-        ) | None: Ok(None)
+      case sql_text(row.first)
+        Some(raw_json) if not raw_json.empty?: Ok(Some(raw_json))
+        Some(_) | None: Ok(None)
       end
   end
 end
@@ -235,49 +607,144 @@ fn home() : Api.Response
   Api.html_response(200, Ui.viewer_html())
 end
 
-## Returns the current tab's rendered `ViewerFrame`.
-fn get_state(db: Sqlite.Database) : Result(Api.Response, ViewerError)
-  if try load_cached_frame_json(db) is Some(raw_json)
-    return json_ok(raw_json)
-  end
-  st = try load_tab_state(db)
-  view = Session.render_state(st)
-  save_tab_view(db, view)
+## Lists all open browser tabs.
+fn get_tabs(db: Sqlite.Database) : Result(Api.Response, ViewerError)
+  active_id = try ensure_active_tab(db)
+  tabs = try list_tab_summaries(db, active_id)
+  json_ok(Json.encode(tabs))
 end
 
-## Navigates the current tab to `input.url`.
+## Returns the active tab's rendered `ViewerFrame`.
+fn get_state(db: Sqlite.Database) : Result(Api.Response, ViewerError)
+  active_id = try ensure_active_tab(db)
+  tabs = try list_tab_summaries(db, active_id)
+  cur_sig = make_tabs_sig(active_id, tabs)
+  if try load_cached_frame_json(db, active_id) is Some((sig, raw_json))
+    if sig == cur_sig
+      return json_ok(raw_json)
+    end
+    if Json.decode[ViewerFrame](raw_json) is Ok(cached)
+      var updated = cached
+      updated.active_tab_id = active_id
+      updated.tabs = tabs
+      upd_json = encode_frame_json(updated)
+      _ = try db.run(
+        "UPDATE browser_tab_cache SET tabs_sig = ?, frame_json = ? WHERE id = ?",
+        [Sqlite.String(cur_sig), Sqlite.String(upd_json), Sqlite.String(active_id)]
+      ).map_error(fn(e) ServerError(reason: "#{e}") end)
+      return json_ok(upd_json)
+    end
+  end
+  st = try load_tab_state_for(db, active_id)
+  view = Session.render_state(st)
+  save_tab_view_for(db, active_id, view, false)
+end
+
+fn empty_tab_state(viewport_w: Float, viewport_h: Float) : Session.TabState
+  Session.TabState(
+    url: "",
+    status: 200,
+    content_type: "text/html",
+    html: "",
+    stylesheets: [],
+    images: [],
+    broken_assets: [],
+    network_stats: Session.empty_network_stats(),
+    cookies: Cookie.empty(),
+    back_stack: [],
+    forward_stack: [],
+    form_values: {},
+    checked_boxes: [],
+    viewport_w: viewport_w,
+    viewport_h: viewport_h,
+    scroll_y: 0.0
+  )
+end
+
+## Creates a new tab (up to 12 open tabs), switches to it, and navigates to optional `input.url`.
+fn post_tab_new(db: Sqlite.Database, network: Network, input: NewTabInput) : Result(
+  Api.Response,
+  ViewerError
+)
+  cur_active = try ensure_active_tab(db)
+  existing = try list_tab_summaries(db, cur_active)
+  if existing.size >= 12
+    return Error(BadAction(reason: "maximum 12 open tabs allowed"))
+  end
+  seq = try alloc_tab_seq(db)
+  new_id = "tab-#{seq}"
+  hydrate? = case input.url
+    Some(raw) if not raw.trim.empty?: true
+    Some(_) | None: false
+  end
+  next_view = case input.url
+    Some(raw) if not raw.trim.empty?: try Session.navigate_with_config(
+      network,
+      empty_tab_state(1100.0, 800.0),
+      raw,
+      viewer_fetch_config()
+    ).map_error(fn(e) BadAction(reason: e) end)
+    Some(_) | None: Session.default_tab(1100.0, 800.0)
+  end
+  save_tab_view_for(db, new_id, next_view, hydrate?)
+end
+
+## Switches active tab to `input.id` and returns its rendered frame.
+fn post_tab_switch(db: Sqlite.Database, input: TabIdInput) : Result(Api.Response, ViewerError)
+  try ensure_schema(db)
+  _ = try load_tab_state_for(db, input.id)
+  try set_meta(db, "active_tab_id", input.id)
+  get_state(db)
+end
+
+## Closes tab `input.id`, activates a remaining tab (or opens a fresh start tab), and returns its frame.
+fn post_tab_close(db: Sqlite.Database, input: TabIdInput) : Result(Api.Response, ViewerError)
+  cur_active = try ensure_active_tab(db)
+  _ = try db.run("DELETE FROM browser_tabs WHERE id = ?", [Sqlite.String(input.id)]).map_error(
+    fn(e) ServerError(reason: "#{e}") end
+  )
+  _ = try db.run("DELETE FROM browser_tab_cache WHERE id = ?", [Sqlite.String(input.id)]).map_error(
+    fn(e) ServerError(reason: "#{e}") end
+  )
+  if cur_active == input.id
+    try set_meta(db, "active_tab_id", "")
+  end
+  get_state(db)
+end
+
+## Navigates the active tab to `input.url`.
 fn post_navigate(db: Sqlite.Database, network: Network, input: NavInput) : Result(
   Api.Response,
   ViewerError
 )
-  st = try load_tab_state(db)
+  active_id = try ensure_active_tab(db)
+  st = try load_tab_state_for(db, active_id)
   view = try Session.navigate_with_config(network, st, input.url, viewer_fetch_config()).map_error(
     fn(e) BadAction(reason: e) end
   )
-  save_tab_view(db, view)
+  save_tab_view_for(db, active_id, view, true)
 end
 
-## Hit-tests `(x, y)` on the rendered display list and navigates, toggles checkboxes, or submits forms.
+## Hit-tests `(x, y)` on the active tab display list and navigates, toggles checkboxes, or submits forms.
 fn post_click(db: Sqlite.Database, network: Network, input: ClickInput) : Result(
   Api.Response,
   ViewerError
 )
-  st = try load_tab_state(db)
+  active_id = try ensure_active_tab(db)
+  st = try load_tab_state_for(db, active_id)
   cfg = viewer_fetch_config()
-  if try load_cached_frame_json(db) is Some(raw_json)
+  if try load_cached_frame_json(db, active_id) is Some((_, raw_json))
     if Json.decode[ViewerFrame](raw_json) is Ok(cached_frame)
       case Paint.hit_test(cached_frame.display_list, input.x, input.y)
-        None: return json_ok(raw_json)
+        None: return get_state(db)
         Some(hr):
           case hr.kind
             Paint.HitLink(href: href):
               next_view = try Session.navigate_with_config(network, st, href, cfg).map_error(
                 fn(e) BadAction(reason: e) end
               )
-              return save_tab_view(db, next_view)
-            Paint.HitInput(name: _, input_type: _, value: _, placeholder: _): return json_ok(
-              raw_json
-            )
+              return save_tab_view_for(db, active_id, next_view, true)
+            Paint.HitInput(name: _, input_type: _, value: _, placeholder: _): return get_state(db)
             Paint.HitCheckbox(name: _, value: _, checked?: _) | Paint.HitSubmit(
               form_node_id: _,
               name: _,
@@ -291,23 +758,25 @@ fn post_click(db: Sqlite.Database, network: Network, input: ClickInput) : Result
   (next_view, _) = try Session.click_at_with_config(network, view, input.x, input.y, cfg).map_error(
     fn(e) BadAction(reason: e) end
   )
-  save_tab_view(db, next_view)
+  save_tab_view_for(db, active_id, next_view, true)
 end
 
-## Updates an input box value in the current tab's form state.
+## Updates an input box value in the active tab's form state.
 fn post_input(db: Sqlite.Database, input: InputUpdate) : Result(Api.Response, ViewerError)
-  st = try load_tab_state(db)
+  active_id = try ensure_active_tab(db)
+  st = try load_tab_state_for(db, active_id)
   view = Session.render_state(st)
   next_view = Session.set_input_value(view, input.node_id, input.value)
-  save_tab_view(db, next_view)
+  save_tab_view_for(db, active_id, next_view, false)
 end
 
-## Submits a form on the current page.
+## Submits a form on the active tab.
 fn post_submit(db: Sqlite.Database, network: Network, input: SubmitInput) : Result(
   Api.Response,
   ViewerError
 )
-  st = try load_tab_state(db)
+  active_id = try ensure_active_tab(db)
+  st = try load_tab_state_for(db, active_id)
   view = Session.render_state(st)
   next_view = try Session.submit_form_with_config(
     network,
@@ -317,83 +786,289 @@ fn post_submit(db: Sqlite.Database, network: Network, input: SubmitInput) : Resu
     None,
     viewer_fetch_config()
   ).map_error(fn(e) BadAction(reason: e) end)
-  save_tab_view(db, next_view)
+  save_tab_view_for(db, active_id, next_view, true)
 end
 
-## Navigates backward in tab history.
+## Navigates backward in active tab history.
 fn post_back(db: Sqlite.Database, network: Network) : Result(Api.Response, ViewerError)
-  st = try load_tab_state(db)
+  active_id = try ensure_active_tab(db)
+  st = try load_tab_state_for(db, active_id)
   next_view = try Session.back_with_config(network, st, viewer_fetch_config()).map_error(
     fn(e) BadAction(reason: e) end
   )
-  save_tab_view(db, next_view)
+  save_tab_view_for(db, active_id, next_view, true)
 end
 
-## Navigates forward in tab history.
+## Navigates forward in active tab history.
 fn post_forward(db: Sqlite.Database, network: Network) : Result(Api.Response, ViewerError)
-  st = try load_tab_state(db)
+  active_id = try ensure_active_tab(db)
+  st = try load_tab_state_for(db, active_id)
   next_view = try Session.forward_with_config(network, st, viewer_fetch_config()).map_error(
     fn(e) BadAction(reason: e) end
   )
-  save_tab_view(db, next_view)
+  save_tab_view_for(db, active_id, next_view, true)
 end
 
-## Reloads the current tab URL.
+## Reloads the active tab URL.
 fn post_reload(db: Sqlite.Database, network: Network) : Result(Api.Response, ViewerError)
-  st = try load_tab_state(db)
+  active_id = try ensure_active_tab(db)
+  st = try load_tab_state_for(db, active_id)
   next_view = try Session.reload_with_config(network, st, viewer_fetch_config()).map_error(
     fn(e) BadAction(reason: e) end
   )
-  save_tab_view(db, next_view)
+  save_tab_view_for(db, active_id, next_view, true)
 end
 
-## Resizes the virtual viewport and re-runs media queries + layout without network access.
+## Hydrates deferred external PNG/SVG images for the active tab from cached HTML/styles.
+fn post_load_images(db: Sqlite.Database, network: Network) : Result(Api.Response, ViewerError)
+  active_id = try ensure_active_tab(db)
+  st = try load_tab_state_for(db, active_id)
+  if not st.url.starts_with?("http")
+    return get_state(db)
+  end
+  base_url = try Url.parse(st.url).map_error(fn(e) BadAction(reason: e) end)
+  doc = Html.parse(st.html)
+  pending_srcs = collect_pending_image_srcs(doc, st)
+  if pending_srcs.empty?
+    return save_tab_view_for(db, active_id, Session.render_with_doc(st, doc), false)
+  end
+  (img_pairs, broken_imgs, next_jar, _) = Net.fetch_images_with_crc_table(
+    network,
+    st.cookies,
+    base_url,
+    pending_srcs,
+    viewer_image_config(),
+    None
+  )
+  new_imgs = img_pairs.map(fn(kv) Session.CachedImage(src: kv.0, asset: kv.1) end)
+  all_imgs = st.images.concat(new_imgs)
+  all_broken = st.broken_assets.concat(broken_imgs)
+  var next_st = st
+  next_st.images = all_imgs
+  next_st.broken_assets = all_broken
+  next_st.cookies = next_jar
+  next_st.network_stats = Session.NetworkStats(
+    wire_bytes: st.network_stats.wire_bytes,
+    decoded_bytes: st.network_stats.decoded_bytes,
+    content_encoding: st.network_stats.content_encoding,
+    stylesheet_count: st.network_stats.stylesheet_count,
+    image_count: all_imgs.size
+  )
+  next_view = Session.render_with_doc(next_st, doc)
+  save_tab_view_for(db, active_id, next_view, false)
+end
+
+## Resizes the virtual viewport of the active tab and re-runs media queries + layout without network access.
 fn post_resize(db: Sqlite.Database, input: ResizeInput) : Result(Api.Response, ViewerError)
-  st = try load_tab_state(db)
+  active_id = try ensure_active_tab(db)
+  st = try load_tab_state_for(db, active_id)
   w = if input.width > 120.0: input.width else: 120.0
   h = if input.height > 120.0: input.height else: 120.0
   next_view = Session.resize(st, w, h)
-  save_tab_view(db, next_view)
+  save_tab_view_for(db, active_id, next_view, false)
 end
 
 ## Returns DOM outline, layout box outline, links, and forms for the DevTools Inspector.
 fn get_inspect(db: Sqlite.Database) : Result(Api.Response, ViewerError)
-  if try load_cached_inspect_json(db) is Some(raw_json)
+  active_id = try ensure_active_tab(db)
+  if try load_cached_inspect_json(db, active_id) is Some(raw_json)
     return json_ok(raw_json)
   end
-  st = try load_tab_state(db)
+  st = try load_tab_state_for(db, active_id)
   view = Session.render_state(st)
   inspect_json = Json.encode(to_inspect(view))
-  if try load_cached_frame_json(db) is Some(_)
-    try db.run(
-      "UPDATE tab_cache SET inspect_json = ? WHERE id = ?",
-      [Sqlite.String(inspect_json), Sqlite.String("default")]
+  tabs = try list_tab_summaries(db, active_id)
+  sig = make_tabs_sig(active_id, tabs)
+  if try load_cached_frame_json(db, active_id) is Some(_)
+    _ = try db.run(
+      "UPDATE browser_tab_cache SET inspect_json = ? WHERE id = ?",
+      [Sqlite.String(inspect_json), Sqlite.String(active_id)]
     ).map_error(fn(e) ServerError(reason: "#{e}") end)
   else
-    frame_json = Json.encode(to_frame(view))
-    try db.run(
-      "INSERT INTO tab_cache (id, frame_json, inspect_json) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET frame_json = excluded.frame_json, inspect_json = excluded.inspect_json",
-      [Sqlite.String("default"), Sqlite.String(frame_json), Sqlite.String(inspect_json)]
+    frame_json = encode_frame_json(to_frame(active_id, tabs, view, 0))
+    _ = try db.run(
+      "INSERT INTO browser_tab_cache (id, tabs_sig, frame_json, inspect_json) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET tabs_sig = excluded.tabs_sig, frame_json = excluded.frame_json, inspect_json = excluded.inspect_json",
+      [
+        Sqlite.String(active_id),
+        Sqlite.String(sig),
+        Sqlite.String(frame_json),
+        Sqlite.String(inspect_json)
+      ]
     ).map_error(fn(e) ServerError(reason: "#{e}") end)
   end
   json_ok(inspect_json)
 end
 
-## Exports the current page's display list as an `image/svg+xml` download.
+fn display_name(d: Style.Display) : Text
+  case d
+    Style.DisplayBlock: "block"
+    Style.DisplayInline: "inline"
+    Style.DisplayInlineBlock: "inline-block"
+    Style.DisplayFlex: "flex"
+    Style.DisplayGrid: "grid"
+    Style.DisplayInlineGrid: "inline-grid"
+    Style.DisplayTable: "table"
+    Style.DisplayTableRow: "table-row"
+    Style.DisplayTableCell: "table-cell"
+    Style.DisplayListItem: "list-item"
+    Style.DisplayNone: "none"
+  end
+end
+
+fn position_name(p: Css.Position) : Text
+  case p
+    Css.PosStatic: "static"
+    Css.PosRelative: "relative"
+    Css.PosAbsolute: "absolute"
+    Css.PosFixed: "fixed"
+  end
+end
+
+## Inspects the deepest DOM element at canvas coordinate `(input.x, input.y)` for DevTools highlight & computed styles.
+fn post_inspect_at(db: Sqlite.Database, input: ClickInput) : Result(Api.Response, ViewerError)
+  active_id = try ensure_active_tab(db)
+  st_tab = try load_tab_state_for(db, active_id)
+  view = Session.render_state(st_tab)
+  var best = None
+  for lb in view.layout.boxes
+    continue if lb.node_id == 0
+    bb = lb.border_box
+    continue if bb.w <= 0.0 or bb.h <= 0.0
+    if input.x >= bb.x and input.x <= bb.x + bb.w and input.y >= bb.y and input.y <= bb.y + bb.h
+      best = Some(lb)
+    end
+  end
+  case best
+    None:
+      z_r = Layout.Rect(x: 0.0, y: 0.0, w: 0.0, h: 0.0)
+      return json_ok(
+        Json.encode(
+          NodeInspectInfo(
+            found?: false,
+            node_id: 0,
+            tag: "",
+            id_attr: "",
+            classes: [],
+            attrs: [],
+            text_preview: "",
+            content_box: z_r,
+            padding_box: z_r,
+            border_box: z_r,
+            margin_box: z_r,
+            display: "",
+            position: "",
+            z_index: "auto",
+            color: "",
+            background: "",
+            font_size: 16.0,
+            overflow_hidden?: false,
+            flex_summary: "",
+            grid_summary: "",
+            custom_props: []
+          )
+        )
+      )
+    Some(raw_box):
+      target_nid = if Dom.tag_of(view.doc, raw_box.node_id) is Some(_)
+        raw_box.node_id
+      else
+        case view.doc.nodes.get(raw_box.node_id)
+          Some(dn): dn.parent or raw_box.node_id
+          None: raw_box.node_id
+        end
+      end
+      elem_box = Layout.box_for_node(view.layout, target_nid) or raw_box
+      st = Style.style_of(view.styles, target_nid)
+      tag = Dom.tag_of(view.doc, target_nid) or "#text"
+      id_a = Dom.id_attr(view.doc, target_nid) or ""
+      clss = Dom.classes(view.doc, target_nid)
+      attrs = Dom.attrs_of(view.doc, target_nid).take(12)
+      txt = Dom.inner_text(view.doc, target_nid)
+      preview = if txt.byte_count > 120
+        "#{txt.bytes.slice(0, 120).decode_utf8 or txt}..."
+      else
+        txt
+      end
+      zi = case st.z_index
+        Some(z): "#{z}"
+        None: "auto"
+      end
+      bg = case st.bg_color
+        Some(c): Css.color_to_css(c)
+        None: "transparent"
+      end
+      f_sum = if st.display == Style.DisplayFlex
+        dir = case st.flex_dir
+          Style.FlexRow: "row"
+          Style.FlexColumn: "column"
+        end
+        wrap = if st.flex_wrap?: "wrap" else: "nowrap"
+        "#{dir} / #{wrap} / gap=#{st.gap} / grow=#{st.flex_grow} / shrink=#{st.flex_shrink}"
+      else
+        ""
+      end
+      g_sum = if st.display == Style.DisplayGrid or st.display == Style.DisplayInlineGrid
+        "cols=#{st.grid_template_columns.size} / rows=#{st.grid_template_rows.size} / gap=#{st
+          .row_gap}x#{st.column_gap}"
+      else
+        ""
+      end
+      var cprops = []
+      for (k, v) in st.custom_props
+        cprops = cprops.append((k, v))
+        break if cprops.size >= 24
+      end
+      json_ok(
+        Json.encode(
+          NodeInspectInfo(
+            found?: true,
+            node_id: target_nid,
+            tag: tag,
+            id_attr: id_a,
+            classes: clss,
+            attrs: attrs,
+            text_preview: preview,
+            content_box: elem_box.content,
+            padding_box: elem_box.padding_box,
+            border_box: elem_box.border_box,
+            margin_box: elem_box.margin_box,
+            display: display_name(st.display),
+            position: position_name(st.position),
+            z_index: zi,
+            color: Css.color_to_css(st.color),
+            background: bg,
+            font_size: st.font_size,
+            overflow_hidden?: st.overflow_hidden?,
+            flex_summary: f_sum,
+            grid_summary: g_sum,
+            custom_props: cprops
+          )
+        )
+      )
+  end
+end
+
+## Exports the active tab's display list as an `image/svg+xml` download.
 fn get_svg(db: Sqlite.Database) : Result(Api.Response, ViewerError)
-  dl = case try load_cached_frame(db)
+  active_id = try ensure_active_tab(db)
+  dl = case try load_cached_frame(db, active_id)
     Some(cached): cached.display_list
     None:
-      st = try load_tab_state(db)
+      st = try load_tab_state_for(db, active_id)
       view = Session.render_state(st)
-      _ = try save_tab_view(db, view)
+      _ = try save_tab_view_for(db, active_id, view, false)
       view.display_list
   end
   svg = Paint.to_svg(dl)
   Ok(Api.response(200, [("Content-Type", "image/svg+xml; charset=utf-8")], svg.bytes))
 end
 
-test "canvas viewer API serves UI, navigates, clicks, resizes, inspects, and exports SVG"
+test "canvas viewer API supports multi-tab navigation, inspect_at, clicks, resize, and SVG export"
+  logo_png = Png.encode_rgba_png(
+    2,
+    2,
+    Bytes.from_hex("ff0000ff00ff00ff0000ffffffffffff") or Bytes.empty
+  )
   net = Network.fake_scripted([
     (
       "GET",
@@ -403,8 +1078,21 @@ test "canvas viewer API serves UI, navigates, clicks, resizes, inspects, and exp
           response: Http.Response(
             status: 200,
             headers: [("Content-Type", "text/html")],
-            body: "<html><head><title>Fake Site</title></head><body><h1>Hello World</h1><a href=\"/two\">Go Two</a></body></html>"
+            body: "<html><head><title>Fake Site</title></head><body><h1 id=\"hero\">Hello World</h1><img src=\"/logo.png\" alt=\"Logo\" width=\"20\" height=\"20\"/><svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\"><circle cx=\"8\" cy=\"8\" r=\"6\" fill=\"#0284c7\"/></svg><a href=\"/two\">Go Two</a></body></html>"
               .bytes
+          )
+        )
+      ]
+    ),
+    (
+      "GET",
+      "/logo.png",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "image/png")],
+            body: logo_png
           )
         )
       ]
@@ -429,28 +1117,125 @@ test "canvas viewer API serves UI, navigates, clicks, resizes, inspects, and exp
 
   ui_res = app.send(Api.get("/"))
   assert ui_res.status == 200
-  assert ui_res.text.contains?("<canvas")
+  assert ui_res.text.contains?("<canvas") and ui_res.text.contains?("tab-bar")
 
   s0 = app.send(Api.get("/api/state"))
   assert s0.status == 200
   assert Json.decode[ViewerFrame](s0.text) is Ok(f0)
   assert f0.url == "about:mobrowse"
+  assert f0.tabs.size == 1
   assert not f0.display_list.commands.empty?
 
-  nav_res = app.send(Api.post("/api/navigate").with_json(NavInput(url: "http://example.org/hello")))
-  assert nav_res.status == 200
-  assert Json.decode[ViewerFrame](nav_res.text) is Ok(f1)
-  assert f1.title == "Fake Site"
-  assert f1.can_back?
+  # Open a second tab directly to /hello (with inline <svg>)
+  t2_res = app.send(
+    Api.post("/api/tabs/new").with_json(NewTabInput(url: Some("http://example.org/hello")))
+  )
+  assert t2_res.status == 200
+  assert Json.decode[ViewerFrame](t2_res.text) is Ok(f_t2)
+  assert f_t2.title == "Fake Site"
+  assert f_t2.tabs.size == 2
+  assert f_t2.active_tab_id != f0.active_tab_id
+  assert f_t2.network_stats.decoded_bytes > 0
+  assert f_t2.pending_images == 1
 
-  # Click the link hit region on the display list
-  link_hr = f1.display_list.hit_regions.find(fn(hr) hr.label == "Go Two" end) or stop "link hr"
+  # Hydrate deferred PNG image via /api/load_images
+  img_res = app.send(Api.post("/api/load_images"))
+  assert img_res.status == 200
+  assert Json.decode[ViewerFrame](img_res.text) is Ok(f_img)
+  assert f_img.pending_images == 0
+  assert f_img.network_stats.image_count == 1
+  has_draw_img = f_img.display_list.commands.any?(fn(c)
+    c is Paint.DrawImage(x: _, y: _, w: _, h: _, img_w: 2, img_h: 2, rgba_b64: _, alt: _)
+  end)
+  assert has_draw_img
+
+  # Inspect at the #hero heading
+  h_hr = f_t2.display_list.commands.find(fn(c)
+    case c
+      Paint.DrawText(
+        x: _,
+        y: _,
+        text: txt,
+        color: _,
+        font_size: _,
+        bold?: _,
+        italic?: _,
+        monospace?: _,
+        underline?: _
+      ): txt.contains?("Hello World")
+      Paint.FillRect(x: _, y: _, w: _, h: _, color: _, radius: _) | Paint.StrokeRect(
+        x: _,
+        y: _,
+        w: _,
+        h: _,
+        color: _,
+        line_width: _,
+        radius: _
+      ) | Paint.DrawLine(x1: _, y1: _, x2: _, y2: _, color: _, line_width: _) | Paint.PushClip(
+        x: _,
+        y: _,
+        w: _,
+        h: _,
+        radius: _
+      ) | Paint.PopClip | Paint.BoxShadow(
+        x: _,
+        y: _,
+        w: _,
+        h: _,
+        radius: _,
+        dx: _,
+        dy: _,
+        blur: _,
+        color: _
+      ) | Paint.FillCircle(cx: _, cy: _, r: _, color: _) | Paint.StrokeCircle(
+        cx: _,
+        cy: _,
+        r: _,
+        color: _,
+        line_width: _
+      ) | Paint.DrawPolyline(points: _, fill_color: _, stroke_color: _, line_width: _, closed?: _) | Paint
+        .DrawImage(x: _, y: _, w: _, h: _, img_w: _, img_h: _, rgba_b64: _, alt: _): false
+    end
+  end)
+  assert h_hr is
+    Some(
+      Paint.DrawText(
+        x: hx,
+        y: hy,
+        text: _,
+        color: _,
+        font_size: _,
+        bold?: _,
+        italic?: _,
+        monospace?: _,
+        underline?: _
+      )
+    )
+  iat_res = app.send(Api.post("/api/inspect_at").with_json(ClickInput(x: hx + 4.0, y: hy + 4.0)))
+  assert iat_res.status == 200
+  assert Json.decode[NodeInspectInfo](iat_res.text) is Ok(info)
+  assert info.found? and info.tag == "h1" and info.id_attr == "hero"
+
+  # Click the link hit region on the display list in tab 2
+  link_hr = f_t2.display_list.hit_regions.find(fn(hr) hr.label == "Go Two" end) or stop "link hr"
   clk_res = app.send(
     Api.post("/api/click").with_json(ClickInput(x: link_hr.x + 2.0, y: link_hr.y + 2.0))
   )
   assert clk_res.status == 200
   assert Json.decode[ViewerFrame](clk_res.text) is Ok(f2)
   assert f2.title == "Page Two"
+
+  # Switch back to tab 1, then close tab 2
+  sw_res = app.send(Api.post("/api/tabs/switch").with_json(TabIdInput(id: f0.active_tab_id)))
+  assert sw_res.status == 200
+  assert Json.decode[ViewerFrame](sw_res.text) is Ok(f_sw)
+  assert f_sw.active_tab_id == f0.active_tab_id
+  assert f_sw.url == "about:mobrowse"
+
+  cl_res = app.send(Api.post("/api/tabs/close").with_json(TabIdInput(id: f_t2.active_tab_id)))
+  assert cl_res.status == 200
+  assert Json.decode[ViewerFrame](cl_res.text) is Ok(f_cl)
+  assert f_cl.tabs.size == 1
 
   # Resize to mobile viewport and check inspect & svg
   rsz_res = app.send(Api.post("/api/resize").with_json(ResizeInput(width: 390.0, height: 844.0)))
@@ -461,9 +1246,9 @@ test "canvas viewer API serves UI, navigates, clicks, resizes, inspects, and exp
   insp_res = app.send(Api.get("/api/inspect"))
   assert insp_res.status == 200
   assert Json.decode[InspectPayload](insp_res.text) is Ok(ip)
-  assert ip.dom_outline.contains?("Page Two")
+  assert ip.dom_outline.contains?("MoBrowse")
 
   svg_res = app.send(Api.get("/api/svg"))
   assert svg_res.status == 200
-  assert svg_res.text.starts_with?("<svg ")
+  assert svg_res.text.starts_with?("<svg ") and svg_res.text.contains?("data:image/png;base64,")
 end

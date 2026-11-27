@@ -102,6 +102,14 @@ fn matches_pseudo?(doc: Dom.Document, node_id: Int, pseudo: Text) : Bool
     bs = pseudo.bytes
     inner = (bs.slice(4, bs.size - 1).decode_utf8 or "").trim
     return not matches_selector?(doc, node_id, inner)
+  else if pseudo.starts_with?("is(") and pseudo.ends_with?(")")
+    bs = pseudo.bytes
+    inner = (bs.slice(3, bs.size - 1).decode_utf8 or "").trim
+    return matches_selector?(doc, node_id, inner)
+  else if pseudo.starts_with?("where(") and pseudo.ends_with?(")")
+    bs = pseudo.bytes
+    inner = (bs.slice(6, bs.size - 1).decode_utf8 or "").trim
+    return matches_selector?(doc, node_id, inner)
   end
   false
 end

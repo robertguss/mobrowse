@@ -7,10 +7,15 @@ fetch,
 fetch_with_crc_table,
 fetch_raw,
 fetch_stylesheets,
-fetch_stylesheets_with_crc_table
+fetch_stylesheets_with_crc_table,
+fetch_images,
+fetch_images_with_crc_table
 use Http
 use Mobrowse.Cookie
 use Mobrowse.Gzip
+use Mobrowse.Paint
+use Mobrowse.Png
+use Mobrowse.Svg
 use Mobrowse.Url
 
 ## Network fetch limits and client metadata.
@@ -22,6 +27,11 @@ struct FetchConfig
   max_stylesheet_bytes: Int
   max_total_stylesheet_bytes: Int
   max_stylesheets: Int
+  max_images: Int
+  max_image_bytes: Int
+  max_total_image_bytes: Int
+  max_image_pixels: Int
+  max_image_out_dim: Int
   user_agent: Text
 end
 
@@ -32,9 +42,11 @@ struct FetchResponse
   headers: List((Text, Text))
   body: Bytes
   redirects: Int
+  wire_bytes: Int
+  content_encoding: Text
 end
 
-## Default browser fetch configuration (`5` redirects, `15s` timeout, `2 MiB` body limit, `512 KiB` decompressed cap, `512 KiB`/`1 MiB` stylesheet caps, `8` stylesheets).
+## Default browser fetch configuration (`5` redirects, `15s` timeout, `2 MiB` body limit, `512 KiB` decompressed cap, `512 KiB`/`1 MiB` stylesheet caps, `8` stylesheets, `6` images).
 fn default_config() : FetchConfig
   FetchConfig(
     max_redirects: 5,
@@ -44,7 +56,12 @@ fn default_config() : FetchConfig
     max_stylesheet_bytes: 524288,
     max_total_stylesheet_bytes: 1048576,
     max_stylesheets: 8,
-    user_agent: "MoBrowse/0.2 (Pure-Mo Browser Engine)"
+    max_images: 6,
+    max_image_bytes: 131072,
+    max_total_image_bytes: 262144,
+    max_image_pixels: 131072,
+    max_image_out_dim: 160,
+    user_agent: "MoBrowse/0.3 (Pure-Mo Browser Engine)"
   )
 end
 
@@ -197,6 +214,11 @@ fn fetch_with_accept_crc_table(
     end
   end
   req_url = Url.to_request_url(raw_resp.final_url)
+  wire_len = raw_resp.body.size
+  ce_label = case ce
+    Some(v) if not v.trim.empty?: v.trim.ascii_lowercase
+    Some(_) | None: "identity"
+  end
   (decoded_body, next_tbl) = try Gzip.decompress_http_with_crc_table(
     ce,
     raw_resp.body,
@@ -209,7 +231,9 @@ fn fetch_with_accept_crc_table(
       status: raw_resp.status,
       headers: raw_resp.headers,
       body: decoded_body,
-      redirects: raw_resp.redirects
+      redirects: raw_resp.redirects,
+      wire_bytes: wire_len,
+      content_encoding: ce_label
     ),
     next_jar,
     next_tbl
@@ -262,7 +286,9 @@ fn fetch_raw(
             status: res.status,
             headers: res.headers,
             body: res.body,
-            redirects: hop
+            redirects: hop,
+            wire_bytes: res.body.size,
+            content_encoding: "identity"
           ),
           cur_jar
         ))
@@ -285,7 +311,9 @@ fn fetch_raw(
           status: res.status,
           headers: res.headers,
           body: res.body,
-          redirects: hop
+          redirects: hop,
+          wire_bytes: res.body.size,
+          content_encoding: "identity"
         ),
         cur_jar
       ))
@@ -384,6 +412,154 @@ fn fetch_stylesheets(
     jar,
     base_url,
     hrefs,
+    cfg,
+    None
+  )
+  (loaded, broken, next_jar)
+end
+
+fn unsupported_image_ext?(path: Text) : Bool
+  low = path.ascii_lowercase
+  low.ends_with?(".jpg") or
+    low.ends_with?(".jpeg") or
+    low.ends_with?(".webp") or
+    low.ends_with?(".gif") or
+    low.ends_with?(".avif") or
+    low.ends_with?(".ico") or
+    low.ends_with?(".bmp")
+end
+
+png_magic = Bytes.from_hex("89504e47") or stop "png_magic"
+
+## Fetches and decodes PNG and SVG `<img>` sources relative to `base_url` within memory and pixel caps.
+fn fetch_images_with_crc_table(
+  network: Network,
+  jar: Cookie.CookieJar,
+  base_url: Url.Url,
+  img_srcs: List(Text),
+  cfg: FetchConfig,
+  crc_tbl: Option(Gzip.CrcTables)
+) : (List((Text, Paint.LoadedImage)), List(Text), Cookie.CookieJar, Option(Gzip.CrcTables))
+  var loaded = []
+  var broken = []
+  var cur_jar = jar
+  var cur_tbl = crc_tbl
+  var count = 0
+  var total_bytes = 0
+  ref_url = Some(Url.to_request_url(base_url))
+
+  for raw_src in img_srcs
+    src = raw_src.trim
+    continue if src.empty?
+    low_src = src.ascii_lowercase
+    if low_src.starts_with?("data:image/png")
+      if Png.decode_data_uri_png(src, cfg.max_image_pixels, cfg.max_image_out_dim) is Ok(dec)
+        loaded = loaded.append((
+          src,
+          Paint.ImgRaster(width: dec.width, height: dec.height, rgba_b64: dec.rgba_b64)
+        ))
+      end
+      continue
+    else if low_src.starts_with?("data:image/svg+xml")
+      if Svg.decode_data_uri_svg(src) is Some(xml)
+        loaded = loaded.append((src, Paint.ImgSvg(xml: xml)))
+      end
+      continue
+    end
+
+    break if count >= cfg.max_images
+    rem = cfg.max_total_image_bytes - total_bytes
+    break if rem <= 0
+    case Url.resolve(base_url, src)
+      Error(_): broken = broken.append(src)
+      Ok(target):
+        continue if target.scheme != "http" and target.scheme != "https"
+        continue if unsupported_image_ext?(target.path)
+        count += 1
+        case fetch_raw(
+          network,
+          cur_jar,
+          "GET",
+          target,
+          None,
+          ref_url,
+          [],
+          cfg,
+          "image/png,image/svg+xml,*/*;q=0.5"
+        )
+          Error(_): broken = broken.append(src)
+          Ok((resp, next_jar)):
+            cur_jar = next_jar
+            if resp.status >= 200 and resp.status < 300
+              cap = if cfg.max_image_bytes < rem: cfg.max_image_bytes else: rem
+              var ce = None
+              var ct = ""
+              for (hk, hv) in resp.headers
+                lk = hk.ascii_lowercase
+                if lk == "content-encoding"
+                  ce = Some(hv)
+                else if lk == "content-type"
+                  ct = hv.ascii_lowercase
+                end
+              end
+              if resp.body.size <= cap
+                case Gzip.decompress_http_with_crc_table(ce, resp.body, cap, cur_tbl)
+                  Error(_): Unit
+                  Ok((decoded, next_tbl)):
+                    cur_tbl = next_tbl
+                    if decoded.size >= 8 and decoded.slice(0, 4) == png_magic
+                      if Png.decode_png(decoded, cfg.max_image_pixels, cfg.max_image_out_dim) is
+                        Ok(dec)
+                        total_bytes += decoded.size
+                        loaded = loaded.append((
+                          src,
+                          Paint.ImgRaster(
+                            width: dec.width,
+                            height: dec.height,
+                            rgba_b64: dec.rgba_b64
+                          )
+                        ))
+                      end
+                    else if ct.contains?("svg") or target.path.ascii_lowercase.ends_with?(".svg")
+                      if decoded.size <= 32768
+                        total_bytes += decoded.size
+                        loaded = loaded.append((src, Paint.ImgSvg(xml: Url.lossy_utf8(decoded))))
+                      end
+                    else if decoded.size <= 32768
+                      txt_head = Url.lossy_utf8(
+                        decoded.slice(0, if decoded.size < 256: decoded.size else: 256)
+                      ).trim_start.ascii_lowercase
+                      if txt_head.starts_with?("<svg") or (
+                        txt_head.starts_with?("<?xml") and txt_head.contains?("<svg")
+                      )
+                        total_bytes += decoded.size
+                        loaded = loaded.append((src, Paint.ImgSvg(xml: Url.lossy_utf8(decoded))))
+                      end
+                    end
+                end
+              end
+            else
+              broken = broken.append(src)
+            end
+        end
+    end
+  end
+  (loaded, broken, cur_jar, cur_tbl)
+end
+
+## Fetches and decodes PNG and SVG `<img>` sources relative to `base_url`.
+fn fetch_images(
+  network: Network,
+  jar: Cookie.CookieJar,
+  base_url: Url.Url,
+  img_srcs: List(Text),
+  cfg: FetchConfig
+) : (List((Text, Paint.LoadedImage)), List(Text), Cookie.CookieJar)
+  (loaded, broken, next_jar, _) = fetch_images_with_crc_table(
+    network,
+    jar,
+    base_url,
+    img_srcs,
     cfg,
     None
   )

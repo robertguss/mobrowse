@@ -48,6 +48,7 @@ api
   post "/logout" post_logout
   get "/tasks" show_tasks
   post "/tasks" create_task
+  post "/tasks/import" import_tasks_csv
   patch "/tasks/:id" update_task
   delete "/tasks/:id" delete_task
   get "/inertia/tasks" inertia_tasks
@@ -365,6 +366,36 @@ fn delete_task(
   Ok(Flash.attach(res, rng, key, Flash.with_notice("Task deleted: ##{id}"), sec?))
 end
 
+fn import_tasks_csv(
+  req: Api.Request,
+  member: Member,
+  db: Sqlite.Database,
+  rng: SecureRandom,
+  env: Env
+) : Result(Api.Response, AppError)
+  return Ok(Api.text_response(403, "CSRF mismatch")) if not Auth.require_csrf(req, member.session)
+  mp = try Form.parse_multipart(req, 262144).map_error(
+    fn(e) BadInput(reason: "multipart error: #{e}") end
+  )
+  upload = try Form.file(mp, "csv").or_fail(BadInput(reason: "missing 'csv' upload file"))
+  csv_txt = try upload.data.decode_utf8.or_fail(BadInput(reason: "invalid UTF-8 in CSV upload"))
+  var imported = 0
+  for (idx, line) in csv_txt.lines.enumerate
+    title = line.trim
+    continue if title.empty?
+    continue if idx == 0 and title.ascii_lowercase == "title"
+    _ins = try db.execute(
+      "INSERT INTO tasks (title, status) VALUES (?, 'open')",
+      [Sqlite.String(title)]
+    ).map_error(fn(e) ServerFailed(reason: "#{e}") end)
+    imported += 1
+  end
+  key = try secret_key(env)
+  sec? = (env.get("ARVO_INSECURE_COOKIES") or "0") != "1"
+  res = Api.redirect_see_other("/tasks")
+  Ok(Flash.attach(res, rng, key, Flash.with_notice("Imported #{imported} tasks"), sec?))
+end
+
 fn inertia_tasks(req: Api.Request, member: Member, db: Sqlite.Database) : Result(
   Api.Response,
   AppError
@@ -575,4 +606,37 @@ test "responsive mobile viewport check passes /tasks and catches /broken-mobile 
   # Intentional wide element is flagged on 390px mobile
   assert Arvo.visit(mobile_tasks, app, "/broken-mobile") is Ok(broken)
   assert Arvo.has_horizontal_overflow?(broken)
+end
+
+test "Arvo.post_multipart uploads CSV files with auto-CSRF and enforces CSRF 403 when disabled"
+  files = Files.in_memory({"public/assets/app.css": app_css_text()}).read_only
+  sql = Sqlite.in_memory()
+  rng = SecureRandom.seeded(2030)
+  t0 = Time.parse("2026-11-27T01:00:00Z") or stop "t0"
+  clock = Clock.fixed(t0)
+  env = Env.of(test_env())
+  app = ApiTest.start(ArvoE2eDemo, sql, rng, clock, env, files)
+  assert Arvo.visit(Arvo.new(), app, "/login") is Ok(b0)
+  assert Arvo.fill(b0, "Email", "ada@household.local") is Ok(b1)
+  assert Arvo.fill(b1, "Password", "secret-password") is Ok(b2)
+  assert Arvo.submit(b2, app, None) is Ok(b3)
+
+  csv_upload = Arvo.MultipartFile(
+    field_name: "csv",
+    filename: "tasks.csv",
+    content_type: "text/csv",
+    bytes: "title\nDecode PNG\nRender SVG\n".bytes
+  )
+
+  b_nocsrf = Arvo.with_csrf(b3, false)
+  assert Arvo.post_multipart(b_nocsrf, app, "/tasks/import", [("source", "csv")], [csv_upload]) is
+    Ok(r403)
+  assert Arvo.status(r403) == 403
+
+  assert Arvo.post_multipart(b3, app, "/tasks/import", [("source", "csv")], [csv_upload]) is Ok(b4)
+  assert Arvo.status(b4) == 200
+  assert Arvo.path(b4) == "/tasks"
+  assert Arvo.visible?(b4, "Imported 2 tasks")
+  assert Arvo.visible?(b4, "Decode PNG")
+  assert Arvo.visible?(b4, "Render SVG")
 end

@@ -564,6 +564,20 @@ fn encode_paint_cmd_json(cmd: Paint.PaintCmd) : Text
     ): "{\"draw_text\":{\"x\":#{x},\"y\":#{y},\"text\":#{jq(t)},\"color\":#{jq(c)},\"font_size\":#{fs},\"bold?\":#{jb(
       bo
     )},\"italic?\":#{jb(it)},\"monospace?\":#{jb(mo)},\"underline?\":#{jb(un)}}}"
+    Paint.DrawTextFont(
+      x: x,
+      y: y,
+      text: t,
+      font_family: _,
+      color: c,
+      font_size: fs,
+      bold?: bo,
+      italic?: it,
+      monospace?: mo,
+      underline?: un
+    ): "{\"draw_text\":{\"x\":#{x},\"y\":#{y},\"text\":#{jq(t)},\"color\":#{jq(c)},\"font_size\":#{fs},\"bold?\":#{jb(
+      bo
+    )},\"italic?\":#{jb(it)},\"monospace?\":#{jb(mo)},\"underline?\":#{jb(un)}}}"
     Paint.DrawLine(x1: x1, y1: y1, x2: x2, y2: y2, color: c, line_width: lw): "{\"draw_line\":{\"x1\":#{x1},\"y1\":#{y1},\"x2\":#{x2},\"y2\":#{y2},\"color\":#{jq(
       c
     )},\"line_width\":#{lw}}}"
@@ -648,8 +662,17 @@ fn encode_frame_json(f: ViewerFrame) : Text
   for hr in dl.hit_regions
     hs = hs.append(encode_hit_region_json(hr))
   end
+  var srs = []
+  for sr in dl.scroll_regions
+    srs = srs.append(
+      "{\"node_id\":#{sr.node_id},\"x\":#{sr.x},\"y\":#{sr.y},\"w\":#{sr.w},\"h\":#{sr.h},\"content_w\":#{sr
+        .content_w},\"content_h\":#{sr.content_h}}"
+    )
+  end
   dl_j = "{\"width\":#{dl.width},\"height\":#{dl.height},\"bg_color\":#{jq(dl.bg_color)},\"commands\":[#{cs
-    .join(",")}],\"hit_regions\":[#{hs.join(",")}]}"
+    .join(",")}],\"hit_regions\":[#{hs.join(",")}],\"scroll_regions\":[#{srs.join(",")}],\"has_sticky?\":#{jb(
+      dl.has_sticky?
+    )}}"
   "{\"active_tab_id\":#{jq(f.active_tab_id)},\"tabs\":[#{ts.join(",")}],\"url\":#{jq(f.url)},\"title\":#{jq(
     f.title
   )},\"status\":#{f.status},\"can_back?\":#{jb(f.can_back?)},\"can_forward?\":#{jb(f.can_forward?)},\"viewport_w\":#{f
@@ -887,7 +910,9 @@ fn empty_tab_state(viewport_w: Float, viewport_h: Float) : Session.TabState
     open_details: [],
     viewport_w: viewport_w,
     viewport_h: viewport_h,
-    scroll_y: 0.0
+    scroll_y: 0.0,
+    loaded_fonts: [],
+    container_scrolls: {}
   )
 end
 
@@ -1304,7 +1329,9 @@ fn viewer_navigate(
     open_details: Dom.initial_open_details(jinit.doc),
     viewport_w: base_state.viewport_w,
     viewport_h: base_state.viewport_h,
-    scroll_y: 0.0
+    scroll_y: 0.0,
+    loaded_fonts: [],
+    container_scrolls: {}
   )
   view0 = Session.render_with_doc(next_st, jinit.doc)
   if not final_u.fragment.empty?
@@ -1946,6 +1973,7 @@ fn position_name(p: Css.Position) : Text
     Css.PosRelative: "relative"
     Css.PosAbsolute: "absolute"
     Css.PosFixed: "fixed"
+    Css.PosSticky: "sticky"
   end
 end
 
@@ -2567,6 +2595,17 @@ test "canvas viewer API supports multi-tab navigation, inspect_at, clicks, resiz
         italic?: _,
         monospace?: _,
         underline?: _
+      ) | Paint.DrawTextFont(
+        x: _,
+        y: _,
+        text: txt,
+        font_family: _,
+        color: _,
+        font_size: _,
+        bold?: _,
+        italic?: _,
+        monospace?: _,
+        underline?: _
       ): txt.contains?("Hello World")
       Paint.FillRect(x: _, y: _, w: _, h: _, color: _, radius: _) | Paint.FillLinearGradient(
         x: _,
@@ -2603,11 +2642,11 @@ test "canvas viewer API supports multi-tab navigation, inspect_at, clicks, resiz
         .DrawImage(x: _, y: _, w: _, h: _, img_w: _, img_h: _, rgba_b64: _, alt: _): false
     end
   end)
-  assert h_hr is
+  (hx, hy) = case h_hr
     Some(
       Paint.DrawText(
-        x: hx,
-        y: hy,
+        x: px,
+        y: py,
         text: _,
         color: _,
         font_size: _,
@@ -2616,7 +2655,35 @@ test "canvas viewer API supports multi-tab navigation, inspect_at, clicks, resiz
         monospace?: _,
         underline?: _
       )
-    )
+    ): (px, py)
+    Some(
+      Paint.DrawTextFont(
+        x: px,
+        y: py,
+        text: _,
+        font_family: _,
+        color: _,
+        font_size: _,
+        bold?: _,
+        italic?: _,
+        monospace?: _,
+        underline?: _
+      )
+    ): (px, py)
+    None | Some(Paint.FillRect(x: _, y: _, w: _, h: _, color: _, radius: _)) | Some(
+      Paint.FillLinearGradient(x: _, y: _, w: _, h: _, radius: _, angle_deg: _, stops: _)
+    ) | Some(Paint.StrokeRect(x: _, y: _, w: _, h: _, color: _, line_width: _, radius: _)) | Some(
+      Paint.DrawLine(x1: _, y1: _, x2: _, y2: _, color: _, line_width: _)
+    ) | Some(Paint.PushClip(x: _, y: _, w: _, h: _, radius: _)) | Some(Paint.PopClip) | Some(
+      Paint.PushOpacity(alpha: _)
+    ) | Some(Paint.PopOpacity) | Some(
+      Paint.BoxShadow(x: _, y: _, w: _, h: _, radius: _, dx: _, dy: _, blur: _, color: _)
+    ) | Some(Paint.FillCircle(cx: _, cy: _, r: _, color: _)) | Some(
+      Paint.StrokeCircle(cx: _, cy: _, r: _, color: _, line_width: _)
+    ) | Some(
+      Paint.DrawPolyline(points: _, fill_color: _, stroke_color: _, line_width: _, closed?: _)
+    ) | Some(Paint.DrawImage(x: _, y: _, w: _, h: _, img_w: _, img_h: _, rgba_b64: _, alt: _)): stop "h_hr"
+  end
   iat_res = app.send(Api.post("/api/inspect_at").with_json(ClickInput(x: hx + 4.0, y: hy + 4.0)))
   assert iat_res.status == 200
   assert Json.decode[NodeInspectInfo](iat_res.text) is Ok(info)
@@ -3032,19 +3099,36 @@ test "canvas viewer v0.7: /api/screenshot PNG, /api/press-key, cached external <
   assert nav.status == 200
   assert Json.decode[ViewerFrame](nav.text) is Ok(f0)
   assert f0.display_list.commands.any?(fn(c)
-    c is
-      Paint.DrawText(
-        x: _,
-        y: _,
-        text: t,
-        color: _,
-        font_size: _,
-        bold?: _,
-        italic?: _,
-        monospace?: _,
-        underline?: _
-      ) and
-      t.contains?("cached-js-ok")
+    (
+      c is
+        Paint.DrawText(
+          x: _,
+          y: _,
+          text: t,
+          color: _,
+          font_size: _,
+          bold?: _,
+          italic?: _,
+          monospace?: _,
+          underline?: _
+        ) and
+        t.contains?("cached-js-ok")
+    ) or (
+      c is
+        Paint.DrawTextFont(
+          x: _,
+          y: _,
+          text: t,
+          font_family: _,
+          color: _,
+          font_size: _,
+          bold?: _,
+          italic?: _,
+          monospace?: _,
+          underline?: _
+        ) and
+        t.contains?("cached-js-ok")
+    )
   end)
 
   # PNG raster screenshot endpoint
@@ -3061,19 +3145,36 @@ test "canvas viewer v0.7: /api/screenshot PNG, /api/press-key, cached external <
   assert pk_res.status == 200
   assert Json.decode[ViewerFrame](pk_res.text) is Ok(f_pk)
   assert f_pk.display_list.commands.any?(fn(c)
-    c is
-      Paint.DrawText(
-        x: _,
-        y: _,
-        text: t,
-        color: _,
-        font_size: _,
-        bold?: _,
-        italic?: _,
-        monospace?: _,
-        underline?: _
-      ) and
-      t.contains?("k:Enter")
+    (
+      c is
+        Paint.DrawText(
+          x: _,
+          y: _,
+          text: t,
+          color: _,
+          font_size: _,
+          bold?: _,
+          italic?: _,
+          monospace?: _,
+          underline?: _
+        ) and
+        t.contains?("k:Enter")
+    ) or (
+      c is
+        Paint.DrawTextFont(
+          x: _,
+          y: _,
+          text: t,
+          font_family: _,
+          color: _,
+          font_size: _,
+          bold?: _,
+          italic?: _,
+          monospace?: _,
+          underline?: _
+        ) and
+        t.contains?("k:Enter")
+    )
   end)
 
   # HTTP MCP tools/list == 14 and mobrowse_screenshot returns ImageContent

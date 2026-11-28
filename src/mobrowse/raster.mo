@@ -2526,6 +2526,17 @@ fn rasterize_rows(dl: Paint.DisplayList, cfg: RasterConfig) : (Int, Int, List(Fr
         italic?: it,
         monospace?: mo,
         underline?: un
+      ) | Paint.DrawTextFont(
+        x: x,
+        y: y,
+        text: txt,
+        font_family: _,
+        color: c,
+        font_size: fs,
+        bold?: bo,
+        italic?: it,
+        monospace?: mo,
+        underline?: un
       ): rows = raster_draw_text(rows, x * sc, y * sc, txt, c, fs * sc, bo, it, mo, un, op, clip)
       Paint.DrawLine(x1: x1, y1: y1, x2: x2, y2: y2, color: c, line_width: lw): rows = raster_draw_line(
         rows,
@@ -2759,7 +2770,9 @@ test "rasterizer produces valid PNGs across all PaintCmds, text, rounded clips, 
         alt: "icon"
       )
     ],
-    hit_regions: []
+    hit_regions: [],
+    scroll_regions: [],
+    has_sticky?: false
   )
   cfg = default_config()
   img = rasterize(dl, cfg)
@@ -2808,7 +2821,9 @@ test "rasterizer produces valid PNGs across all PaintCmds, text, rounded clips, 
     height: 80.0,
     bg_color: "#ffffff",
     commands: [Paint.FillRect(x: 10.0, y: 10.0, w: 40.0, h: 20.0, color: "#16a34a", radius: 0.0)],
-    hit_regions: []
+    hit_regions: [],
+    scroll_regions: [],
+    has_sticky?: false
   )
   img2 = rasterize(dl2, cfg)
   changed = diff_images(img, img2, 2)
@@ -2839,7 +2854,9 @@ test "rasterizer renders an 800x600 MCP frame smoothly under mcp_config"
       Paint.PopOpacity,
       Paint.PopClip
     ],
-    hit_regions: []
+    hit_regions: [],
+    scroll_regions: [],
+    has_sticky?: false
   )
   png_b = to_png(dl, mcp_config())
   assert png_b.size > 1000
@@ -2881,7 +2898,9 @@ test "rasterizer renders an 800x600 MCP frame smoothly under mcp_config"
         alt: "rgb20"
       )
     ],
-    hit_regions: []
+    hit_regions: [],
+    scroll_regions: [],
+    has_sticky?: false
   )
   cfg_rgb = RasterConfig(
     max_width: 20,
@@ -2904,7 +2923,9 @@ test "rasterizer renders an 800x600 MCP frame smoothly under mcp_config"
     commands: [
       Paint.FillRect(x: 4.0, y: 2.0, w: 12.0, h: 8.0, color: "rgba(16, 185, 129, 0.5)", radius: 0.0)
     ],
-    hit_regions: []
+    hit_regions: [],
+    scroll_regions: [],
+    has_sticky?: false
   )
   cfg_alpha = RasterConfig(
     max_width: 32,

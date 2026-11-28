@@ -20,7 +20,8 @@ analyze_doc,
 compute_styles_with_summary,
 compute_styles,
 style_of,
-collect_bg_image_urls
+collect_bg_image_urls,
+has_sticky?
 use Mobrowse.Css
 use Mobrowse.Dom
 use Mobrowse.Selector
@@ -128,12 +129,14 @@ struct ComputedStyle
   min_height: Option(Css.Length)
   max_height: Option(Css.Length)
   overflow_hidden?: Bool
+  overflow_scroll?: Bool
   font_size: Float
   line_height: Float
   bold?: Bool
   italic?: Bool
   underline?: Bool
   monospace?: Bool
+  font_family: Text
   text_align: TextAlign
   box_sizing: BoxSizing
   flex_dir: FlexDir
@@ -207,13 +210,13 @@ end
 
 fn mk_node_inherit() : (
   (Css.Color, Float, Float, Bool),
-  (Bool, Bool, Bool, TextAlign),
+  (Bool, Bool, Bool, TextAlign, Text),
   (TextTransform, Bool, Bool, Bool),
   Map(Text, Text)
 )
   (
     (Css.rgb(17, 24, 39), 16.0, 1.4, false),
-    (false, false, false, AlignLeft),
+    (false, false, false, AlignLeft, ""),
     (TransformNone, false, false, false),
     {}
   )
@@ -230,14 +233,14 @@ default_node_inherit = mk_node_inherit()
 
 fn build_element_style(
   c_grp: (Css.Color, Float, Float, Bool),
-  t_grp: (Bool, Bool, Bool, TextAlign),
+  t_grp: (Bool, Bool, Bool, TextAlign, Text),
   m_grp: (TextTransform, Bool, Bool, Bool),
   cp: Map(Text, Text),
   disp: Display,
   box: (Option(Css.Color), Css.Color, Edges, Float, Edges, Edges)
 ) : ComputedStyle
   (col, fs, lh, b?) = c_grp
-  (it?, un?, mo?, ta) = t_grp
+  (it?, un?, mo?, ta, ffam) = t_grp
   (tt, wsp?, wsn?, vh?) = m_grp
   (bg_c, brd_c, brd_w, brd_r, mar, pad) = box
   ComputedStyle(
@@ -260,12 +263,14 @@ fn build_element_style(
     min_height: None,
     max_height: None,
     overflow_hidden?: false,
+    overflow_scroll?: false,
     font_size: fs,
     line_height: lh,
     bold?: b?,
     italic?: it?,
     underline?: un?,
     monospace?: mo?,
+    font_family: ffam,
     text_align: ta,
     box_sizing: ContentBox,
     flex_dir: FlexRow,
@@ -316,7 +321,7 @@ fn extract_node_meta(st: ComputedStyle) : (
   Bool,
   (
     (Css.Color, Float, Float, Bool),
-    (Bool, Bool, Bool, TextAlign),
+    (Bool, Bool, Bool, TextAlign, Text),
     (TextTransform, Bool, Bool, Bool),
     Map(Text, Text)
   )
@@ -342,12 +347,14 @@ fn extract_node_meta(st: ComputedStyle) : (
       min_height: _,
       max_height: _,
       overflow_hidden?: _,
+      overflow_scroll?: _,
       font_size: fs,
       line_height: lh,
       bold?: b?,
       italic?: it?,
       underline?: un?,
       monospace?: mo?,
+      font_family: ffam,
       text_align: ta,
       box_sizing: _,
       flex_dir: _,
@@ -386,14 +393,18 @@ fn extract_node_meta(st: ComputedStyle) : (
       reuse? = disp_none? or (pos == Css.PosStatic and op >= 1.0) or (
         op > 0.0 and (disp == DisplayInline or disp == DisplayInlineBlock)
       )
-      (disp_none?, reuse?, ((col, fs, lh, b?), (it?, un?, mo?, ta), (tt, wsp?, wsn?, vh?), cp))
+      (
+        disp_none?,
+        reuse?,
+        ((col, fs, lh, b?), (it?, un?, mo?, ta, ffam), (tt, wsp?, wsn?, vh?), cp)
+      )
   end
 end
 
 fn inherit_from_inh(
   inh: (
     (Css.Color, Float, Float, Bool),
-    (Bool, Bool, Bool, TextAlign),
+    (Bool, Bool, Bool, TextAlign, Text),
     (TextTransform, Bool, Bool, Bool),
     Map(Text, Text)
   )
@@ -429,12 +440,14 @@ fn default_style() : ComputedStyle
     min_height: None,
     max_height: None,
     overflow_hidden?: false,
+    overflow_scroll?: false,
     font_size: 16.0,
     line_height: 1.4,
     bold?: false,
     italic?: false,
     underline?: false,
     monospace?: false,
+    font_family: "",
     text_align: AlignLeft,
     box_sizing: ContentBox,
     flex_dir: FlexRow,
@@ -482,6 +495,7 @@ fn inherit_from(parent: ComputedStyle) : ComputedStyle
   st.italic? = parent.italic?
   st.underline? = parent.underline?
   st.monospace? = parent.monospace?
+  st.font_family = parent.font_family
   st.text_align = parent.text_align
   st.text_transform = parent.text_transform
   st.white_space_pre? = parent.white_space_pre?
@@ -1939,6 +1953,42 @@ fn update_grid_line_end(cur: Css.GridPlacement, val: Text) : Css.GridPlacement
   end
 end
 
+fn unquote_font_token(raw: Text) : Text
+  t = raw.trim
+  if (t.starts_with?("\"") and t.ends_with?("\"")) or (t.starts_with?("'") and t.ends_with?("'"))
+    bs = t.bytes
+    return (bs.slice(1, bs.size - 1).decode_utf8 or t).trim
+  end
+  t
+end
+
+fn generic_font_keyword?(low: Text) : Bool
+  low == "sans-serif" or
+    low == "serif" or
+    low == "monospace" or
+    low == "cursive" or
+    low == "fantasy" or
+    low == "system-ui" or
+    low == "ui-sans-serif" or
+    low == "ui-serif" or
+    low == "ui-monospace" or
+    low == "inherit" or
+    low == "initial" or
+    low == "unset" or
+    low == "none" or
+    low.empty?
+end
+
+fn extract_primary_font_family(raw_val: Text) : Text
+  for part in Css.split_comma_top_level(raw_val)
+    tok = unquote_font_token(part)
+    if not generic_font_keyword?(tok.ascii_lowercase)
+      return tok
+    end
+  end
+  ""
+end
+
 fn apply_typography_decl(st: ComputedStyle, parent: ComputedStyle, val: Text, prop: Text) : ComputedStyle
   var out = st
   case prop
@@ -2010,6 +2060,11 @@ fn apply_typography_decl(st: ComputedStyle, parent: ComputedStyle, val: Text, pr
       out.monospace? = low.contains?("mono") or
         low.contains?("courier") or
         low.contains?("consolas")
+      out.font_family = if low == "inherit"
+        parent.font_family
+      else
+        extract_primary_font_family(val)
+      end
     "text-decoration" | "text-decoration-line":
       low = val.ascii_lowercase
       if low.contains?("underline")
@@ -2499,6 +2554,7 @@ fn apply_resolved_decl(st: ComputedStyle, parent: ComputedStyle, prop: Text, val
     "overflow" | "overflow-x" | "overflow-y":
       low = val.ascii_lowercase
       out.overflow_hidden? = low == "hidden" or low == "clip" or low == "scroll" or low == "auto"
+      out.overflow_scroll? = low == "scroll" or low == "auto"
     "box-shadow": out.box_shadow = Css.parse_box_shadow(val, out.font_size)
     "flex-direction":
       low = val.ascii_lowercase
@@ -3131,26 +3187,32 @@ pres_attr_names = ["hidden", "bgcolor", "color", "align", "width"].to_set
 
 fn make_ua_styled_parts(
   c_grp: (Css.Color, Float, Float, Bool),
-  t_grp: (Bool, Bool, Bool, TextAlign),
+  t_grp: (Bool, Bool, Bool, TextAlign, Text),
   m_grp: (TextTransform, Bool, Bool, Bool),
   tag: Text
 ) : (
   Display,
   (Css.Color, Float, Float, Bool),
-  (Bool, Bool, Bool, TextAlign),
+  (Bool, Bool, Bool, TextAlign, Text),
   (TextTransform, Bool, Bool, Bool),
   (Option(Css.Color), Css.Color, Edges, Float, Edges, Edges)
 )
   (col, fs, lh, b?) = c_grp
-  (it?, un?, mo?, ta) = t_grp
+  (it?, un?, mo?, ta, ffam) = t_grp
   (tt, _wsp?, wsn?, vh?) = m_grp
   case tag
     "p": (DisplayBlock, c_grp, t_grp, m_grp, ua_box_p)
-    "a": (DisplayInline, (ua_col_link, fs, lh, b?), (it?, true, mo?, ta), m_grp, default_ua_box)
+    "a": (
+      DisplayInline,
+      (ua_col_link, fs, lh, b?),
+      (it?, true, mo?, ta, ffam),
+      m_grp,
+      default_ua_box
+    )
     "li": (DisplayListItem, c_grp, t_grp, m_grp, ua_box_li)
     "ul" | "ol": (DisplayBlock, c_grp, t_grp, m_grp, ua_box_list)
     "strong" | "b": (DisplayInline, (col, fs, lh, true), t_grp, m_grp, default_ua_box)
-    "em" | "i": (DisplayInline, c_grp, (true, un?, mo?, ta), m_grp, default_ua_box)
+    "em" | "i": (DisplayInline, c_grp, (true, un?, mo?, ta, ffam), m_grp, default_ua_box)
     "td": (DisplayTableCell, c_grp, t_grp, m_grp, ua_box_td)
     "th": (DisplayTableCell, (col, fs, lh, true), t_grp, m_grp, ua_box_td)
     "tr": (DisplayTableRow, c_grp, t_grp, m_grp, default_ua_box)
@@ -3159,9 +3221,9 @@ fn make_ua_styled_parts(
     "h2": (DisplayBlock, (col, 24.0, lh, true), t_grp, m_grp, ua_box_h2)
     "h3": (DisplayBlock, (col, 19.0, lh, true), t_grp, m_grp, ua_box_h3)
     "h4" | "h5" | "h6": (DisplayBlock, (col, 16.0, lh, true), t_grp, m_grp, ua_box_h4)
-    "code": (DisplayInline, c_grp, (it?, un?, true, ta), m_grp, ua_box_code)
-    "pre": (DisplayBlock, c_grp, (it?, un?, true, ta), (tt, true, wsn?, vh?), ua_box_pre)
-    "kbd" | "samp" | "tt": (DisplayInline, c_grp, (it?, un?, true, ta), m_grp, default_ua_box)
+    "code": (DisplayInline, c_grp, (it?, un?, true, ta, ffam), m_grp, ua_box_code)
+    "pre": (DisplayBlock, c_grp, (it?, un?, true, ta, ffam), (tt, true, wsn?, vh?), ua_box_pre)
+    "kbd" | "samp" | "tt": (DisplayInline, c_grp, (it?, un?, true, ta, ffam), m_grp, default_ua_box)
     "button" | "input" | "textarea" | "select": (
       DisplayInlineBlock,
       (col, 14.0, lh, b?),
@@ -3172,7 +3234,7 @@ fn make_ua_styled_parts(
     "body": (DisplayBlock, (ua_col_body, 16.0, 1.45, b?), t_grp, m_grp, ua_box_body)
     "blockquote": (DisplayBlock, (ua_col_bq_fg, fs, lh, b?), t_grp, m_grp, ua_box_bq)
     "hr": (DisplayBlock, c_grp, t_grp, m_grp, ua_box_hr)
-    "center": (DisplayBlock, c_grp, (it?, un?, mo?, AlignTextCenter), m_grp, default_ua_box)
+    "center": (DisplayBlock, c_grp, (it?, un?, mo?, AlignTextCenter, ffam), m_grp, default_ua_box)
     "summary": (DisplayBlock, (col, fs, lh, true), t_grp, m_grp, default_ua_box)
     _: (DisplayInline, c_grp, t_grp, m_grp, default_ua_box)
   end
@@ -3181,7 +3243,7 @@ end
 fn make_ua_style(
   inh: (
     (Css.Color, Float, Float, Bool),
-    (Bool, Bool, Bool, TextAlign),
+    (Bool, Bool, Bool, TextAlign, Text),
     (TextTransform, Bool, Bool, Bool),
     Map(Text, Text)
   ),
@@ -4403,12 +4465,14 @@ fn collect_bg_image_urls(tree: StyleTree) : List(Text)
         min_height: _,
         max_height: _,
         overflow_hidden?: _,
+        overflow_scroll?: _,
         font_size: _,
         line_height: _,
         bold?: _,
         italic?: _,
         underline?: _,
         monospace?: _,
+        font_family: _,
         text_align: _,
         box_sizing: _,
         flex_dir: _,
@@ -4592,6 +4656,16 @@ test "cascade parses float, clear, text-transform, white-space nowrap, text-over
   assert style_of(st_tree, sp_txt).opacity == 0.5
 end
 
+## Returns `true` if any non-`display: none` node in `tree` uses `position: sticky`.
+fn has_sticky?(tree: StyleTree) : Bool
+  for st in tree.styles
+    if st.display != DisplayNone and st.position == Css.PosSticky
+      return true
+    end
+  end
+  false
+end
+
 test "cascade resolves background linear-gradient, background-image url(), collect_bg_image_urls, and <details>/<summary>"
   d0 = Dom.empty()
   (d1, html_id) = Dom.add_element(d0, d0.root, "html", [])
@@ -4622,4 +4696,26 @@ test "cascade resolves background linear-gradient, background-image url(), colle
   assert style_of(st_tree, det_id).display == DisplayBlock
   sum_st = style_of(st_tree, sum_id)
   assert sum_st.display == DisplayBlock and sum_st.bold?
+end
+
+test "cascade resolves custom font_family inheritance, overflow_scroll?, and has_sticky?"
+  d0 = Dom.empty()
+  (d1, html_id) = Dom.add_element(d0, d0.root, "html", [])
+  (d2, body_id) = Dom.add_element(d1, html_id, "body", [])
+  (d3, hd_id) = Dom.add_element(d2, body_id, "div", [("id", "hdr")])
+  (d4, txt_id) = Dom.add_text(d3, hd_id, "Sticky Header")
+  (d5, box_id) = Dom.add_element(d4, body_id, "div", [("id", "box")])
+  _ = html_id
+  sh = Css.parse_stylesheet(
+    """
+    #hdr { position: sticky; top: 12px; font-family: "Web Sans", sans-serif; }
+    #box { overflow: auto; }
+    """
+  )
+  st = compute_styles(d5, [sh])
+  assert has_sticky?(st)
+  assert style_of(st, hd_id).position == Css.PosSticky
+  assert style_of(st, txt_id).font_family == "Web Sans"
+  assert style_of(st, box_id).overflow_scroll?
+  assert style_of(st, box_id).overflow_hidden?
 end

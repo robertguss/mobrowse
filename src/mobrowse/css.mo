@@ -18,6 +18,7 @@ SimpleSelector(..),
 Combinator(..),
 ComplexSelector(..),
 Rule(..),
+FontFaceRule(..),
 Stylesheet(..),
 rgb,
 rgba,
@@ -27,6 +28,7 @@ parse_length,
 parse_box_shadow,
 parse_linear_gradient,
 parse_css_url,
+parse_font_faces,
 compact_stylesheet,
 parse_calc,
 eval_calc,
@@ -108,6 +110,7 @@ enum Position
   PosRelative
   PosAbsolute
   PosFixed
+  PosSticky
 end
 
 ## Min or max bound inside CSS `minmax(min, max)`.
@@ -185,6 +188,15 @@ end
 struct Rule
   selectors: List(ComplexSelector)
   declarations: List(Declaration)
+end
+
+## Extracted `@font-face` rule specifying a downloadable or inline webfont.
+struct FontFaceRule
+  family: Text
+  src_url: Text
+  format: Text
+  bold?: Bool
+  italic?: Bool
 end
 
 ## Parsed CSS stylesheet.
@@ -1036,7 +1048,8 @@ end
 fn parse_position(raw: Text) : Option(Position)
   case raw.trim.ascii_lowercase
     "static": Some(PosStatic)
-    "relative" | "sticky": Some(PosRelative)
+    "relative": Some(PosRelative)
+    "sticky": Some(PosSticky)
     "absolute": Some(PosAbsolute)
     "fixed": Some(PosFixed)
     _: None
@@ -3210,6 +3223,140 @@ fn compact_stylesheet(raw_css: Text, viewport_w: Float) : Text
   compact_rules_range(bs, 0, bs.size, []).join("")
 end
 
+fn unquote_font_family_token(raw: Text) : Text
+  t = raw.trim
+  if (t.starts_with?("\"") and t.ends_with?("\"")) or (t.starts_with?("'") and t.ends_with?("'"))
+    bs = t.bytes
+    return (bs.slice(1, bs.size - 1).decode_utf8 or t).trim
+  end
+  t
+end
+
+fn parse_font_format_hint(part: Text) : Text
+  low = part.ascii_lowercase
+  return "woff" if low.contains?("format(\"woff\")") or
+    low.contains?("format('woff')") or
+    low.contains?("format(woff)")
+  return "woff2" if low.contains?("format(\"woff2\")") or
+    low.contains?("format('woff2')") or
+    low.contains?("format(woff2)")
+  return "truetype" if low.contains?("format(\"truetype\")") or
+    low.contains?("format('truetype')") or
+    low.contains?("format(truetype)")
+  return "opentype" if low.contains?("format(\"opentype\")") or
+    low.contains?("format('opentype')") or
+    low.contains?("format(opentype)")
+  ""
+end
+
+fn parse_font_src_best(val: Text) : (Text, Text)
+  var fallback_url = ""
+  var fallback_fmt = ""
+  for part in split_comma_top_level(val)
+    var url_opt = None
+    for tok in split_ws_top_level(part)
+      if tok.trim.ascii_lowercase.starts_with?("url(")
+        url_opt = parse_css_url(tok)
+        break if url_opt is Some(_)
+      end
+    end
+    if url_opt is Some(u)
+      trimmed = u.trim
+      continue if trimmed.empty?
+      fmt = parse_font_format_hint(part)
+      low_u = trimmed.ascii_lowercase
+      is_woff2? = fmt == "woff2" or
+        low_u.ends_with?(".woff2") or
+        low_u.starts_with?("data:font/woff2")
+      if not is_woff2?
+        return (trimmed, fmt)
+      end
+      if fallback_url.empty?
+        fallback_url = trimmed
+        fallback_fmt = fmt
+      end
+    end
+  end
+  (fallback_url, fallback_fmt)
+end
+
+fn parse_font_face_block(body: Text) : Option(FontFaceRule)
+  var fam = ""
+  var url = ""
+  var fmt = ""
+  var bold? = false
+  var italic? = false
+  for d in parse_declarations(body)
+    case d.property.ascii_lowercase
+      "font-family":
+        first = split_comma_top_level(d.value).first or ""
+        fam = unquote_font_family_token(first)
+      "src":
+        (u_src, f_src) = parse_font_src_best(d.value)
+        url = u_src
+        fmt = f_src
+      "font-weight":
+        low = d.value.trim.ascii_lowercase
+        if low == "bold" or (parse_float_lenient(low) or 400.0) >= 600.0
+          bold? = true
+        end
+      "font-style":
+        low = d.value.trim.ascii_lowercase
+        if low == "italic" or low == "oblique"
+          italic? = true
+        end
+      _: Unit
+    end
+  end
+  return None if fam.empty? or url.empty?
+  Some(FontFaceRule(family: fam, src_url: url, format: fmt, bold?: bold?, italic?: italic?))
+end
+
+fn parse_font_faces_range(bs: Bytes, from: Int, to: Int, acc: List(FontFaceRule)) : List(
+  FontFaceRule
+)
+  var out = acc
+  var i = from
+  while i < to
+    start = i
+    while i < to and (bs.get(i) or 0).to_int != 123
+      if (bs.get(i) or 0).to_int == 59
+        i += 1
+        break
+      end
+      i += 1
+    end
+    break if i >= to
+    if (bs.get(i) or 0).to_int != 123
+      continue
+    end
+    prelude = slice_text(bs, start, i).trim
+    close_idx = find_matching_brace(bs, i, to)
+    body_start = i + 1
+    body_end = close_idx
+    i = if close_idx < to: close_idx + 1 else: to
+    low_p = prelude.ascii_lowercase
+    if low_p.starts_with?("@font-face")
+      if parse_font_face_block(slice_text(bs, body_start, body_end)) is Some(rule)
+        out = out.append(rule)
+      end
+    else if low_p.starts_with?("@media") or
+      low_p.starts_with?("@layer") or
+      low_p.starts_with?("@supports")
+      out = parse_font_faces_range(bs, body_start, body_end, out)
+    end
+  end
+  out
+end
+
+## Extracts `@font-face` rules from a raw CSS stylesheet (prefers non-WOFF2 sources when available).
+fn parse_font_faces(raw_css: Text) : List(FontFaceRule)
+  return [] if not raw_css.contains?("@font-face") and not raw_css.contains?("@FONT-FACE")
+  clean = strip_comments(raw_css)
+  bs = clean.bytes
+  parse_font_faces_range(bs, 0, bs.size, [])
+end
+
 ## Parses a CSS stylesheet for a default `1280px` desktop viewport.
 fn parse_stylesheet(css: Text) : Stylesheet
   parse_stylesheet_for_width(css, 1280.0)
@@ -3406,4 +3553,21 @@ test "CSS parses linear-gradient, url(), and compacts stylesheets safely"
   # Compacted stylesheet parses cleanly across both desktop and mobile viewports
   assert parse_stylesheet_for_width(compacted, 1100.0).rules.size == 2
   assert parse_stylesheet_for_width(compacted, 390.0).rules.size == 3
+
+  assert parse_position("sticky") == Some(PosSticky)
+  ff_css = """
+    @font-face {
+      font-family: "Web Sans";
+      src: url('/fonts/sans.woff2') format('woff2'), url('/fonts/sans.woff') format('woff');
+      font-weight: 700;
+      font-style: italic;
+    }
+    """
+  faces = parse_font_faces(ff_css)
+  assert faces.size == 1
+  f0 = faces.get(0) or stop "font face"
+  assert f0.family == "Web Sans"
+  assert f0.src_url == "/fonts/sans.woff"
+  assert f0.format == "woff"
+  assert f0.bold? and f0.italic?
 end

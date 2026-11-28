@@ -119,12 +119,14 @@ fn unpack_style(st: Style.ComputedStyle) : (
       min_height: min_h,
       max_height: max_h,
       overflow_hidden?: ov_hid?,
+      overflow_scroll?: _,
       font_size: fs,
       line_height: lh,
       bold?: b?,
       italic?: _,
       underline?: _,
       monospace?: mo?,
+      font_family: _,
       text_align: ta,
       box_sizing: bs,
       flex_dir: f_dir,
@@ -2623,7 +2625,7 @@ fn layout_node_inner(
     (disp, pos, bs, _),
     (mar, pad, brd, mla?, mra?),
     ((_, h_len), _, (min_h, max_h), (top_l, right_l, bottom_l, left_l)),
-    ((fs, lh, _, _), _, _),
+    ((fs, lh, _, _), _, (ov_hid?, _)),
     (_, (bc_opt, _)),
     _
   ) =
@@ -2753,11 +2755,8 @@ fn layout_node_inner(
   v_chrome = pad.top + pad.bottom + brd.top + brd.bottom
   var final_h = case resolve_length(h_len, vh, fs)
     Some(eh):
-      if bs == Style.BorderBox
-        max_f(eh - v_chrome, intrinsic_h)
-      else
-        max_f(eh, intrinsic_h)
-      end
+      eh_c = if bs == Style.BorderBox: max_f(eh - v_chrome, 0.0) else: max_f(eh, 0.0)
+      if ov_hid?: eh_c else: max_f(eh_c, intrinsic_h)
     None: intrinsic_h
   end
   if min_h is Some(min_len)
@@ -4504,12 +4503,14 @@ fn visible?(doc: Dom.Document, styles: Style.StyleTree, tree: LayoutTree, node_i
         min_height: _,
         max_height: _,
         overflow_hidden?: _,
+        overflow_scroll?: _,
         font_size: _,
         line_height: _,
         bold?: _,
         italic?: _,
         underline?: _,
         monospace?: _,
+        font_family: _,
         text_align: _,
         box_sizing: _,
         flex_dir: _,

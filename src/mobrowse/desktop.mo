@@ -22,6 +22,14 @@ editor_handle_text_input,
 editor_handle_text_input_mode,
 CaretGeometry(..),
 editor_caret_geometry,
+editor_index_from_point,
+editor_word_bounds_at,
+editor_select_word_at,
+editor_scroll_offsets,
+editor_scroll_for_hit,
+editor_click_index_in_hit,
+EditorPaintOpts(..),
+default_editor_paint_opts,
 SelectPopup(..),
 open_select_popup,
 render_select_popup,
@@ -30,13 +38,17 @@ paint_color,
 calibrate_window_metrics,
 paint_to_display_cmds,
 paint_to_display_cmds_with_window,
+paint_to_display_cmds_ex,
 hit_test,
 cursor_for_hit,
 DesktopAppSpec(..),
 default_app_spec,
+DesktopAppOptions(..),
+default_app_options,
 AppEvent(..),
 DesktopAction(..),
 run_html_app,
+run_html_app_with_options,
 run_arvo_app
 use Display
 use Mobrowse.Arvo
@@ -471,6 +483,109 @@ fn editor_caret_geometry(
   CaretGeometry(line: line_idx, col: col, x: cx, y: cy)
 end
 
+fn editor_word_char?(ch: Text) : Bool
+  return false if ch.empty?
+  return true if ch.byte_count > 1
+  b = ((ch.bytes).get(0) or 0).to_int
+  (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
+end
+
+fn editor_ws_char?(ch: Text) : Bool
+  ch == " " or ch == "\t" or ch == "\n"
+end
+
+## Returns `[lo, hi)` UTF-8 character bounds of the word, whitespace run, or punctuation token at `index`.
+fn editor_word_bounds_at(text: Text, index: Int) : (Int, Int)
+  normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+  chars = utf8_char_slices(normalized)
+  return (0, 0) if chars.empty?
+  pos = clamp_i(index, 0, chars.size - 1)
+  ch = chars.get(pos) or ""
+  var lo = pos
+  var hi = pos + 1
+  if editor_word_char?(ch)
+    while lo > 0 and editor_word_char?(chars.get(lo - 1) or "")
+      lo -= 1
+    end
+    while hi < chars.size and editor_word_char?(chars.get(hi) or "")
+      hi += 1
+    end
+  else if editor_ws_char?(ch)
+    while lo > 0 and editor_ws_char?(chars.get(lo - 1) or "")
+      lo -= 1
+    end
+    while hi < chars.size and editor_ws_char?(chars.get(hi) or "")
+      hi += 1
+    end
+  end
+  (lo, hi)
+end
+
+## Selects the entire word around character `index` (used on double-click).
+fn editor_select_word_at(ed: TextInputEditor, index: Int) : TextInputEditor
+  (lo, hi) = editor_word_bounds_at(ed.text, index)
+  TextInputEditor(text: ed.text, cursor: hi, anchor: lo)
+end
+
+## Maps local `(local_x, local_y)` relative to text origin to the nearest UTF-8 character index.
+fn editor_index_from_point(
+  win_opt: Option(Display.Window),
+  text: Text,
+  local_x: Float,
+  local_y: Float,
+  font_size: Float,
+  monospace?: Bool,
+  multiline?: Bool
+) : Int
+  normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+  chars = utf8_char_slices(normalized)
+  bounds = editor_line_bounds(chars)
+  return 0 if bounds.empty?
+  line_h = max_f(font_size * 1.35, 1.0)
+  var li = 0
+  if multiline?
+    var acc_y = line_h
+    while acc_y <= local_y and li + 1 < bounds.size
+      acc_y += line_h
+      li += 1
+    end
+  end
+  (ls, le) = bounds.get(li) or (0, chars.size)
+  return ls if local_x <= 0.0 or ls >= le
+  len = le - ls
+  var prev_w = 0.0
+  var col = 1
+  while col <= len
+    seg = join_char_range(chars, ls, ls + col)
+    w = measure_text_width(win_opt, seg, font_size, monospace?)
+    mid = (prev_w + w) * 0.5
+    return ls + col - 1 if local_x < mid
+    prev_w = w
+    col += 1
+  end
+  le
+end
+
+## Computes horizontal and vertical scroll-into-view offsets `(scroll_x, scroll_y)` keeping the caret visible.
+fn editor_scroll_offsets(
+  win_opt: Option(Display.Window),
+  text: Text,
+  cursor: Int,
+  font_size: Float,
+  monospace?: Bool,
+  multiline?: Bool,
+  box_w: Float,
+  box_h: Float
+) : (Float, Float)
+  cg = editor_caret_geometry(win_opt, text, cursor, font_size, monospace?)
+  vis_w = max_f(box_w - 16.0, 20.0)
+  sx = if cg.x > vis_w: cg.x - vis_w + 8.0 else: 0.0
+  line_h = max_f(font_size * 1.35, 12.0)
+  vis_h = max_f(box_h - 12.0, line_h)
+  sy = if multiline? and cg.y + line_h > vis_h: cg.y + line_h - vis_h else: 0.0
+  (sx, sy)
+end
+
 ## Converts a CSS color string via `Css.parse_color` into `Display.Color`.
 fn paint_color(raw: Text) : Option(Display.Color)
   case Css.parse_color(raw)
@@ -718,6 +833,17 @@ fn find_input_draw_origin(dl: Paint.DisplayList, hr: Paint.HitRegion, itype: Tex
         italic?: _,
         monospace?: mo?,
         underline?: _
+      ) | Paint.DrawTextFont(
+        x: tx,
+        y: ty,
+        text: txt,
+        font_family: _,
+        color: _,
+        font_size: fs,
+        bold?: _,
+        italic?: _,
+        monospace?: mo?,
+        underline?: _
       ):
         if txt != "▾" and
           tx >= hr.x + 1.0 and
@@ -765,6 +891,18 @@ fn find_input_draw_origin(dl: Paint.DisplayList, hr: Paint.HitRegion, itype: Tex
   (8.0, 6.0, 14.0, false)
 end
 
+## Painting options for focused text inputs (blinking caret + inner scroll offsets).
+struct EditorPaintOpts
+  caret_visible?: Bool
+  scroll_x: Float
+  scroll_y: Float
+end
+
+## Default editor painting options (`caret_visible? = true`, `(scroll_x, scroll_y) = (0.0, 0.0)`).
+fn default_editor_paint_opts() : EditorPaintOpts
+  EditorPaintOpts(caret_visible?: true, scroll_x: 0.0, scroll_y: 0.0)
+end
+
 fn append_editor_overlay(
   win_opt: Option(Display.Window),
   dl: Paint.DisplayList,
@@ -773,7 +911,8 @@ fn append_editor_overlay(
   fx: Float,
   fy: Float,
   ed: TextInputEditor,
-  itype: Text
+  itype: Text,
+  ed_opts: EditorPaintOpts
 ) : List(Display.DrawCmd)
   (off_x, off_y, font_sz, mono?) = find_input_draw_origin(dl, hr, itype, ed.text)
   masked = if itype == "password" and not ed.text.empty?
@@ -784,8 +923,8 @@ fn append_editor_overlay(
   chars = utf8_char_slices(masked)
   (sel_lo, sel_hi) = selection_bounds(ed, chars.size)
   line_h = font_sz * 1.35
-  origin_x = fx + off_x
-  origin_y = fy + off_y
+  origin_x = fx + off_x - ed_opts.scroll_x
+  origin_y = fy + off_y - ed_opts.scroll_y
   var cmds = cmds_in.append(
     Display.PushClip(
       x: fx + 1.0,
@@ -795,6 +934,38 @@ fn append_editor_overlay(
       radius: 2.0
     )
   )
+  if (ed_opts.scroll_x > 0.0 or ed_opts.scroll_y > 0.0) and not masked.empty?
+    cmds = cmds.append(
+      Display.FillRect(
+        x: fx + 2.0,
+        y: fy + 2.0,
+        w: max_f(hr.w - 4.0, 1.0),
+        h: max_f(hr.h - 4.0, 1.0),
+        color: Display.hex(0xFFFFFF),
+        radius: 2.0
+      )
+    )
+    var ln_idx = 0
+    for (ls, le) in editor_line_bounds(chars)
+      ln_txt = join_char_range(chars, ls, le)
+      if not ln_txt.empty?
+        cmds = cmds.append(
+          Display.DrawText(
+            x: origin_x,
+            y: origin_y + ln_idx.to_float * line_h,
+            text: ln_txt,
+            color: Display.hex(0x0F172A),
+            font_size: font_sz,
+            bold?: false,
+            italic?: false,
+            monospace?: mono?,
+            underline?: false
+          )
+        )
+      end
+      ln_idx += 1
+    end
+  end
   if sel_lo < sel_hi
     bounds = editor_line_bounds(chars)
     var li = 0
@@ -822,20 +993,22 @@ fn append_editor_overlay(
       li += 1
     end
   end
-  cg = editor_caret_geometry(win_opt, masked, ed.cursor, font_sz, mono?)
-  caret_x = clamp_f(origin_x + cg.x, fx + 4.0, fx + max_f(hr.w - 3.0, 4.0))
-  caret_y1 = origin_y + cg.y - 1.0
-  caret_y2 = caret_y1 + max_f(font_sz * 1.25, 14.0)
-  cmds = cmds.append(
-    Display.DrawLine(
-      x1: caret_x,
-      y1: caret_y1,
-      x2: caret_x,
-      y2: caret_y2,
-      color: Display.hex(0x1E293B),
-      line_width: 1.5
+  if ed_opts.caret_visible?
+    cg = editor_caret_geometry(win_opt, masked, ed.cursor, font_sz, mono?)
+    caret_x = clamp_f(origin_x + cg.x, fx + 4.0, fx + max_f(hr.w - 3.0, 4.0))
+    caret_y1 = origin_y + cg.y - 1.0
+    caret_y2 = caret_y1 + max_f(font_sz * 1.25, 14.0)
+    cmds = cmds.append(
+      Display.DrawLine(
+        x1: caret_x,
+        y1: caret_y1,
+        x2: caret_x,
+        y2: caret_y2,
+        color: Display.hex(0x1E293B),
+        line_width: 1.5
+      )
     )
-  )
+  end
   cmds.append(Display.PopClip)
 end
 
@@ -849,7 +1022,8 @@ fn paint_to_display_cmds_inner(
   clip_h: Float,
   cache: ImageCache,
   focus_node: Option(Int),
-  active_editor: Option(TextInputEditor)
+  active_editor: Option(TextInputEditor),
+  ed_opts: EditorPaintOpts
 ) : (List(Display.DrawCmd), ImageCache)
   dx = offset_x
   dy = offset_y - scroll_y
@@ -923,6 +1097,35 @@ fn paint_to_display_cmds_inner(
               x: x + dx,
               y: y + dy,
               text: txt,
+              color: c,
+              font_size: fs,
+              bold?: b?,
+              italic?: it?,
+              monospace?: mo?,
+              underline?: ul?
+            )
+          )
+        end
+      Paint.DrawTextFont(
+        x: x,
+        y: y,
+        text: txt,
+        font_family: ff,
+        color: col,
+        font_size: fs,
+        bold?: b?,
+        italic?: it?,
+        monospace?: mo?,
+        underline?: ul?
+      ):
+        c = paint_color(col) or Display.hex(0x0F172A)
+        if c.a > 0 and not txt.empty?
+          cmds = cmds.append(
+            Display.DrawTextFont(
+              x: x + dx,
+              y: y + dy,
+              text: txt,
+              font_family: ff,
               color: c,
               font_size: fs,
               bold?: b?,
@@ -1098,7 +1301,7 @@ fn paint_to_display_cmds_inner(
         itype != "select" and
         itype != "checkbox" and
         itype != "radio"
-        cmds = append_editor_overlay(win_opt, dl, cmds, hr, fx, fy, ed, itype)
+        cmds = append_editor_overlay(win_opt, dl, cmds, hr, fx, fy, ed, itype, ed_opts)
       end
       break
     end
@@ -1130,7 +1333,8 @@ fn paint_to_display_cmds(
     clip_h,
     cache,
     focus_node,
-    active_editor
+    active_editor,
+    default_editor_paint_opts()
   )
 end
 
@@ -1157,7 +1361,37 @@ fn paint_to_display_cmds_with_window(
     clip_h,
     cache,
     focus_node,
-    active_editor
+    active_editor,
+    default_editor_paint_opts()
+  )
+end
+
+## Translates `dl` into clipped `Display.DrawCmd`s with custom editor blink and scroll offsets.
+fn paint_to_display_cmds_ex(
+  win_opt: Option(Display.Window),
+  dl: Paint.DisplayList,
+  offset_x: Float,
+  offset_y: Float,
+  scroll_y: Float,
+  clip_w: Float,
+  clip_h: Float,
+  cache: ImageCache,
+  focus_node: Option(Int),
+  active_editor: Option(TextInputEditor),
+  ed_opts: EditorPaintOpts
+) : (List(Display.DrawCmd), ImageCache)
+  paint_to_display_cmds_inner(
+    win_opt,
+    dl,
+    offset_x,
+    offset_y,
+    scroll_y,
+    clip_w,
+    clip_h,
+    cache,
+    focus_node,
+    active_editor,
+    ed_opts
   )
 end
 
@@ -1214,6 +1448,18 @@ fn default_app_spec(title: Text, width: Int, height: Int) : DesktopAppSpec
   )
 end
 
+## Optional runtime extensions for `run_html_app_with_options`.
+struct DesktopAppOptions
+  menus: List(Display.Menu)
+  tick_interval_ms: Int
+  custom_fonts: List(Bytes)
+end
+
+## Default empty options matching legacy `run_html_app` behavior.
+fn default_app_options() : DesktopAppOptions
+  DesktopAppOptions(menus: [], tick_interval_ms: 0, custom_fonts: [])
+end
+
 ## Semantic UI event dispatched by `run_html_app` from rendered HTML interactions.
 enum AppEvent
   AppLinkClicked(href: Text)
@@ -1224,6 +1470,8 @@ enum AppEvent
   AppKeyPressed(key: Text, modifiers: Display.Modifiers)
   AppFileDropped(path: Text)
   AppResized(width: Int, height: Int)
+  AppMenuTriggered(id: Text)
+  AppTick(tick: Int)
 end
 
 ## Action returned by an app's `on_event` handler inside `run_html_app`.
@@ -1559,6 +1807,20 @@ struct HtmlAppRuntime(S)
   focus_node: Option(Int)
   active_editor: Option(TextInputEditor)
   select_popup: Option(SelectPopup)
+  menus: List(Display.Menu)
+  open_menu_idx: Option(Int)
+  dragging_editor?: Bool
+  drag_hit: Option(Paint.HitRegion)
+  last_click_node: Option(Int)
+  last_click_x: Float
+  last_click_y: Float
+  last_mx: Float
+  last_my: Float
+  click_ticks_ago: Int
+  caret_tick: Int
+  tick_interval_ms: Int
+  tick_accum_ms: Int
+  app_tick: Int
   cache: ImageCache
   last_cursor: Display.Cursor
   running?: Bool
@@ -1566,10 +1828,234 @@ struct HtmlAppRuntime(S)
   exit_code: Int
 end
 
+fn rt_menu_bar_h(rt: HtmlAppRuntime(S)) : Float
+  if rt.menus.empty?: 0.0 else: 26.0
+end
+
+fn rt_page_vh(rt: HtmlAppRuntime(S)) : Float
+  max_f(rt.vh - rt_menu_bar_h(rt), 1.0)
+end
+
+fn menu_header_rects(win: Display.Window, menus: List(Display.Menu)) : List((Int, Float, Float))
+  var x = 8.0
+  var i = 0
+  var out = []
+  for m in menus
+    tw = (Display.measure_text(win, m.label, 12.5, false, false, false)).width
+    w = max_f(tw + 18.0, 44.0)
+    out = out.append((i, x, w))
+    x += w + 4.0
+    i += 1
+  end
+  out
+end
+
+fn menu_dropdown_rect(win: Display.Window, menus: List(Display.Menu), idx: Int, vw: Float) : Option(
+  (Float, Float, Float, Float)
+)
+  m = case menus.get(idx)
+    Some(x): x
+    None: return None
+  end
+  rects = menu_header_rects(win, menus)
+  hx = case rects.get(idx)
+    Some((_, rx, _)): rx
+    None: 8.0
+  end
+  var max_w = 180.0
+  var total_h = 8.0
+  for item in m.items
+    if item.separator?
+      total_h += 9.0
+    else
+      label_w = (Display.measure_text(win, item.label, 12.5, false, false, false)).width
+      sc_w = if item.shortcut.empty?
+        0.0
+      else
+        (Display.measure_text(win, item.shortcut, 11.5, false, false, false)).width + 20.0
+      end
+      max_w = max_f(max_w, label_w + sc_w + 32.0)
+      total_h += 24.0
+    end
+  end
+  dx = clamp_f(hx, 4.0, max_f(vw - max_w - 4.0, 4.0))
+  Some((dx, 26.0, max_w, total_h))
+end
+
+fn render_menu_bar_cmds(
+  win: Display.Window,
+  menus: List(Display.Menu),
+  open_idx: Option(Int),
+  vw: Float
+) : List(Display.DrawCmd)
+  return [] if menus.empty?
+  var cmds = [
+    Display.FillRect(x: 0.0, y: 0.0, w: vw, h: 26.0, color: Display.hex(0xF8FAFC), radius: 0.0),
+    Display.DrawLine(
+      x1: 0.0,
+      y1: 25.5,
+      x2: vw,
+      y2: 25.5,
+      color: Display.hex(0xE2E8F0),
+      line_width: 1.0
+    )
+  ]
+  rects = menu_header_rects(win, menus)
+  for (i, hx, hw) in rects
+    if menus.get(i) is Some(m)
+      active? = open_idx == Some(i)
+      if active?
+        cmds = cmds.append(
+          Display.FillRect(x: hx, y: 3.0, w: hw, h: 20.0, color: Display.hex(0xE2E8F0), radius: 4.0)
+        )
+      end
+      cmds = cmds.append(
+        Display.DrawText(
+          x: hx + 9.0,
+          y: 6.0,
+          text: m.label,
+          color: Display.hex(0x0F172A),
+          font_size: 12.5,
+          bold?: active?,
+          italic?: false,
+          monospace?: false,
+          underline?: false
+        )
+      )
+    end
+  end
+  if open_idx is Some(oidx) and menus.get(oidx) is Some(m)
+    if menu_dropdown_rect(win, menus, oidx, vw) is Some((dx, dy, dw, dh))
+      cmds = cmds.append(
+        Display.BoxShadow(
+          x: dx,
+          y: dy,
+          w: dw,
+          h: dh,
+          radius: 6.0,
+          dx: 0.0,
+          dy: 3.0,
+          blur: 8.0,
+          color: Display.rgba(15, 23, 42, 48)
+        )
+      ).append(
+        Display.FillRect(x: dx, y: dy, w: dw, h: dh, color: Display.hex(0xFFFFFF), radius: 6.0)
+      ).append(
+        Display.StrokeRect(
+          x: dx,
+          y: dy,
+          w: dw,
+          h: dh,
+          color: Display.hex(0xCBD5E1),
+          line_width: 1.0,
+          radius: 6.0
+        )
+      )
+      var iy = dy + 4.0
+      for item in m.items
+        if item.separator?
+          cmds = cmds.append(
+            Display.DrawLine(
+              x1: dx + 8.0,
+              y1: iy + 4.0,
+              x2: dx + dw - 8.0,
+              y2: iy + 4.0,
+              color: Display.hex(0xE2E8F0),
+              line_width: 1.0
+            )
+          )
+          iy += 9.0
+        else
+          col = if item.enabled?: Display.hex(0x0F172A) else: Display.hex(0x94A3B8)
+          cmds = cmds.append(
+            Display.DrawText(
+              x: dx + 10.0,
+              y: iy + 4.0,
+              text: item.label,
+              color: col,
+              font_size: 12.5,
+              bold?: false,
+              italic?: false,
+              monospace?: false,
+              underline?: false
+            )
+          )
+          if not item.shortcut.empty?
+            sw = (Display.measure_text(win, item.shortcut, 11.5, false, false, false)).width
+            cmds = cmds.append(
+              Display.DrawText(
+                x: max_f(dx + dw - sw - 10.0, dx + 12.0),
+                y: iy + 5.0,
+                text: item.shortcut,
+                color: Display.hex(0x64748B),
+                font_size: 11.5,
+                bold?: false,
+                italic?: false,
+                monospace?: false,
+                underline?: false
+              )
+            )
+          end
+          iy += 24.0
+        end
+      end
+    end
+  end
+  cmds
+end
+
+enum MenuBarClick
+  MenuClickHeader(index: Int)
+  MenuClickItem(id: Text)
+  MenuClickBackdrop
+end
+
+fn hit_test_menu_bar(
+  win: Display.Window,
+  menus: List(Display.Menu),
+  open_idx: Option(Int),
+  mx: Float,
+  my: Float,
+  vw: Float
+) : Option(MenuBarClick)
+  return None if menus.empty?
+  if open_idx is Some(oidx) and menus.get(oidx) is Some(m)
+    if menu_dropdown_rect(win, menus, oidx, vw) is Some((dx, dy, dw, dh))
+      if mx >= dx and mx <= dx + dw and my >= dy and my <= dy + dh
+        var iy = dy + 4.0
+        for item in m.items
+          if item.separator?
+            iy += 9.0
+          else
+            if my >= iy and my < iy + 24.0
+              if item.enabled? and not item.id.empty?
+                return Some(MenuClickItem(id: item.id))
+              else
+                return Some(MenuClickBackdrop)
+              end
+            end
+            iy += 24.0
+          end
+        end
+        return Some(MenuClickBackdrop)
+      end
+    end
+  end
+  if my >= 0.0 and my < 26.0
+    for (i, hx, hw) in menu_header_rects(win, menus)
+      if mx >= hx and mx <= hx + hw
+        return Some(MenuClickHeader(index: i))
+      end
+    end
+    return Some(MenuClickBackdrop)
+  end
+  None
+end
+
 fn rt_rerender(rt: HtmlAppRuntime(S)) : HtmlAppRuntime(S)
   var out = rt
   out.page_view = Session.render_with_doc_metrics(out.tab_st, out.cur_doc, out.text_scale)
-  out.scroll_y = clamp_scroll(out.scroll_y, out.page_view, out.vh)
+  out.scroll_y = clamp_scroll(out.scroll_y, out.page_view, rt_page_vh(out))
   out
 end
 
@@ -1624,9 +2110,99 @@ fn rt_commit_select(rt: HtmlAppRuntime(S), pid: Int, pname: Text, opt_val: Text)
   rt_apply_action(out, AppInputChanged(name: pname, value: opt_val), false, false)
 end
 
+## Computes `(scroll_x, scroll_y)` keeping the active caret inside a painted page input/textarea box.
+fn editor_scroll_for_hit(
+  win_opt: Option(Display.Window),
+  dl: Paint.DisplayList,
+  hr: Paint.HitRegion,
+  ed: TextInputEditor,
+  itype: Text
+) : (Float, Float)
+  (_, _, font_sz, mono?) = find_input_draw_origin(dl, hr, itype, ed.text)
+  masked = if itype == "password" and not ed.text.empty?
+    "•".repeat(clamp_i(utf8_char_slices(ed.text).size, 0, 24))
+  else
+    ed.text
+  end
+  editor_scroll_offsets(win_opt, masked, ed.cursor, font_sz, mono?, itype == "textarea", hr.w, hr.h)
+end
+
+## Maps window click coordinates `(mx, my)` inside viewport `(vp_x, vp_y)` to a character index in `hr`.
+fn editor_click_index_in_hit(
+  win_opt: Option(Display.Window),
+  dl: Paint.DisplayList,
+  hr: Paint.HitRegion,
+  ed: TextInputEditor,
+  itype: Text,
+  vp_x: Float,
+  vp_y: Float,
+  scroll_y: Float,
+  mx: Float,
+  my: Float
+) : Int
+  (off_x, off_y, font_sz, mono?) = find_input_draw_origin(dl, hr, itype, ed.text)
+  (esx, esy) = editor_scroll_for_hit(win_opt, dl, hr, ed, itype)
+  doc_x = mx - vp_x
+  doc_y = my - vp_y + scroll_y
+  lx = doc_x - (hr.x + off_x) + esx
+  ly = doc_y - (hr.y + off_y) + esy
+  masked = if itype == "password" and not ed.text.empty?
+    "•".repeat(clamp_i(utf8_char_slices(ed.text).size, 0, 24))
+  else
+    ed.text
+  end
+  editor_index_from_point(win_opt, masked, lx, ly, font_sz, mono?, itype == "textarea")
+end
+
+fn rt_editor_scroll(rt: HtmlAppRuntime(S), hr: Paint.HitRegion, ed: TextInputEditor, itype: Text) : (
+  Float,
+  Float
+)
+  editor_scroll_for_hit(Some(rt.win), rt.page_view.display_list, hr, ed, itype)
+end
+
+fn rt_editor_click_index(
+  rt: HtmlAppRuntime(S),
+  hr: Paint.HitRegion,
+  ed: TextInputEditor,
+  itype: Text,
+  mx: Float,
+  my: Float
+) : Int
+  editor_click_index_in_hit(
+    Some(rt.win),
+    rt.page_view.display_list,
+    hr,
+    ed,
+    itype,
+    0.0,
+    rt_menu_bar_h(rt),
+    rt.scroll_y,
+    mx,
+    my
+  )
+end
+
 fn rt_handle_mouse_move(rt: HtmlAppRuntime(S), mx: Float, my: Float) : HtmlAppRuntime(S)
   var out = rt
-  next_cur = if out.select_popup is Some(pop)
+  if out.dragging_editor? and
+    out.focus_node is Some(_) and
+    out.active_editor is Some(ed) and
+    out.drag_hit is Some(hr)
+    if hr.kind is Paint.HitInput(name: _, input_type: itype, value: _, placeholder: _)
+      idx = rt_editor_click_index(out, hr, ed, itype, mx, my)
+      if idx != ed.cursor
+        out.active_editor = Some(TextInputEditor(text: ed.text, cursor: idx, anchor: ed.anchor))
+        out.caret_tick = 0
+        out.dirty? = true
+      end
+      return out
+    end
+  end
+  menu_h = rt_menu_bar_h(out)
+  next_cur = if hit_test_menu_bar(out.win, out.menus, out.open_menu_idx, mx, my, out.vw) is Some(_)
+    Display.CursorPointer
+  else if out.select_popup is Some(pop)
     case hit_test_select_popup(pop, out.vw, out.vh, mx, my)
       Some((idx, _, _)):
         if pop.hover_index != Some(idx)
@@ -1638,8 +2214,10 @@ fn rt_handle_mouse_move(rt: HtmlAppRuntime(S), mx: Float, my: Float) : HtmlAppRu
         Display.CursorPointer
       None: Display.CursorDefault
     end
+  else if my >= menu_h
+    cursor_for_hit(hit_test(out.page_view.display_list, mx, my - menu_h, out.scroll_y))
   else
-    cursor_for_hit(hit_test(out.page_view.display_list, mx, my, out.scroll_y))
+    Display.CursorDefault
   end
   if next_cur != out.last_cursor
     out.last_cursor = next_cur
@@ -1653,6 +2231,30 @@ fn rt_handle_mouse_down(rt: HtmlAppRuntime(S), mx: Float, my: Float, btn: Displa
 )
   return rt if btn != Display.MouseLeft
   var out = rt
+  out.caret_tick = 0
+  if hit_test_menu_bar(out.win, out.menus, out.open_menu_idx, mx, my, out.vw) is Some(mclick)
+    return case mclick
+      MenuClickHeader(index: hi):
+        out.open_menu_idx = if out.open_menu_idx == Some(hi): None else: Some(hi)
+        out.select_popup = None
+        out.dirty? = true
+        out
+      MenuClickItem(id: mid):
+        out.open_menu_idx = None
+        out.select_popup = None
+        out.dirty? = true
+        rt_apply_action(out, AppMenuTriggered(id: mid), false, false)
+      MenuClickBackdrop:
+        out.open_menu_idx = None
+        out.dirty? = true
+        out
+    end
+  end
+  if out.open_menu_idx is Some(_)
+    out.open_menu_idx = None
+    out.dirty? = true
+  end
+  menu_h = rt_menu_bar_h(out)
   if out.select_popup is Some(pop)
     return case hit_test_select_popup(pop, out.vw, out.vh, mx, my)
       Some((_, opt_val, _)): rt_commit_select(out, pop.node_id, pop.name, opt_val)
@@ -1662,8 +2264,10 @@ fn rt_handle_mouse_down(rt: HtmlAppRuntime(S), mx: Float, my: Float, btn: Displa
         out
     end
   end
-  case hit_test(out.page_view.display_list, mx, my, out.scroll_y)
+  case hit_test(out.page_view.display_list, mx, my - menu_h, out.scroll_y)
     None:
+      out.dragging_editor? = false
+      out.drag_hit = None
       if out.focus_node is Some(_)
         out.focus_node = None
         out.active_editor = None
@@ -1675,6 +2279,7 @@ fn rt_handle_mouse_down(rt: HtmlAppRuntime(S), mx: Float, my: Float, btn: Displa
         Paint.HitLink(href: href):
           out.focus_node = None
           out.active_editor = None
+          out.dragging_editor? = false
           out.dirty? = true
           rt_apply_action(out, AppLinkClicked(href: href), true, true)
         Paint.HitButton(name: bname, value: bval):
@@ -1732,18 +2337,44 @@ fn rt_handle_mouse_down(rt: HtmlAppRuntime(S), mx: Float, my: Float, btn: Displa
           out.focus_node = Some(hr.node_id)
           if itype == "select"
             out.active_editor = None
+            out.dragging_editor? = false
+            out.drag_hit = None
             out.select_popup = open_select_popup(
               out.cur_doc,
               hr,
               out.tab_st.form_values,
               0.0,
-              0.0,
+              menu_h,
               out.scroll_y
             )
           else
             out.select_popup = None
             cur_v = out.tab_st.form_values.get("#{hr.node_id}") or iv
-            out.active_editor = Some(editor_from_text(cur_v))
+            base_ed = if out.focus_node == Some(hr.node_id) and
+              out.active_editor is Some(prev_ed) and
+              prev_ed.text == cur_v
+              prev_ed
+            else
+              editor_from_text(cur_v)
+            end
+            idx = rt_editor_click_index(out, hr, base_ed, itype, mx, my)
+            dx = mx - out.last_click_x
+            dy = my - out.last_click_y
+            dbl? = out.last_click_node == Some(hr.node_id) and
+              out.click_ticks_ago <= 18 and
+              dx * dx + dy * dy <= 36.0
+            next_ed = if dbl?
+              editor_select_word_at(base_ed, idx)
+            else
+              TextInputEditor(text: cur_v, cursor: idx, anchor: idx)
+            end
+            out.active_editor = Some(next_ed)
+            out.dragging_editor? = not dbl?
+            out.drag_hit = Some(hr)
+            out.last_click_node = Some(hr.node_id)
+            out.last_click_x = mx
+            out.last_click_y = my
+            out.click_ticks_ago = 0
           end
           out.dirty? = true
           out
@@ -1772,7 +2403,13 @@ fn rt_handle_text_input(rt: HtmlAppRuntime(S), raw_txt: Text) : HtmlAppRuntime(S
       hr_opt = hit_region_for_node(rt.page_view.display_list, fnid)
       ml? = is_multiline_hit(hr_opt)
       (next_ed, out) = editor_handle_text_input_mode(ed, raw_txt, ml?)
-      if out == EditorChanged: rt_commit_editor(rt, fnid, hr_opt, next_ed) else: rt
+      if out == EditorChanged
+        var nxt = rt
+        nxt.caret_tick = 0
+        rt_commit_editor(nxt, fnid, hr_opt, next_ed)
+      else
+        rt
+      end
     (_, _): rt
   end
 end
@@ -1884,6 +2521,8 @@ fn rt_handle_key_down(rt: HtmlAppRuntime(S), k: Text, mods: Display.Modifiers) :
     next_sy = clamp_scroll(out.scroll_y + step, out.page_view, out.vh)
     if next_sy != out.scroll_y
       out.scroll_y = next_sy
+      out.page_view = Session.repaint_for_scroll(out.page_view, next_sy)
+      out.tab_st = out.page_view.state
       out.dirty? = true
     end
   end
@@ -1906,33 +2545,78 @@ fn rt_step_event(rt: HtmlAppRuntime(S), ev: Display.Event) : HtmlAppRuntime(S)
       out.tab_st.viewport_w = out.vw
       out.tab_st.viewport_h = out.vh
       out.select_popup = None
+      out.open_menu_idx = None
+      out.dragging_editor? = false
       rt_apply_action(out, AppResized(width: w, height: h), true, false)
-    Display.MouseMove(x: mx, y: my, modifiers: _): rt_handle_mouse_move(out, mx, my)
-    Display.MouseUp(x: _, y: _, button: _, modifiers: _): out
-    Display.Scroll(dx: _, dy: dy, modifiers: _):
-      next_sy = clamp_scroll(out.scroll_y - dy * 36.0, out.page_view, out.vh)
+    Display.MouseMove(x: mx, y: my, modifiers: _):
+      out.last_mx = mx
+      out.last_my = my
+      rt_handle_mouse_move(out, mx, my)
+    Display.MouseUp(x: _, y: _, button: _, modifiers: _):
+      out.dragging_editor? = false
+      out
+    Display.Scroll(dx: sdx, dy: sdy, modifiers: _):
+      menu_h = rt_menu_bar_h(out)
+      if out.last_my >= menu_h
+        (pv_sub, moved?) = Session.scroll_container_at(
+          out.page_view,
+          out.last_mx,
+          out.last_my - menu_h + out.scroll_y,
+          0.0 - sdx * 36.0,
+          0.0 - sdy * 36.0
+        )
+        if moved?
+          out.page_view = pv_sub
+          out.tab_st = pv_sub.state
+          out.dirty? = true
+          return out
+        end
+      end
+      next_sy = clamp_scroll(out.scroll_y - sdy * 36.0, out.page_view, rt_page_vh(out))
       if next_sy != out.scroll_y
         out.scroll_y = next_sy
+        out.page_view = Session.repaint_for_scroll(out.page_view, next_sy)
+        out.tab_st = out.page_view.state
         out.dirty? = true
       end
       out
-    Display.MouseDown(x: mx, y: my, button: btn, modifiers: _): rt_handle_mouse_down(
-      out,
-      mx,
-      my,
-      btn
-    )
+    Display.MouseDown(x: mx, y: my, button: btn, modifiers: _):
+      out.last_mx = mx
+      out.last_my = my
+      rt_handle_mouse_down(out, mx, my, btn)
     Display.TextInput(text: raw_txt): rt_handle_text_input(out, raw_txt)
-    Display.KeyDown(key: k, modifiers: mods, repeat?: _): rt_handle_key_down(out, k, mods)
+    Display.KeyDown(key: k, modifiers: mods, repeat?: _):
+      out.caret_tick = 0
+      rt_handle_key_down(out, k, mods)
     Display.KeyUp(key: _, modifiers: _): out
     Display.FileDropped(path: fpath): rt_apply_action(out, AppFileDropped(path: fpath), false, true)
+    Display.MenuTriggered(id: mid):
+      out.open_menu_idx = None
+      rt_apply_action(out, AppMenuTriggered(id: mid), false, false)
   end
 end
 
-## Opens a native HTML/CSS desktop window and dispatches UI events into `on_event`.
-fn run_html_app(
+fn rt_current_editor_opts(rt: HtmlAppRuntime(S)) : EditorPaintOpts
+  vis? = ((rt.caret_tick / 30) % 2) == 0
+  if rt.focus_node is Some(fnid) and rt.active_editor is Some(ed)
+    if hit_region_for_node(rt.page_view.display_list, fnid) is Some(hr)
+      if hr.kind is Paint.HitInput(name: _, input_type: itype, value: _, placeholder: _) and
+        itype != "select" and
+        itype != "checkbox" and
+        itype != "radio"
+        (sx, sy) = rt_editor_scroll(rt, hr, ed, itype)
+        return EditorPaintOpts(caret_visible?: vis?, scroll_x: sx, scroll_y: sy)
+      end
+    end
+  end
+  EditorPaintOpts(caret_visible?: vis?, scroll_x: 0.0, scroll_y: 0.0)
+end
+
+## Opens a native HTML/CSS desktop window with custom menus, fonts, and periodic tick options.
+fn run_html_app_with_options(
   display: Display,
   spec: DesktopAppSpec,
+  opts: DesktopAppOptions,
   initial: S,
   view: fn(S) : Text,
   on_event: fn(S, AppEvent) : DesktopAction(S)
@@ -1946,13 +2630,20 @@ fn run_html_app(
     resizable?: spec.resizable?
   )
   win = try Display.open(display, win_spec)
+  if not opts.menus.empty?
+    _sm = Display.set_menu(win, opts.menus)
+  end
+  for fbytes in opts.custom_fonts
+    _lf = Display.load_font(win, fbytes)
+  end
   text_scale = calibrate_window_metrics(win)
   vw = spec.width.to_float
   vh = spec.height.to_float
   cur_html = view(initial)
   cur_doc = Html.parse(cur_html)
   (init_vals, init_chks) = initial_form_state(cur_doc)
-  var tab_st = (Session.default_tab(vw, vh)).state
+  var tab_st = (Session.default_tab(vw, max_f(vh - (if opts.menus.empty?: 0.0 else: 26.0), 1.0)))
+    .state
   tab_st.html = cur_html
   tab_st.form_values = init_vals
   tab_st.checked_boxes = init_chks
@@ -1973,6 +2664,20 @@ fn run_html_app(
     focus_node: None,
     active_editor: None,
     select_popup: None,
+    menus: opts.menus,
+    open_menu_idx: None,
+    dragging_editor?: false,
+    drag_hit: None,
+    last_click_node: None,
+    last_click_x: 0.0,
+    last_click_y: 0.0,
+    last_mx: 0.0,
+    last_my: 0.0,
+    click_ticks_ago: 999,
+    caret_tick: 0,
+    tick_interval_ms: opts.tick_interval_ms,
+    tick_accum_ms: 0,
+    app_tick: 0,
     cache: empty_image_cache(),
     last_cursor: Display.CursorDefault,
     running?: true,
@@ -1982,23 +2687,29 @@ fn run_html_app(
 
   while rt.running?
     if rt.dirty?
-      (base_cmds, next_cache) = paint_to_display_cmds_with_window(
-        rt.win,
+      menu_h = rt_menu_bar_h(rt)
+      ed_opts = rt_editor_paint_opts_wrap(rt)
+      (base_cmds, next_cache) = paint_to_display_cmds_ex(
+        Some(rt.win),
         rt.page_view.display_list,
         0.0,
-        0.0,
+        menu_h,
         rt.scroll_y,
         rt.vw,
-        rt.vh,
+        max_f(rt.vh - menu_h, 1.0),
         rt.cache,
         rt.focus_node,
-        rt.active_editor
+        rt.active_editor,
+        ed_opts
       )
       var cmds = base_cmds
       if rt.select_popup is Some(pop)
         for pcmd in render_select_popup(pop, rt.vw, rt.vh)
           cmds = cmds.append(pcmd)
         end
+      end
+      for mcmd in render_menu_bar_cmds(rt.win, rt.menus, rt.open_menu_idx, rt.vw)
+        cmds = cmds.append(mcmd)
       end
       rt.cache = next_cache
       case Display.present(rt.win, cmds)
@@ -2024,10 +2735,44 @@ fn run_html_app(
       break if not rt.running?
       rt = rt_step_event(rt, ev)
     end
+    if rt.running?
+      rt.click_ticks_ago += 1
+      if rt.focus_node is Some(_) and rt.active_editor is Some(_)
+        prev_vis? = ((rt.caret_tick / 30) % 2) == 0
+        rt.caret_tick += 1
+        next_vis? = ((rt.caret_tick / 30) % 2) == 0
+        if prev_vis? != next_vis?
+          rt.dirty? = true
+        end
+      end
+      if rt.tick_interval_ms > 0
+        rt.tick_accum_ms += 16
+        if rt.tick_accum_ms >= rt.tick_interval_ms
+          rt.tick_accum_ms = 0
+          rt.app_tick += 1
+          rt = rt_apply_action(rt, AppTick(tick: rt.app_tick), false, false)
+        end
+      end
+    end
   end
 
   Display.close(rt.win)
   Ok((rt.exit_code, rt.app_state))
+end
+
+fn rt_editor_paint_opts_wrap(rt: HtmlAppRuntime(S)) : EditorPaintOpts
+  rt_current_editor_opts(rt)
+end
+
+## Opens a native HTML/CSS desktop window and dispatches UI events into `on_event`.
+fn run_html_app(
+  display: Display,
+  spec: DesktopAppSpec,
+  initial: S,
+  view: fn(S) : Text,
+  on_event: fn(S, AppEvent) : DesktopAction(S)
+) : Result((Int, S), Display.DisplayError)
+  run_html_app_with_options(display, spec, default_app_options(), initial, view, on_event)
 end
 
 fn rerender_arvo(b: Arvo.ArvoBrowser, text_scale: Layout.TextMetricScale) : Arvo.ArvoBrowser
@@ -2110,6 +2855,7 @@ fn run_arvo_app(display: Display, spec: DesktopAppSpec, app: ApiTest.App, start_
         Display.RedrawRequested: dirty? = true
         Display.FocusChanged(focused?: _): Unit
         Display.FileDropped(path: _): Unit
+        Display.MenuTriggered(id: _): Unit
         Display.KeyUp(key: _, modifiers: _): Unit
         Display.Resized(width: w, height: h, scale: _):
           vw = max_f(w.to_float, 120.0)
@@ -2312,7 +3058,9 @@ test "paint_to_display_cmds translates all PaintCmd variants, caches images, and
         kind: Paint.HitInput(name: "q", input_type: "text", value: "abc", placeholder: "Search"),
         label: "Query"
       )
-    ]
+    ],
+    scroll_regions: [],
+    has_sticky?: false
   )
   ed = editor_select_all(editor_from_text("abc"))
   (cmds, cache1) = paint_to_display_cmds(
@@ -2425,7 +3173,9 @@ test "run_html_app handles input typing, form submission, and quit via Display.f
           value: _
         ) | AppCheckboxToggled(name: _, value: _, checked?: _) | AppKeyPressed(key: _, modifiers: _) | AppFileDropped(
           path: _
-        ) | AppResized(width: _, height: _): Keep(state: st)
+        ) | AppResized(width: _, height: _) | AppMenuTriggered(id: _) | AppTick(tick: _): Keep(
+          state: st
+        )
       end
     end
   )
@@ -2512,9 +3262,172 @@ test "multiline textarea editing, pixel-exact caret geometry, and select popup o
           value: _
         ) | AppCheckboxToggled(name: _, value: _, checked?: _) | AppKeyPressed(key: _, modifiers: _) | AppFileDropped(
           path: _
-        ) | AppResized(width: _, height: _): Keep(state: st)
+        ) | AppResized(width: _, height: _) | AppMenuTriggered(id: _) | AppTick(tick: _): Keep(
+          state: st
+        )
       end
     end
   )
   assert res == Ok((0, ("bold", "hi\nthere")))
+end
+
+test "editor click index, double-click word select, scroll offsets, and blinking caret"
+  disp = Display.fake([])
+  assert Display.open(disp, Display.window_spec("Editor UX", 360, 220)) is Ok(win)
+  txt = "hello world mo"
+  idx0 = editor_index_from_point(Some(win), txt, 0.0, 2.0, 14.0, true, false)
+  idx_mid = editor_index_from_point(Some(win), txt, 50.0, 2.0, 14.0, true, false)
+  idx_end = editor_index_from_point(Some(win), txt, 400.0, 2.0, 14.0, true, false)
+  assert idx0 == 0
+  assert idx_mid > 0 and idx_mid < txt.char_count
+  assert idx_end == txt.char_count
+
+  assert editor_word_bounds_at(txt, 7) == (6, 11)
+  word_ed = editor_select_word_at(editor_from_text(txt), 7)
+  assert word_ed.anchor == 6 and word_ed.cursor == 11
+  assert editor_selected_text(word_ed) == "world"
+
+  ml = "line1\nline2\nline3\nline4\nline5"
+  (sx, sy) = editor_scroll_offsets(Some(win), ml, ml.char_count, 14.0, false, true, 160.0, 48.0)
+  assert sx == 0.0
+  assert sy > 0.0
+
+  long_line = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+  (lsx, lsy) = editor_scroll_offsets(
+    Some(win),
+    long_line,
+    long_line.char_count,
+    14.0,
+    true,
+    false,
+    120.0,
+    32.0
+  )
+  assert lsx > 0.0 and lsy == 0.0
+
+  doc = Html.parse(
+    "<input type=\"text\" name=\"q\" value=\"hello world\" style=\"width: 200px; height: 30px;\">"
+  )
+  st = (Session.default_tab(360.0, 220.0)).state
+  pv = Session.render_with_doc_metrics(st, doc, calibrate_window_metrics(win))
+  hit = (pv.display_list.hit_regions.first) or stop "expected hit"
+  (cmds_on, _) = paint_to_display_cmds_ex(
+    Some(win),
+    pv.display_list,
+    0.0,
+    0.0,
+    0.0,
+    360.0,
+    220.0,
+    empty_image_cache(),
+    Some(hit.node_id),
+    Some(word_ed),
+    EditorPaintOpts(caret_visible?: true, scroll_x: 0.0, scroll_y: 0.0)
+  )
+  (cmds_off, _) = paint_to_display_cmds_ex(
+    Some(win),
+    pv.display_list,
+    0.0,
+    0.0,
+    0.0,
+    360.0,
+    220.0,
+    empty_image_cache(),
+    Some(hit.node_id),
+    Some(word_ed),
+    EditorPaintOpts(caret_visible?: false, scroll_x: 0.0, scroll_y: 0.0)
+  )
+  lines_on = cmds_on.count(
+    fn(c) c is Display.DrawLine(x1: _, y1: _, x2: _, y2: _, color: _, line_width: _) end
+  )
+  lines_off = cmds_off.count(
+    fn(c) c is Display.DrawLine(x1: _, y1: _, x2: _, y2: _, color: _, line_width: _) end
+  )
+  assert lines_on == lines_off + 1
+  Display.close(win)
+end
+
+test "run_html_app_with_options supports top menu bar clicks, MenuTriggered shortcuts, drag selection, and AppTick"
+  nomod = Display.no_modifiers()
+  menus = [
+    Display.menu(
+      "File",
+      [
+        Display.menu_item("file.open", "Open", "CmdOrCtrl+O"),
+        Display.menu_item("file.quit", "Quit", "CmdOrCtrl+Q")
+      ]
+    )
+  ]
+  # Test menu click (header at x=16,y=12 -> dropdown item 1 at x=24,y=36) + drag selection + MenuTriggered.
+  disp1 = Display.fake([
+    Display.MouseDown(x: 16.0, y: 12.0, button: Display.MouseLeft, modifiers: nomod),
+    Display.MouseDown(x: 24.0, y: 36.0, button: Display.MouseLeft, modifiers: nomod),
+    Display.MenuTriggered(id: "file.quit")
+  ])
+  opts1 = DesktopAppOptions(menus: menus, tick_interval_ms: 0, custom_fonts: [])
+  r1 = run_html_app_with_options(
+    disp1,
+    default_app_spec("Menu Test", 400, 240),
+    opts1,
+    [],
+    fn(_) "<p>Hello</p>" end,
+    fn(log, ev)
+      case ev
+        AppMenuTriggered(id: mid):
+          next = log.append(mid)
+          if mid == "file.quit": Quit(exit_code: 0, state: next) else: Keep(state: next)
+        AppLinkClicked(href: _) | AppButtonClicked(name: _, value: _) | AppFormSubmitted(
+          action: _,
+          method: _,
+          fields: _
+        ) | AppInputChanged(name: _, value: _) | AppCheckboxToggled(name: _, value: _, checked?: _) | AppKeyPressed(
+          key: _,
+          modifiers: _
+        ) | AppFileDropped(path: _) | AppResized(width: _, height: _) | AppTick(tick: _): Keep(
+          state: log
+        )
+      end
+    end
+  )
+  assert r1 == Ok((0, ["file.open", "file.quit"]))
+
+  # Test AppTick periodic events + drag-to-select on text input.
+  disp2 = Display.fake([
+    Display.MouseDown(x: 22.0, y: 20.0, button: Display.MouseLeft, modifiers: nomod),
+    Display.MouseMove(x: 110.0, y: 20.0, modifiers: nomod),
+    Display.MouseUp(x: 110.0, y: 20.0, button: Display.MouseLeft, modifiers: nomod),
+    Display.TextInput(text: "X")
+  ])
+  opts2 = DesktopAppOptions(menus: [], tick_interval_ms: 16, custom_fonts: [])
+  r2 = run_html_app_with_options(
+    disp2,
+    default_app_spec("Tick+Drag", 360, 200),
+    opts2,
+    ("", 0),
+    fn(_)
+      """
+        <body style="margin: 0; padding: 10px;">
+          <input type="text" name="q" value="abcdef" style="width: 140px; height: 28px;" />
+        </body>
+      """
+    end,
+    fn(st, ev)
+      case ev
+        AppInputChanged(name: _, value: v): Update(state: (v, st.1))
+        AppTick(tick: t): if t >= 5: Quit(exit_code: 0, state: (st.0, t)) else: Keep(
+          state: (st.0, t)
+        )
+        AppLinkClicked(href: _) | AppButtonClicked(name: _, value: _) | AppFormSubmitted(
+          action: _,
+          method: _,
+          fields: _
+        ) | AppCheckboxToggled(name: _, value: _, checked?: _) | AppKeyPressed(key: _, modifiers: _) | AppFileDropped(
+          path: _
+        ) | AppResized(width: _, height: _) | AppMenuTriggered(id: _): Keep(state: st)
+      end
+    end
+  )
+  assert r2 is Ok((0, (replaced_txt, final_tick)))
+  assert replaced_txt.contains?("X") and replaced_txt.char_count < 7
+  assert final_tick == 5
 end

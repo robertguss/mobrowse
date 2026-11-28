@@ -2,6 +2,8 @@
 module Mobrowse.Session
 expose HistoryEntry(..),
 CachedImage(..),
+LoadedFont(..),
+DecodedFont(..),
 NetworkStats(..),
 TabState(..),
 PageView(..),
@@ -19,6 +21,12 @@ about_showcase_html,
 extract_title_fast,
 navigate,
 navigate_with_config,
+navigate_with_storage,
+local_storage,
+loaded_fonts,
+woff_to_sfnt,
+scroll_container_at,
+repaint_for_scroll,
 find_anchor_y,
 agent_snapshot,
 format_agent_snapshot,
@@ -50,6 +58,7 @@ use Mobrowse.Cookie
 use Mobrowse.Css
 use Mobrowse.Dom
 use Mobrowse.Gif
+use Mobrowse.Gzip
 use Mobrowse.Html
 use Mobrowse.Jpeg
 use Mobrowse.Js
@@ -73,6 +82,20 @@ end
 struct CachedImage
   src: Text
   asset: Paint.LoadedImage
+end
+
+## Cached serialized `@font-face` SFNT payload (base64-encoded TTF/OTF/TTC) stored in `TabState`.
+struct LoadedFont
+  family: Text
+  url: Text
+  data_b64: Text
+end
+
+## Decoded `@font-face` SFNT bytes ready for `Display.load_font`.
+struct DecodedFont
+  family: Text
+  url: Text
+  data: Bytes
 end
 
 ## Wire/decompression, subresource, and SQLite cache-hit summary for the most recent navigation.
@@ -118,6 +141,8 @@ struct TabState
   viewport_w: Float
   viewport_h: Float
   scroll_y: Float
+  loaded_fonts: List(LoadedFont)
+  container_scrolls: Map(Text, (Float, Float))
 end
 
 ## Numbered interactive element entry emitted in an agent accessibility snapshot.
@@ -427,26 +452,282 @@ fn decode_data_uri_image(raw_src: Text) : Option(Paint.LoadedImage)
   None
 end
 
-## Renders `state` with a pre-parsed `doc` and calibrated text metrics (HTML -> DOM -> CSS -> Style -> Layout -> Paint).
-fn render_with_doc_metrics(state: TabState, doc: Dom.Document, text_scale: Layout.TextMetricScale) : PageView
-  summary = Style.analyze_doc(doc)
-  ptags = summary.present_tags
-  pclasses = summary.present_classes
-  pids = summary.present_ids
-  pattrs = summary.present_attrs
-  var author_sheets = []
-  for (_, css_text) in state.stylesheets
-    author_sheets = author_sheets.append(
-      Css.parse_stylesheet_for_doc(css_text, state.viewport_w, ptags, pclasses, pids, pattrs)
-    )
+zero_byte = 0.to_byte or stop "zero_byte"
+
+fn min_i(a: Int, b: Int) : Int
+  if a < b: a else: b
+end
+
+fn max_i(a: Int, b: Int) : Int
+  if a > b: a else: b
+end
+
+fn min_f(a: Float, b: Float) : Float
+  if a < b: a else: b
+end
+
+fn max_f(a: Float, b: Float) : Float
+  if a > b: a else: b
+end
+
+fn clamp_f(v: Float, lo: Float, hi: Float) : Float
+  min_f(max_f(v, lo), hi)
+end
+
+fn read_u16_be(bs: Bytes, at: Int) : Option(Int)
+  b0 = try bs.get(at)
+  b1 = try bs.get(at + 1)
+  Some(b0.to_int * 256 + b1.to_int)
+end
+
+fn read_u32_be(bs: Bytes, at: Int) : Option(Int)
+  b0 = try bs.get(at)
+  b1 = try bs.get(at + 1)
+  b2 = try bs.get(at + 2)
+  b3 = try bs.get(at + 3)
+  Some(((b0.to_int * 256 + b1.to_int) * 256 + b2.to_int) * 256 + b3.to_int)
+end
+
+fn be_u16_bytes(v: Int) : Bytes
+  u = v.floor_mod(65536)
+  b0 = (u / 256).to_byte or zero_byte
+  b1 = (u % 256).to_byte or zero_byte
+  Bytes.from_list([b0, b1])
+end
+
+fn be_u32_bytes(v: Int) : Bytes
+  u = v.floor_mod(4294967296)
+  b3 = (u % 256).to_byte or zero_byte
+  q1 = u / 256
+  b2 = (q1 % 256).to_byte or zero_byte
+  q2 = q1 / 256
+  b1 = (q2 % 256).to_byte or zero_byte
+  b0 = ((q2 / 256) % 256).to_byte or zero_byte
+  Bytes.from_list([b0, b1, b2, b3])
+end
+
+fn zero_pad_bytes(count: Int) : Bytes
+  if count == 1
+    Bytes.from_list([zero_byte])
+  else if count == 2
+    Bytes.from_list([zero_byte, zero_byte])
+  else if count == 3
+    Bytes.from_list([zero_byte, zero_byte, zero_byte])
+  else
+    Bytes.empty
+  end
+end
+
+## Passes through TTF/OTF/TTC font bytes or unpacks WOFF 1.0 (zlib tables) into standard SFNT `Bytes`.
+fn woff_to_sfnt(raw: Bytes) : Option(Bytes)
+  return None if raw.size < 12
+  magic = try read_u32_be(raw, 0)
+  # Pass through raw TTF (`\x00\x01\x00\x00` / `true` / `typ1`), OTF (`OTTO`), or TTC (`ttcf`)
+  if magic == 0x00010000 or
+    magic == 0x4F54544F or
+    magic == 0x74727565 or
+    magic == 0x74797031 or
+    magic == 0x74746366
+    return if raw.size <= 8388608: Some(raw) else: None
+  end
+  # WOFF 1.0 magic `wOFF` (`0x774F4646`), 44-byte header
+  return None if magic != 0x774F4646 or raw.size < 44
+  flavor = try read_u32_be(raw, 4)
+  num_tables = try read_u16_be(raw, 12)
+  return None if num_tables <= 0 or num_tables > 256
+  dir_end = 44 + num_tables * 20
+  return None if dir_end > raw.size
+
+  var max_p2 = 1
+  var es = 0
+  while max_p2 * 2 <= num_tables
+    max_p2 = max_p2 * 2
+    es += 1
+  end
+  search_range = max_p2 * 16
+  range_shift = num_tables * 16 - search_range
+
+  var sfnt_off = 12 + num_tables * 16
+  var dir_chunks = []
+  var body_chunks = []
+  var ti = 0
+  while ti < num_tables
+    e_off = 44 + ti * 20
+    tag_bs = raw.slice(e_off, e_off + 4)
+    tbl_off = try read_u32_be(raw, e_off + 4)
+    comp_len = try read_u32_be(raw, e_off + 8)
+    orig_len = try read_u32_be(raw, e_off + 12)
+    orig_sum = try read_u32_be(raw, e_off + 16)
+    return None if tbl_off < 44 or
+      comp_len < 0 or
+      orig_len < 0 or
+      orig_len > 4194304 or
+      comp_len > orig_len or
+      tbl_off + comp_len > raw.size or
+      sfnt_off + orig_len > 8388608
+    comp_bs = raw.slice(tbl_off, tbl_off + comp_len)
+    tbl_bs = if comp_len == orig_len
+      comp_bs
+    else
+      case Gzip.decompress_zlib(comp_bs, 4194304)
+        Ok(dec): dec
+        Error(_): return None
+      end
+    end
+    return None if tbl_bs.size != orig_len
+    pad = (4 - orig_len.floor_mod(4)).floor_mod(4)
+    dir_chunks = dir_chunks.append(tag_bs).append(be_u32_bytes(orig_sum)).append(
+      be_u32_bytes(sfnt_off)
+    ).append(be_u32_bytes(orig_len))
+    body_chunks = body_chunks.append(tbl_bs)
+    if pad > 0
+      body_chunks = body_chunks.append(zero_pad_bytes(pad))
+    end
+    sfnt_off += orig_len + pad
+    ti += 1
+  end
+
+  hdr = Bytes.join([
+    be_u32_bytes(flavor),
+    be_u16_bytes(num_tables),
+    be_u16_bytes(search_range),
+    be_u16_bytes(es),
+    be_u16_bytes(range_shift)
+  ])
+  Some(Bytes.join([hdr, Bytes.join(dir_chunks), Bytes.join(body_chunks)]))
+end
+
+fn decode_data_uri_font(raw_src: Text) : Option(Bytes)
+  trimmed = raw_src.trim
+  return None if not trimmed.ascii_lowercase.starts_with?("data:")
+  bs = trimmed.bytes
+  var comma = -1
+  var i = 0
+  while i < bs.size
+    if (bs.get(i) or zero_byte).to_int == 44
+      comma = i
+      break
+    end
+    i += 1
+  end
+  return None if comma < 5
+  meta = (bs.slice(0, comma).decode_utf8 or "").ascii_lowercase
+  return None if not meta.contains?(";base64")
+  payload = bs.slice(comma + 1, bs.size).decode_utf8 or ""
+  Png.base64_to_bytes(payload)
+end
+
+fn fetch_page_fonts(
+  network: Network,
+  jar: Cookie.CookieJar,
+  final_url: Url.Url,
+  sheets: List((Text, Text)),
+  doc: Dom.Document,
+  cfg: Net.FetchConfig,
+  crc_tbl: Option(Gzip.CrcTables)
+) : (List(LoadedFont), Cookie.CookieJar, Option(Gzip.CrcTables))
+  var rules_with_base = []
+  for (sheet_url, css_text) in sheets
+    base_u = case Url.parse(sheet_url)
+      Ok(u): u
+      Error(_): final_url
+    end
+    for rule in Css.parse_font_faces(css_text)
+      rules_with_base = rules_with_base.append((rule, base_u))
+    end
   end
   for inline_css in Dom.style_texts(doc)
-    author_sheets = author_sheets.append(
-      Css.parse_stylesheet_for_doc(inline_css, state.viewport_w, ptags, pclasses, pids, pattrs)
-    )
+    for rule in Css.parse_font_faces(inline_css)
+      rules_with_base = rules_with_base.append((rule, final_url))
+    end
   end
-  styles = Style.compute_styles_with_summary(doc, summary, author_sheets)
-  checked_set = state.checked_boxes.to_set
+  return ([], jar, crc_tbl) if rules_with_base.empty?
+
+  var font_cfg = cfg
+  font_cfg.max_body_bytes = 4194304
+  font_cfg.max_decompressed_bytes = 4194304
+
+  var fonts = []
+  var cur_jar = jar
+  var cur_tbl = crc_tbl
+  var seen = Set.empty
+  for (rule, base_u) in rules_with_base
+    break if fonts.size >= 8
+    src = rule.src_url.trim
+    fam = rule.family.trim
+    continue if fam.empty? or src.empty?
+    continue if rule.format.ascii_lowercase == "woff2"
+    low_src = src.ascii_lowercase
+    if low_src.starts_with?("data:")
+      dedup_key = "#{fam.ascii_lowercase}|#{src}"
+      continue if seen.has?(dedup_key)
+      seen = seen.add(dedup_key)
+      if decode_data_uri_font(src) is Some(raw_bs)
+        if raw_bs.size <= 4194304
+          if woff_to_sfnt(raw_bs) is Some(sfnt_bs)
+            fonts = fonts.append(
+              LoadedFont(family: fam, url: src, data_b64: Png.rgba_to_base64(sfnt_bs))
+            )
+          end
+        end
+      end
+    else
+      resolved_u = case Url.resolve(base_u, src)
+        Ok(u): u
+        Error(_): continue
+      end
+      continue if resolved_u.scheme != "http" and resolved_u.scheme != "https"
+      resolved_s = Url.to_text(resolved_u)
+      continue if resolved_s.ascii_lowercase.ends_with?(".woff2")
+      dedup_key = "#{fam.ascii_lowercase}|#{resolved_s}"
+      continue if seen.has?(dedup_key)
+      seen = seen.add(dedup_key)
+      case Net.fetch_with_crc_table(
+        network,
+        cur_jar,
+        "GET",
+        resolved_u,
+        None,
+        Some(Url.to_text(final_url)),
+        [],
+        font_cfg,
+        cur_tbl
+      )
+        Error(_): Unit
+        Ok((resp, next_jar, next_tbl)):
+          cur_jar = next_jar
+          cur_tbl = next_tbl
+          if resp.status >= 200 and resp.status < 300 and resp.body.size <= 4194304
+            if woff_to_sfnt(resp.body) is Some(sfnt_bs)
+              fonts = fonts.append(
+                LoadedFont(
+                  family: fam,
+                  url: Url.to_text(resp.final_url),
+                  data_b64: Png.rgba_to_base64(sfnt_bs)
+                )
+              )
+            end
+          end
+      end
+    end
+  end
+  (fonts, cur_jar, cur_tbl)
+end
+
+fn decode_scroll_map(raw: Map(Text, (Float, Float))) : Map(Int, (Float, Float))
+  var out = {}
+  for (k, v) in raw
+    if k.to_int is Some(id)
+      out = out.set(id, v)
+    end
+  end
+  out
+end
+
+fn build_image_map_and_dims(state: TabState, doc: Dom.Document, styles: Style.StyleTree) : (
+  Map(Text, Paint.LoadedImage),
+  Map(Text, (Int, Int))
+)
   var image_map = {}
   var image_dims = {}
   for ci in state.images
@@ -485,6 +766,30 @@ fn render_with_doc_metrics(state: TabState, doc: Dom.Document, text_scale: Layou
       end
     end
   end
+  (image_map, image_dims)
+end
+
+## Renders `state` with a pre-parsed `doc` and calibrated text metrics (HTML -> DOM -> CSS -> Style -> Layout -> Paint).
+fn render_with_doc_metrics(state: TabState, doc: Dom.Document, text_scale: Layout.TextMetricScale) : PageView
+  summary = Style.analyze_doc(doc)
+  ptags = summary.present_tags
+  pclasses = summary.present_classes
+  pids = summary.present_ids
+  pattrs = summary.present_attrs
+  var author_sheets = []
+  for (_, css_text) in state.stylesheets
+    author_sheets = author_sheets.append(
+      Css.parse_stylesheet_for_doc(css_text, state.viewport_w, ptags, pclasses, pids, pattrs)
+    )
+  end
+  for inline_css in Dom.style_texts(doc)
+    author_sheets = author_sheets.append(
+      Css.parse_stylesheet_for_doc(inline_css, state.viewport_w, ptags, pclasses, pids, pattrs)
+    )
+  end
+  styles = Style.compute_styles_with_summary(doc, summary, author_sheets)
+  checked_set = state.checked_boxes.to_set
+  (image_map, image_dims) = build_image_map_and_dims(state, doc, styles)
   open_set = state.open_details.to_set
   layout = Layout.compute_layout_with_metrics(
     doc,
@@ -502,8 +807,101 @@ fn render_with_doc_metrics(state: TabState, doc: Dom.Document, text_scale: Layou
   else
     Set.empty
   end
-  dl = Paint.paint_with_interactive(doc, styles, layout, image_map, open_set, clickable)
+  dl = Paint.paint_with_scroll(
+    doc,
+    styles,
+    layout,
+    image_map,
+    open_set,
+    clickable,
+    decode_scroll_map(state.container_scrolls),
+    state.scroll_y
+  )
   PageView(state: state, doc: doc, styles: styles, layout: layout, display_list: dl)
+end
+
+fn repaint_only(view: PageView, next_state: TabState) : PageView
+  (image_map, _) = build_image_map_and_dims(next_state, view.doc, view.styles)
+  open_set = next_state.open_details.to_set
+  clickable = if next_state.html.contains?("onclick") or not next_state.js_state.listeners.empty?
+    Js.clickable_node_ids(view.doc, next_state.js_state)
+  else
+    Set.empty
+  end
+  dl = Paint.paint_with_scroll(
+    view.doc,
+    view.styles,
+    view.layout,
+    image_map,
+    open_set,
+    clickable,
+    decode_scroll_map(next_state.container_scrolls),
+    next_state.scroll_y
+  )
+  PageView(
+    state: next_state,
+    doc: view.doc,
+    styles: view.styles,
+    layout: view.layout,
+    display_list: dl
+  )
+end
+
+## Attempts to scroll an `overflow: auto/scroll` box containing CSS coordinates `(x, y)` by `(dx, dy)`.
+fn scroll_container_at(view: PageView, x: Float, y: Float, dx: Float, dy: Float) : (PageView, Bool)
+  regs = view.display_list.scroll_regions
+  return (view, false) if regs.empty?
+  var idx = regs.size - 1
+  while idx >= 0
+    if regs.get(idx) is Some(sr)
+      if x >= sr.x and x <= sr.x + sr.w and y >= sr.y and y <= sr.y + sr.h
+        max_sx = max_f(sr.content_w - sr.w, 0.0)
+        max_sy = max_f(sr.content_h - sr.h, 0.0)
+        key_s = "#{sr.node_id}"
+        (raw_sx, raw_sy) = view.state.container_scrolls.get(key_s) or (0.0, 0.0)
+        cur_sx = clamp_f(raw_sx, 0.0, max_sx)
+        cur_sy = clamp_f(raw_sy, 0.0, max_sy)
+        nxt_sx = clamp_f(cur_sx + dx, 0.0, max_sx)
+        nxt_sy = clamp_f(cur_sy + dy, 0.0, max_sy)
+        if (nxt_sx - cur_sx).abs > 0.01 or (nxt_sy - cur_sy).abs > 0.01
+          var st = view.state
+          st.container_scrolls = st.container_scrolls.set(key_s, (nxt_sx, nxt_sy))
+          return (repaint_only(view, st), true)
+        end
+      end
+    end
+    idx -= 1
+  end
+  (view, false)
+end
+
+## Updates `scroll_y` on `view` and cheaply re-paints only when `position: sticky` boxes exist.
+fn repaint_for_scroll(view: PageView, scroll_y: Float) : PageView
+  var st = view.state
+  st.scroll_y = scroll_y
+  if view.display_list.has_sticky?
+    repaint_only(view, st)
+  else
+    var out = view
+    out.state = st
+    out
+  end
+end
+
+## Returns the decoded SFNT font payloads extracted from `@font-face` rules on `state`.
+fn loaded_fonts(state: TabState) : List(DecodedFont)
+  var out = []
+  for lf in state.loaded_fonts
+    if Png.base64_to_bytes(lf.data_b64) is Some(bs)
+      out = out.append(DecodedFont(family: lf.family, url: lf.url, data: bs))
+    end
+  end
+  out
+end
+
+## Returns the active tab's `localStorage` key/value pairs.
+fn local_storage(state: TabState) : Map(Text, Text)
+  state.js_state.storage
 end
 
 ## Renders `state` with a pre-parsed `doc` (HTML -> DOM -> CSS -> Style -> Layout -> Paint).
@@ -601,7 +999,9 @@ fn default_tab(viewport_w: Float, viewport_h: Float) : PageView
     js_state: Js.empty_state(),
     viewport_w: viewport_w,
     viewport_h: viewport_h,
-    scroll_y: 0.0
+    scroll_y: 0.0,
+    loaded_fonts: [],
+    container_scrolls: {}
   )
   render_state(st)
 end
@@ -861,6 +1261,14 @@ fn assemble_doc_scripts(doc: Dom.Document, ext_map: Map(Text, Text)) : List(Text
   out
 end
 
+fn same_origin_url?(cur_url_str: Text, target: Url.Url) : Bool
+  return false if cur_url_str.empty?
+  case Url.parse(cur_url_str)
+    Error(_): false
+    Ok(cur): cur.scheme == target.scheme and cur.host == target.host and cur.port == target.port
+  end
+end
+
 fn run_initial_js_live(
   network: Network,
   doc: Dom.Document,
@@ -869,14 +1277,26 @@ fn run_initial_js_live(
   jar: Cookie.CookieJar,
   init_chk: List(Int),
   ext_scripts: Map(Text, Text),
+  initial_storage: Map(Text, Text),
   cfg: Net.FetchConfig
 ) : (Dom.Document, Text, Option(Dom.Document), Js.JsState, Map(Text, Text), List(Int))
   scripts = assemble_doc_scripts(doc, ext_scripts)
   if scripts.empty? and not Js.has_page_scripts?(page_html)
-    return (doc, page_html, None, Js.empty_state(), {}, init_chk)
+    var st0 = Js.empty_state()
+    st0.storage = initial_storage
+    return (doc, page_html, None, st0, {}, init_chk)
   end
   js_cfg = if page_html.byte_count > 49152: Js.viewer_config() else: Js.default_config()
-  r0 = Js.run_scripts_with_fetch(doc, url_str, scripts, {}, init_chk, true, js_cfg)
+  r0 = Js.run_scripts_with_fetch_and_storage(
+    doc,
+    url_str,
+    scripts,
+    {},
+    init_chk,
+    true,
+    initial_storage,
+    js_cfg
+  )
   res = drain_session_fetches(network, url_str, jar, cfg, js_cfg, r0)
   if res.doc_mutated?
     (res.doc, Dom.to_html(res.doc), Some(res.doc), res.state, res.form_values, res.checked_boxes)
@@ -885,19 +1305,20 @@ fn run_initial_js_live(
   end
 end
 
-fn run_initial_js_for_doc(doc: Dom.Document, page_html: Text, url_str: Text, init_chk: List(Int)) : (
-  Dom.Document,
-  Text,
-  Option(Dom.Document),
-  Js.JsState,
-  Map(Text, Text),
-  List(Int)
-)
+fn run_initial_js_for_doc(
+  doc: Dom.Document,
+  page_html: Text,
+  url_str: Text,
+  init_chk: List(Int),
+  initial_storage: Map(Text, Text)
+) : (Dom.Document, Text, Option(Dom.Document), Js.JsState, Map(Text, Text), List(Int))
   if not Js.has_page_scripts?(page_html)
-    return (doc, page_html, None, Js.empty_state(), {}, init_chk)
+    var st0 = Js.empty_state()
+    st0.storage = initial_storage
+    return (doc, page_html, None, st0, {}, init_chk)
   end
   js_cfg = if page_html.byte_count > 49152: Js.viewer_config() else: Js.default_config()
-  res = Js.run_page_scripts(doc, url_str, {}, init_chk, js_cfg)
+  res = Js.run_page_scripts_with_storage(doc, url_str, {}, init_chk, initial_storage, js_cfg)
   if res.doc_mutated?
     (res.doc, Dom.to_html(res.doc), Some(res.doc), res.state, res.form_values, res.checked_boxes)
   else
@@ -905,14 +1326,15 @@ fn run_initial_js_for_doc(doc: Dom.Document, page_html: Text, url_str: Text, ini
   end
 end
 
-fn load_url(
+fn load_url_with_storage(
   network: Network,
   base_state: TabState,
   target_url: Url.Url,
   method: Text,
   body_opt: Option((Bytes, Text)),
   push_history?: Bool,
-  cfg: Net.FetchConfig
+  cfg: Net.FetchConfig,
+  opt_storage: Option(Map(Text, Text))
 ) : Result(PageView, Text)
   var next_back = base_state.back_stack
   var next_fwd = base_state.forward_stack
@@ -934,7 +1356,14 @@ fn load_url(
     doc0 = Html.parse(html)
     url_txt = Url.to_text(target_url)
     init_chk0 = initial_checked_boxes(doc0)
-    (doc, html2, mut_doc, js_st, fv, chk) = run_initial_js_for_doc(doc0, html, url_txt, init_chk0)
+    about_st = opt_storage or {}
+    (doc, html2, mut_doc, js_st, fv, chk) = run_initial_js_for_doc(
+      doc0,
+      html,
+      url_txt,
+      init_chk0,
+      about_st
+    )
     st = TabState(
       url: url_txt,
       status: 200,
@@ -954,16 +1383,14 @@ fn load_url(
       js_state: js_st,
       viewport_w: base_state.viewport_w,
       viewport_h: base_state.viewport_h,
-      scroll_y: 0.0
+      scroll_y: 0.0,
+      loaded_fonts: [],
+      container_scrolls: {}
     )
     view0 = render_with_doc(st, doc)
     if not target_url.fragment.empty?
       if find_anchor_y(view0, target_url.fragment) is Some(ay)
-        var upd = view0
-        var ust = upd.state
-        ust.scroll_y = ay
-        upd.state = ust
-        return Ok(upd)
+        return Ok(repaint_for_scroll(view0, ay))
       end
     end
     return Ok(view0)
@@ -1043,11 +1470,16 @@ fn load_url(
   else
     ([], [], jar2, crc_tbl2)
   end
+  (fonts_loaded, jar4_fonts, crc_tbl4) = if is_html
+    fetch_page_fonts(network, jar3, resp.final_url, sheets, doc, cfg, crc_tbl3)
+  else
+    ([], jar3, crc_tbl3)
+  end
   ext_srcs = if is_html: Dom.script_entries(doc).filter_map(fn(e) e.src end) else: []
   (ext_scripts, jar4, _) = if is_html and not ext_srcs.empty?
-    Net.fetch_scripts_with_crc_table(network, jar3, resp.final_url, ext_srcs, cfg, crc_tbl3)
+    Net.fetch_scripts_with_crc_table(network, jar4_fonts, resp.final_url, ext_srcs, cfg, crc_tbl4)
   else
-    ({}, jar3, crc_tbl3)
+    ({}, jar4_fonts, crc_tbl4)
   end
   cached_imgs = img_pairs.map(fn(kv) CachedImage(src: kv.0, asset: kv.1) end)
   all_broken = broken_css.concat(broken_imgs)
@@ -1064,11 +1496,27 @@ fn load_url(
     final_u.fragment = target_url.fragment
   end
   final_url_txt = Url.to_text(final_u)
+  seed_storage = case opt_storage
+    Some(s): if same_origin_url?(Url.to_text(target_url), final_u): s else: {}
+    None: if same_origin_url?(base_state.url, final_u): base_state.js_state.storage else: {}
+  end
   init_chk = initial_checked_boxes(doc)
   (doc_js, page_html_js, mut_doc, js_st, fv, chk) = if is_html
-    run_initial_js_live(network, doc, page_html, final_url_txt, jar4, init_chk, ext_scripts, cfg)
+    run_initial_js_live(
+      network,
+      doc,
+      page_html,
+      final_url_txt,
+      jar4,
+      init_chk,
+      ext_scripts,
+      seed_storage,
+      cfg
+    )
   else
-    (doc, page_html, None, Js.empty_state(), {}, init_chk)
+    var empty_js = Js.empty_state()
+    empty_js.storage = seed_storage
+    (doc, page_html, None, empty_js, {}, init_chk)
   end
   st = TabState(
     url: final_url_txt,
@@ -1089,19 +1537,29 @@ fn load_url(
     js_state: js_st,
     viewport_w: base_state.viewport_w,
     viewport_h: base_state.viewport_h,
-    scroll_y: 0.0
+    scroll_y: 0.0,
+    loaded_fonts: fonts_loaded,
+    container_scrolls: {}
   )
   view0 = render_with_doc(st, doc_js)
   if not final_u.fragment.empty?
     if find_anchor_y(view0, final_u.fragment) is Some(ay)
-      var upd = view0
-      var ust = upd.state
-      ust.scroll_y = ay
-      upd.state = ust
-      return Ok(upd)
+      return Ok(repaint_for_scroll(view0, ay))
     end
   end
   Ok(view0)
+end
+
+fn load_url(
+  network: Network,
+  base_state: TabState,
+  target_url: Url.Url,
+  method: Text,
+  body_opt: Option((Bytes, Text)),
+  push_history?: Bool,
+  cfg: Net.FetchConfig
+) : Result(PageView, Text)
+  load_url_with_storage(network, base_state, target_url, method, body_opt, push_history?, cfg, None)
 end
 
 fn same_doc_except_fragment?(cur_url_str: Text, target: Url.Url) : Bool
@@ -1116,11 +1574,14 @@ fn same_doc_except_fragment?(cur_url_str: Text, target: Url.Url) : Bool
   end
 end
 
-## Navigates `state` to `raw_url` using custom `Net.FetchConfig` `cfg`.
-fn navigate_with_config(network: Network, state: TabState, raw_url: Text, cfg: Net.FetchConfig) : Result(
-  PageView,
-  Text
-)
+## Navigates `state` to `raw_url` with custom `cfg` and pre-seeded `localStorage`.
+fn navigate_with_storage(
+  network: Network,
+  state: TabState,
+  raw_url: Text,
+  cfg: Net.FetchConfig,
+  initial_storage: Map(Text, Text)
+) : Result(PageView, Text)
   trimmed = raw_url.trim
   return Error("empty URL") if trimmed.empty?
   target = if trimmed.starts_with?("http://") or
@@ -1153,15 +1614,26 @@ fn navigate_with_config(network: Network, state: TabState, raw_url: Text, cfg: N
       cur_title = if parsed_title.empty?: state.url else: parsed_title
       next_st.back_stack = state.back_stack.append(HistoryEntry(url: state.url, title: cur_title))
       next_st.forward_stack = []
+      next_st.url = target_txt
     end
-    next_st.url = target_txt
-    v0 = render_with_doc(next_st, doc)
-    next_st.scroll_y = find_anchor_y(v0, target.fragment) or 0.0
-    var v1 = v0
-    v1.state = next_st
-    return Ok(v1)
+    next_st.js_state.storage = initial_storage
+    sy = if not target.fragment.empty?
+      find_anchor_y(render_with_doc(next_st, doc), target.fragment) or 0.0
+    else
+      0.0
+    end
+    next_st.scroll_y = sy
+    return Ok(render_with_doc(next_st, doc))
   end
-  load_url(network, state, target, "GET", None, true, cfg)
+  load_url_with_storage(network, state, target, "GET", None, true, cfg, Some(initial_storage))
+end
+
+## Navigates `state` to `raw_url` using custom `Net.FetchConfig` `cfg`.
+fn navigate_with_config(network: Network, state: TabState, raw_url: Text, cfg: Net.FetchConfig) : Result(
+  PageView,
+  Text
+)
+  navigate_with_storage(network, state, raw_url, cfg, {})
 end
 
 ## Navigates `state` to `raw_url` (pushing `state.url` onto `back_stack`).
@@ -1200,7 +1672,9 @@ fn back_with_config(network: Network, state: TabState, cfg: Net.FetchConfig) : R
     js_state: state.js_state,
     viewport_w: state.viewport_w,
     viewport_h: state.viewport_h,
-    scroll_y: 0.0
+    scroll_y: 0.0,
+    loaded_fonts: state.loaded_fonts,
+    container_scrolls: {}
   )
   target = try Url.parse(entry.url)
   load_url(network, trimmed_state, target, "GET", None, false, cfg)
@@ -1242,7 +1716,9 @@ fn forward_with_config(network: Network, state: TabState, cfg: Net.FetchConfig) 
     js_state: state.js_state,
     viewport_w: state.viewport_w,
     viewport_h: state.viewport_h,
-    scroll_y: 0.0
+    scroll_y: 0.0,
+    loaded_fonts: state.loaded_fonts,
+    container_scrolls: {}
   )
   target = try Url.parse(entry.url)
   load_url(network, trimmed_state, target, "GET", None, false, cfg)
@@ -1259,7 +1735,16 @@ fn reload_with_config(network: Network, state: TabState, cfg: Net.FetchConfig) :
   Text
 )
   target = try Url.parse(state.url)
-  load_url(network, state, target, "GET", None, false, cfg)
+  load_url_with_storage(
+    network,
+    state,
+    target,
+    "GET",
+    None,
+    false,
+    cfg,
+    Some(state.js_state.storage)
+  )
 end
 
 ## Reloads the current `state.url`.
@@ -2015,4 +2500,125 @@ test "session v0.7: external script src, fetch(), submit preventDefault, press_k
   png_bs = to_png_default(v3)
   assert Png.decode_png(png_bs, 2000000, 1280) is Ok(dec)
   assert dec.width == 800
+end
+
+test "session v0.9: woff_to_sfnt, @font-face fetch, container scroll, sticky scroll, and navigate_with_storage"
+  # 1. SFNT pass-through & invalid rejection
+  raw_sfnt = Bytes.from_hex("000100000001001000000000") or stop "raw sfnt"
+  assert woff_to_sfnt(raw_sfnt) == Some(raw_sfnt)
+  assert woff_to_sfnt("wOF2000000000000".bytes) is None
+
+  # 2. Construct valid WOFF 1.0 with 2 tables: raw `head` (5 bytes) + zlib-compressed `name` (64 bytes -> 12 bytes)
+  t_head = "abcde".bytes
+  t_name = "A".repeat(64).bytes
+  z_name = Bytes.from_hex("789c7374a40c0000107e1041") or stop "z_name"
+  # WOFF offsets: 44-byte hdr + 2 * 20-byte dirs = 84
+  head_off = 84
+  name_off = 89
+  woff_bytes = Bytes.join([
+    "wOFF".bytes,
+    be_u32_bytes(0x00010000),
+    be_u32_bytes(name_off + z_name.size),
+    be_u16_bytes(2),
+    be_u16_bytes(0),
+    be_u32_bytes(12 + 32 + 8 + 64),
+    be_u16_bytes(1),
+    be_u16_bytes(0),
+    be_u32_bytes(0),
+    be_u32_bytes(0),
+    be_u32_bytes(0),
+    be_u32_bytes(0),
+    be_u32_bytes(0),
+    # Table 0: head (uncompressed)
+    "head".bytes,
+    be_u32_bytes(head_off),
+    be_u32_bytes(t_head.size),
+    be_u32_bytes(t_head.size),
+    be_u32_bytes(0x11223344),
+    # Table 1: name (zlib-compressed)
+    "name".bytes,
+    be_u32_bytes(name_off),
+    be_u32_bytes(z_name.size),
+    be_u32_bytes(t_name.size),
+    be_u32_bytes(0x55667788),
+    t_head,
+    z_name
+  ])
+  sfnt = woff_to_sfnt(woff_bytes) or stop "woff_to_sfnt failed"
+  assert read_u32_be(sfnt, 0) == Some(0x00010000)
+  assert read_u16_be(sfnt, 4) == Some(2)
+  # Padded table offsets: SFNT dir = 12 + 32 = 44; t0 padded to 8 => t1 at 52
+  assert sfnt.slice(44, 49) == t_head
+  assert sfnt.slice(52, 52 + 64) == t_name
+
+  # 3. Fetch page with @font-face WOFF + overflow scroll + sticky + localStorage seed
+  font_html = """
+    <html>
+      <head>
+        <style>
+          @font-face { font-family: "CustomMo"; src: url("/fonts/custom.woff") format("woff"); }
+          body { margin: 0; font-family: "CustomMo", sans-serif; }
+          .hdr { position: sticky; top: 0px; height: 24px; }
+          .box { overflow: auto; width: 200px; height: 80px; }
+          .tall { height: 240px; }
+        </style>
+      </head>
+      <body>
+        <div class="hdr">StickyHdr</div>
+        <div class="box"><div class="tall"><a href="#end">BottomLink</a></div></div>
+        <div id="ls-out"></div>
+        <div style="height: 600px;">Spacer</div>
+        <script>
+          document.getElementById("ls-out").textContent = localStorage.getItem("k1") || "none";
+          localStorage.setItem("k2", "saved");
+        </script>
+      </body>
+    </html>
+    """
+  net = Network.fake_scripted([
+    ("GET", "/v09", [Network.Respond(response: Http.reply(200, font_html))]),
+    (
+      "GET",
+      "/fonts/custom.woff",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "font/woff")],
+            body: woff_bytes
+          )
+        )
+      ]
+    )
+  ])
+  seed = {"k1": "hello"}
+  assert navigate_with_storage(
+    net,
+    default_tab(800.0, 400.0).state,
+    "http://v09.test/v09",
+    Net.default_config(),
+    seed
+  ) is
+    Ok(v0)
+  assert loaded_fonts(v0.state).size == 1
+  assert (loaded_fonts(v0.state).first or DecodedFont(family: "", url: "", data: Bytes.empty))
+    .family ==
+    "CustomMo"
+  assert (loaded_fonts(v0.state).first or DecodedFont(family: "", url: "", data: Bytes.empty)).data ==
+    sfnt
+  assert Paint.to_plain_text(v0.doc, v0.styles).contains?("hello")
+  assert local_storage(v0.state).get("k1") == Some("hello")
+  assert local_storage(v0.state).get("k2") == Some("saved")
+  assert not v0.display_list.scroll_regions.empty?
+  assert v0.display_list.has_sticky?
+
+  # Scroll inside overflow container at (50, 50)
+  (v1, moved?) = scroll_container_at(v0, 50.0, 50.0, 0.0, 40.0)
+  assert moved?
+  sr0 = v0.display_list.scroll_regions.first or stop "sr0"
+  assert v1.state.container_scrolls.get("#{sr0.node_id}") == Some((0.0, 40.0))
+
+  # Sticky scroll repaint shifts sticky header down
+  v2 = repaint_for_scroll(v1, 100.0)
+  assert (v2.state.scroll_y - 100.0).abs < 0.01
 end

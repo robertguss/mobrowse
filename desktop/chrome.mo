@@ -16,13 +16,21 @@ viewport_y,
 viewport_h,
 devtools_y,
 status_bar_y,
+url_bar_bounds,
+url_editor_click_index,
 max_f,
 min_f,
 FindMatchRect(..),
+ContextMenuItem(..),
+ContextMenuState(..),
+open_context_menu,
+render_context_menu,
+hit_test_context_menu,
 count_find_matches,
 find_match_rects,
 render_find_highlights,
 render_chrome,
+render_chrome_ex,
 hit_test_chrome
 use Display
 use Mobrowse.Desktop
@@ -186,6 +194,196 @@ fn url_bar_bounds(win_w: Float) : (Float, Float, Float, Float)
   (x, toolbar_y() + 7.0, w, 30.0)
 end
 
+## Maps window X coordinate `mx` to a character caret index inside the toolbar URL editor.
+fn url_editor_click_index(
+  win_opt: Option(Display.Window),
+  ed: Desktop.TextInputEditor,
+  win_w: Float,
+  mx: Float
+) : Int
+  (ux, _, uw, uh) = url_bar_bounds(win_w)
+  (sx, _) = Desktop.editor_scroll_offsets(
+    win_opt,
+    ed.text,
+    ed.cursor,
+    13.0,
+    true,
+    false,
+    max_f(uw - 16.0, 12.0),
+    uh
+  )
+  lx = mx - (ux + 10.0) + sx
+  Desktop.editor_index_from_point(win_opt, ed.text, lx, 0.0, 13.0, true, false)
+end
+
+## One item in the browser right-click context menu.
+struct ContextMenuItem
+  id: Text
+  label: Text
+  enabled?: Bool
+  separator?: Bool
+end
+
+## Right-click context menu popup state.
+struct ContextMenuState
+  x: Float
+  y: Float
+  items: List(ContextMenuItem)
+  link_href: Option(Text)
+  hover_index: Option(Int)
+end
+
+## Constructs the right-click context menu for viewport coordinates `(x, y)` and optional hovered link.
+fn open_context_menu(
+  x: Float,
+  y: Float,
+  can_back?: Bool,
+  can_forward?: Bool,
+  link_href: Option(Text)
+) : ContextMenuState
+  var items = [
+    ContextMenuItem(id: "back", label: "Back", enabled?: can_back?, separator?: false),
+    ContextMenuItem(id: "forward", label: "Forward", enabled?: can_forward?, separator?: false),
+    ContextMenuItem(id: "reload", label: "Reload", enabled?: true, separator?: false),
+    ContextMenuItem(id: "", label: "", enabled?: false, separator?: true)
+  ]
+  if link_href is Some(_)
+    items = items.append(
+      ContextMenuItem(
+        id: "open_link_tab",
+        label: "Open Link in New Tab",
+        enabled?: true,
+        separator?: false
+      )
+    ).append(
+      ContextMenuItem(
+        id: "copy_link",
+        label: "Copy Link Address",
+        enabled?: true,
+        separator?: false
+      )
+    ).append(
+      ContextMenuItem(
+        id: "download_link",
+        label: "Download Link As...",
+        enabled?: true,
+        separator?: false
+      )
+    ).append(ContextMenuItem(id: "", label: "", enabled?: false, separator?: true))
+  end
+  items = items.append(
+    ContextMenuItem(id: "save_page", label: "Save Page As...", enabled?: true, separator?: false)
+  ).append(
+    ContextMenuItem(id: "inspect", label: "Inspect in DevTools", enabled?: true, separator?: false)
+  )
+  ContextMenuState(x: x, y: y, items: items, link_href: link_href, hover_index: None)
+end
+
+fn context_menu_bounds(menu: ContextMenuState, vw: Float, vh: Float) : (Float, Float, Float, Float)
+  mw = 204.0
+  var mh = 12.0
+  for it in menu.items
+    mh += if it.separator?: 9.0 else: 26.0
+  end
+  rx = max_f(4.0, min_f(menu.x, max_f(vw - mw - 4.0, 4.0)))
+  ry = max_f(4.0, min_f(menu.y, max_f(vh - mh - 4.0, 4.0)))
+  (rx, ry, mw, mh)
+end
+
+## Renders the floating right-click context menu clamped within window bounds `(vw, vh)`.
+fn render_context_menu(menu: ContextMenuState, vw: Float, vh: Float) : List(Display.DrawCmd)
+  (rx, ry, mw, mh) = context_menu_bounds(menu, vw, vh)
+  var cmds = [
+    Display.FillRect(
+      x: rx + 2.0,
+      y: ry + 3.0,
+      w: mw,
+      h: mh,
+      color: Display.rgba(15, 23, 42, 42),
+      radius: 8.0
+    ),
+    Display.FillRect(x: rx, y: ry, w: mw, h: mh, color: Display.hex(0xFFFFFF), radius: 8.0),
+    Display.StrokeRect(
+      x: rx,
+      y: ry,
+      w: mw,
+      h: mh,
+      color: Display.hex(0xCBD5E1),
+      line_width: 1.0,
+      radius: 8.0
+    )
+  ]
+  var cy = ry + 6.0
+  var idx = 0
+  for it in menu.items
+    if it.separator?
+      cmds = cmds.append(
+        Display.DrawLine(
+          x1: rx + 8.0,
+          y1: cy + 4.0,
+          x2: rx + mw - 8.0,
+          y2: cy + 4.0,
+          color: Display.hex(0xE2E8F0),
+          line_width: 1.0
+        )
+      )
+      cy += 9.0
+    else
+      if it.enabled? and menu.hover_index == Some(idx)
+        cmds = cmds.append(
+          Display.FillRect(
+            x: rx + 4.0,
+            y: cy + 1.0,
+            w: mw - 8.0,
+            h: 24.0,
+            color: Display.hex(0xE0F2FE),
+            radius: 4.0
+          )
+        )
+      end
+      fg = if it.enabled?: Display.hex(0x0F172A) else: Display.hex(0x94A3B8)
+      cmds = cmds.append(
+        Display.DrawText(
+          x: rx + 12.0,
+          y: cy + 6.0,
+          text: it.label,
+          color: fg,
+          font_size: 12.5,
+          bold?: false,
+          italic?: false,
+          monospace?: false,
+          underline?: false
+        )
+      )
+      cy += 26.0
+    end
+    idx += 1
+  end
+  cmds
+end
+
+## Returns `(item_index, item_id)` when `(mx, my)` hits an enabled item inside `menu`.
+fn hit_test_context_menu(menu: ContextMenuState, vw: Float, vh: Float, mx: Float, my: Float) : Option(
+  (Int, Text)
+)
+  (rx, ry, mw, mh) = context_menu_bounds(menu, vw, vh)
+  return None if not point_in?(mx, my, rx, ry, mw, mh)
+  var cy = ry + 6.0
+  var idx = 0
+  for it in menu.items
+    if it.separator?
+      cy += 9.0
+    else
+      if my >= cy and my < cy + 26.0
+        return if it.enabled? and not it.id.empty?: Some((idx, it.id)) else: None
+      end
+      cy += 26.0
+    end
+    idx += 1
+  end
+  None
+end
+
 ## Document-space rectangle covering a single Find-in-Page text match.
 struct FindMatchRect
   x: Float
@@ -270,6 +468,17 @@ fn find_match_rects(win_opt: Option(Display.Window), dl: Paint.DisplayList, quer
         x: tx,
         y: ty,
         text: t,
+        color: _,
+        font_size: fs,
+        bold?: b?,
+        italic?: it?,
+        monospace?: mo?,
+        underline?: _
+      ) | Paint.DrawTextFont(
+        x: tx,
+        y: ty,
+        text: t,
+        font_family: _,
         color: _,
         font_size: fs,
         bold?: b?,
@@ -416,7 +625,8 @@ fn draw_button(
   )
 end
 
-fn draw_editor_box(
+fn draw_editor_box_ex(
+  win_opt: Option(Display.Window),
   cmds: List(Display.DrawCmd),
   x: Float,
   y: Float,
@@ -425,7 +635,8 @@ fn draw_editor_box(
   ed: Desktop.TextInputEditor,
   focused?: Bool,
   placeholder: Text,
-  monospace?: Bool
+  monospace?: Bool,
+  caret_visible?: Bool
 ) : List(Display.DrawCmd)
   border_c = if focused?: Display.hex(0x0284C7) else: Display.hex(0xCBD5E1)
   border_w = if focused?: 2.0 else: 1.0
@@ -438,9 +649,23 @@ fn draw_editor_box(
   )
 
   font_sz = 13.0
-  adv = if monospace?: font_sz * 0.60 else: font_sz * 0.54
   pad_x = 10.0
   txt_y = y + max_f((h - font_sz * 1.25) / 2.0, 4.0)
+  (sx_off, _) = if focused?
+    Desktop.editor_scroll_offsets(
+      win_opt,
+      ed.text,
+      ed.cursor,
+      font_sz,
+      monospace?,
+      false,
+      max_f(w - 16.0, 12.0),
+      h
+    )
+  else
+    (0.0, 0.0)
+  end
+  text_base_x = x + pad_x - sx_off
 
   if focused?
     c = ed.cursor
@@ -448,9 +673,11 @@ fn draw_editor_box(
     lo = if a <= c: a else: c
     hi = if a <= c: c else: a
     if lo < hi
-      sx = x + pad_x + lo.to_float * adv
-      ex = x + pad_x + hi.to_float * adv
-      sw = min_f(ex - sx, w - 16.0)
+      bs = ed.text.bytes
+      pre = bs.slice(0, lo).decode_utf8 or ""
+      sel = bs.slice(lo, hi).decode_utf8 or ""
+      sx = text_base_x + measure_find_segment(win_opt, pre, font_sz, false, false, monospace?)
+      sw = measure_find_segment(win_opt, sel, font_sz, false, false, monospace?)
       if sw > 1.0
         out = out.append(
           Display.FillRect(
@@ -483,9 +710,9 @@ fn draw_editor_box(
   else if not ed.text.empty?
     out = out.append(
       Display.DrawText(
-        x: x + pad_x,
+        x: text_base_x,
         y: txt_y,
-        text: clamp_chars_fit(ed.text, w - 18.0, font_sz),
+        text: ed.text,
         color: Display.hex(0x0F172A),
         font_size: font_sz,
         bold?: false,
@@ -496,8 +723,15 @@ fn draw_editor_box(
     )
   end
 
-  if focused?
-    cx = min_f(x + pad_x + (ed.cursor).to_float * adv, x + w - 8.0)
+  if focused? and caret_visible?
+    pre_c = ed.text.bytes.slice(0, ed.cursor).decode_utf8 or ""
+    cx = min_f(
+      max_f(
+        text_base_x + measure_find_segment(win_opt, pre_c, font_sz, false, false, monospace?),
+        x + 6.0
+      ),
+      x + w - 6.0
+    )
     out = out.append(
       Display.DrawLine(
         x1: cx,
@@ -510,6 +744,20 @@ fn draw_editor_box(
     )
   end
   out.append(Display.PopClip)
+end
+
+fn draw_editor_box(
+  cmds: List(Display.DrawCmd),
+  x: Float,
+  y: Float,
+  w: Float,
+  h: Float,
+  ed: Desktop.TextInputEditor,
+  focused?: Bool,
+  placeholder: Text,
+  monospace?: Bool
+) : List(Display.DrawCmd)
+  draw_editor_box_ex(None, cmds, x, y, w, h, ed, focused?, placeholder, monospace?, true)
 end
 
 fn split_lines(raw: Text, max_lines: Int) : List(Text)
@@ -533,10 +781,14 @@ fn split_lines(raw: Text, max_lines: Int) : List(Text)
   out
 end
 
-## Renders all browser chrome bars, Find bar, DevTools drawer, and status bar.
-fn render_chrome(st: ChromeState, active_view: Session.PageView, snap_text: Text) : List(
-  Display.DrawCmd
-)
+## Renders all browser chrome bars, Find bar, DevTools drawer, and status bar with calibrated font metrics and caret blink.
+fn render_chrome_ex(
+  win_opt: Option(Display.Window),
+  st: ChromeState,
+  active_view: Session.PageView,
+  snap_text: Text,
+  caret_visible?: Bool
+) : List(Display.DrawCmd)
   w = max_f(st.width, 320.0)
   h = max_f(st.height, 240.0)
   var cmds = []
@@ -656,7 +908,8 @@ fn render_chrome(st: ChromeState, active_view: Session.PageView, snap_text: Text
   )
 
   (ux, uy, uw, uh) = url_bar_bounds(w)
-  cmds = draw_editor_box(
+  cmds = draw_editor_box_ex(
+    win_opt,
     cmds,
     ux,
     uy,
@@ -665,7 +918,8 @@ fn render_chrome(st: ChromeState, active_view: Session.PageView, snap_text: Text
     st.url_editor,
     st.focus == FocusUrl,
     "Enter URL (about:mobrowse, about:showcase, https://...)",
-    true
+    true,
+    caret_visible?
   )
 
   rx = ux + uw + 6.0
@@ -757,7 +1011,8 @@ fn render_chrome(st: ChromeState, active_view: Session.PageView, snap_text: Text
         line_width: 1.0
       )
     )
-    cmds = draw_editor_box(
+    cmds = draw_editor_box_ex(
+      win_opt,
       cmds,
       12.0,
       fy + 4.0,
@@ -766,7 +1021,8 @@ fn render_chrome(st: ChromeState, active_view: Session.PageView, snap_text: Text
       st.find_editor,
       st.focus == FocusFind,
       "Find in page...",
-      false
+      false,
+      caret_visible?
     )
     match_txt = if st.find_match_total == 0
       "0 matches"
@@ -904,7 +1160,8 @@ fn render_chrome(st: ChromeState, active_view: Session.PageView, snap_text: Text
       DevConsole:
         prompt_y = dy + devtools_h - 36.0
         eval_w = max_f(w - 86.0, 120.0)
-        cmds = draw_editor_box(
+        cmds = draw_editor_box_ex(
+          win_opt,
           cmds,
           10.0,
           prompt_y,
@@ -913,7 +1170,8 @@ fn render_chrome(st: ChromeState, active_view: Session.PageView, snap_text: Text
           st.devjs_editor,
           st.focus == FocusDevJs,
           "Evaluate JavaScript (document.title, ...) + Enter",
-          true
+          true,
+          caret_visible?
         )
         cmds = draw_button(
           cmds,
@@ -1029,6 +1287,13 @@ fn render_chrome(st: ChromeState, active_view: Session.PageView, snap_text: Text
     )
   end
   cmds
+end
+
+## Renders all browser chrome bars, Find bar, DevTools drawer, and status bar.
+fn render_chrome(st: ChromeState, active_view: Session.PageView, snap_text: Text) : List(
+  Display.DrawCmd
+)
+  render_chrome_ex(None, st, active_view, snap_text, true)
 end
 
 ## Maps window coordinates `(px, py)` to a semantic `ChromeHit` matching `render_chrome`.
@@ -1188,4 +1453,28 @@ test "chrome hit testing and rendering cover tab strip, toolbar, find, devtools,
         underline?: _
       )
   end)
+
+  # Right-click context menu positioning, clamping, hit testing, and URL click index
+  cm = open_context_menu(980.0, 740.0, true, false, Some("https://example.org/doc"))
+  cm_cmds = render_context_menu(cm, 1024.0, 760.0)
+  assert cm_cmds.any?(fn(c)
+    c is
+      Display.DrawText(
+        x: _,
+        y: _,
+        text: "Open Link in New Tab",
+        color: _,
+        font_size: _,
+        bold?: _,
+        italic?: _,
+        monospace?: _,
+        underline?: _
+      )
+  end)
+  # Clamped menu height ~238 -> ry ~518; item 0 ("back", enabled) is 524..550, item 1 ("forward", disabled) is 550..576
+  assert hit_test_context_menu(cm, 1024.0, 760.0, 900.0, 530.0) == Some((0, "back"))
+  # Disabled Forward item (index 1) returns None
+  assert hit_test_context_menu(cm, 1024.0, 760.0, 900.0, 556.0) is None
+  idx_u = url_editor_click_index(None, st.url_editor, 1024.0, 155.0)
+  assert idx_u > 0 and idx_u < st.url_editor.text.char_count
 end

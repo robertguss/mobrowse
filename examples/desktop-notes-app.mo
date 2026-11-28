@@ -370,10 +370,35 @@ fn handle_notes_event(st: NotesState, ev: Desktop.AppEvent) : Desktop.DesktopAct
       .AppCheckboxToggled(name: _, value: _, checked?: _) | Desktop.AppKeyPressed(
         key: _,
         modifiers: _
-      ) | Desktop.AppFileDropped(path: _) | Desktop.AppResized(width: _, height: _): Desktop.Keep(
-        state: st
-      )
+      ) | Desktop.AppFileDropped(path: _) | Desktop.AppResized(width: _, height: _) | Desktop
+      .AppTick(tick: _): Desktop.Keep(state: st)
+    Desktop.AppMenuTriggered(id: mid):
+      if mid == "file.new"
+        var upd = st
+        upd.selected_id = None
+        upd.draft_title = ""
+        upd.draft_body = ""
+        upd.draft_category = "General"
+        upd.status = "Composing new note"
+        return Desktop.Update(state: upd)
+      else if mid == "file.quit"
+        return Desktop.Quit(exit_code: 0, state: st)
+      end
+      Desktop.Keep(state: st)
   end
+end
+
+fn notes_app_menus() : List(Display.Menu)
+  [
+    Display.menu(
+      "File",
+      [
+        Display.menu_item("file.new", "New Note", "CmdOrCtrl+N"),
+        Display.menu_separator(),
+        Display.menu_item("file.quit", "Quit", "CmdOrCtrl+Q")
+      ]
+    )
+  ]
 end
 
 fn main(display: Display, sqlite: Sqlite) : Int
@@ -386,7 +411,15 @@ fn main(display: Display, sqlite: Sqlite) : Int
     Error(_): return 2
   end
   spec = Desktop.default_app_spec("Mo Notes", 900, 640)
-  case Desktop.run_html_app(display, spec, init_state(db), render_notes_html, handle_notes_event)
+  opts = Desktop.DesktopAppOptions(menus: notes_app_menus(), tick_interval_ms: 0, custom_fonts: [])
+  case Desktop.run_html_app_with_options(
+    display,
+    spec,
+    opts,
+    init_state(db),
+    render_notes_html,
+    handle_notes_event
+  )
     Ok((code, _)): code
     Error(_): 3
   end
@@ -442,16 +475,23 @@ test "desktop notes app CRUD and search roundtrip with Display.fake and Sqlite.i
   assert s3.notes.size == 1
   assert (s3.notes.first or stop "note").body == "Apples\nand oats"
 
-  # Drive actual Display window loop with seeded close event to verify rendering end to end.
-  disp = Display.fake([Display.CloseRequested])
-  res = Desktop.run_html_app(
+  # Drive actual Display window loop with MenuTriggered + CloseRequested via run_html_app_with_options.
+  disp = Display.fake([
+    Display.MenuTriggered(id: "file.new"),
+    Display.MenuTriggered(id: "file.quit")
+  ])
+  opts = Desktop.DesktopAppOptions(menus: notes_app_menus(), tick_interval_ms: 0, custom_fonts: [])
+  res = Desktop.run_html_app_with_options(
     disp,
     Desktop.default_app_spec("Mo Notes Test", 860, 620),
+    opts,
     s2,
     render_notes_html,
     handle_notes_event
   )
-  assert res is Ok((0, _))
+  assert res is Ok((0, s_quit))
+  assert s_quit.selected_id is None
+  assert s_quit.draft_title == ""
 
   nid_to_del = s3.selected_id or stop "selected id"
   s4 = case handle_notes_event(

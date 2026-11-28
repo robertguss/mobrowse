@@ -475,6 +475,17 @@ test "v0.3: pure-Mo PNG & SVG rendering, overflow clipping, flex-wrap/shrink, mi
         italic?: _,
         monospace?: _,
         underline?: _
+      ) | Paint.DrawTextFont(
+        x: _,
+        y: _,
+        text: t,
+        font_family: _,
+        color: col,
+        font_size: _,
+        bold?: _,
+        italic?: _,
+        monospace?: _,
+        underline?: _
       ): t.contains?("Clipped Card") and col == "#0f172a"
       Paint.FillRect(x: _, y: _, w: _, h: _, color: _, radius: _) | Paint.FillLinearGradient(
         x: _,
@@ -559,6 +570,17 @@ test "v0.3: pure-Mo PNG & SVG rendering, overflow clipping, flex-wrap/shrink, mi
           x: _,
           y: _,
           text: _,
+          color: _,
+          font_size: _,
+          bold?: _,
+          italic?: _,
+          monospace?: _,
+          underline?: _
+        ) | Paint.DrawTextFont(
+          x: _,
+          y: _,
+          text: _,
+          font_family: _,
           color: _,
           font_size: _,
           bold?: _,
@@ -653,6 +675,17 @@ test "v0.4: baseline JPEG, inline chrome, float/clear, opacity, ::before/::after
         x: _,
         y: _,
         text: t,
+        color: _,
+        font_size: _,
+        bold?: _,
+        italic?: _,
+        monospace?: _,
+        underline?: _
+      ) | Paint.DrawTextFont(
+        x: _,
+        y: _,
+        text: t,
+        font_family: _,
         color: _,
         font_size: _,
         bold?: _,

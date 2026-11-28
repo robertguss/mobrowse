@@ -38,7 +38,9 @@ fn render_html(html: Text, css: Text, viewport_w: Float, viewport_h: Float) : Se
     js_state: Js.empty_state(),
     viewport_w: viewport_w,
     viewport_h: viewport_h,
-    scroll_y: 0.0
+    scroll_y: 0.0,
+    loaded_fonts: [],
+    container_scrolls: {}
   )
   Session.render_with_doc(st, doc)
 end

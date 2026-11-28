@@ -3,6 +3,7 @@ module Mobrowse.Paint
 expose PaintCmd(..),
 HitKind(..),
 HitRegion(..),
+ScrollRegion(..),
 LoadedImage(..),
 DisplayList(..),
 DisplayListDiff(..),
@@ -10,6 +11,9 @@ paint,
 paint_with_images,
 paint_with_state,
 paint_with_interactive,
+paint_with_scroll,
+translate_paint_cmd,
+translate_hit_region,
 hit_test,
 diff_display_lists,
 to_svg,
@@ -48,6 +52,18 @@ enum PaintCmd
     x: Float,
     y: Float,
     text: Text,
+    color: Text,
+    font_size: Float,
+    bold?: Bool,
+    italic?: Bool,
+    monospace?: Bool,
+    underline?: Bool
+  )
+  DrawTextFont(
+    x: Float,
+    y: Float,
+    text: Text,
+    font_family: Text,
     color: Text,
     font_size: Float,
     bold?: Bool,
@@ -113,6 +129,17 @@ struct HitRegion
   label: Text
 end
 
+## Scrollable `overflow: auto` / `overflow: scroll` container viewport and content bounds.
+struct ScrollRegion
+  node_id: Int
+  x: Float
+  y: Float
+  w: Float
+  h: Float
+  content_w: Float
+  content_h: Float
+end
+
 ## Complete rendered page frame sent to CLI, tests, SVG export, or the Canvas Viewer.
 struct DisplayList
   width: Float
@@ -120,6 +147,8 @@ struct DisplayList
   bg_color: Text
   commands: List(PaintCmd)
   hit_regions: List(HitRegion)
+  scroll_regions: List(ScrollRegion)
+  has_sticky?: Bool
 end
 
 ## Structural diff between two `DisplayList` frames for regression testing and snapshot inspection.
@@ -339,7 +368,7 @@ end
 fn unpack_paint_style(st: Style.ComputedStyle) : (
   (Style.Display, Css.Color, Option(Css.Color), Option(Css.LinearGradient), Option(Text)),
   (Css.Color, Style.Edges, Float, Option(Css.BoxShadow)),
-  (Float, Bool, Bool, Bool, Bool, Bool)
+  (Float, Bool, Bool, Bool, Bool, Bool, Text)
 )
   case st
     Style.ComputedStyle(
@@ -362,12 +391,14 @@ fn unpack_paint_style(st: Style.ComputedStyle) : (
       min_height: _,
       max_height: _,
       overflow_hidden?: _,
+      overflow_scroll?: _,
       font_size: fs,
       line_height: _,
       bold?: bo,
       italic?: it,
       underline?: un,
       monospace?: mo,
+      font_family: ff,
       text_align: _,
       box_sizing: _,
       flex_dir: _,
@@ -401,7 +432,47 @@ fn unpack_paint_style(st: Style.ComputedStyle) : (
       after_content: _,
       visibility_hidden?: vh,
       custom_props: _
-    ): ((d, col, bg_c, bg_g, bg_u), (brd_c, brd_w, brd_r, sh), (fs, bo, it, un, mo, vh))
+    ): ((d, col, bg_c, bg_g, bg_u), (brd_c, brd_w, brd_r, sh), (fs, bo, it, un, mo, vh, ff))
+  end
+end
+
+fn make_text_cmd(
+  x: Float,
+  y: Float,
+  text: Text,
+  color: Text,
+  font_size: Float,
+  bold?: Bool,
+  italic?: Bool,
+  monospace?: Bool,
+  underline?: Bool,
+  font_family: Text
+) : PaintCmd
+  if font_family.empty?
+    DrawText(
+      x: x,
+      y: y,
+      text: text,
+      color: color,
+      font_size: font_size,
+      bold?: bold?,
+      italic?: italic?,
+      monospace?: monospace?,
+      underline?: underline?
+    )
+  else
+    DrawTextFont(
+      x: x,
+      y: y,
+      text: text,
+      font_family: font_family,
+      color: color,
+      font_size: font_size,
+      bold?: bold?,
+      italic?: italic?,
+      monospace?: monospace?,
+      underline?: underline?
+    )
   end
 end
 
@@ -452,6 +523,7 @@ fn emit_box_self(
   italic? = u_c.2
   under? = u_c.3
   mono? = u_c.4
+  font_fam = u_c.6
 
   var out_cmds = []
   var out_hits = []
@@ -535,16 +607,17 @@ fn emit_box_self(
       if not txt.trim.empty?
         col = Css.color_to_css(col_v)
         out_cmds = out_cmds.append(
-          DrawText(
-            x: lb.content.x,
-            y: lb.content.y,
-            text: txt,
-            color: col,
-            font_size: fs,
-            bold?: bold?,
-            italic?: italic?,
-            monospace?: mono?,
-            underline?: under?
+          make_text_cmd(
+            lb.content.x,
+            lb.content.y,
+            txt,
+            col,
+            fs,
+            bold?,
+            italic?,
+            mono?,
+            under?,
+            font_fam
           )
         )
         if (node_links.get(lb.node_id) or None) is Some((aid, href))
@@ -1014,13 +1087,8 @@ fn emit_box_self(
 end
 
 fn unpack_sc_flags(st: Style.ComputedStyle) : (
-  Bool,
-  Float,
-  Css.Position,
-  Option(Int),
-  Bool,
-  Float,
-  Float
+  (Bool, Float, Css.Position, Option(Int)),
+  (Bool, Bool, Float, Float)
 )
   case st
     Style.ComputedStyle(
@@ -1043,12 +1111,14 @@ fn unpack_sc_flags(st: Style.ComputedStyle) : (
       min_height: _,
       max_height: _,
       overflow_hidden?: ovh?,
+      overflow_scroll?: ovs?,
       font_size: _,
       line_height: _,
       bold?: _,
       italic?: _,
       underline?: _,
       monospace?: _,
+      font_family: _,
       text_align: _,
       box_sizing: _,
       flex_dir: _,
@@ -1082,8 +1152,258 @@ fn unpack_sc_flags(st: Style.ComputedStyle) : (
       after_content: _,
       visibility_hidden?: vh?,
       custom_props: _
-    ): (vh?, op, pos, zi, ovh?, br, bw.left)
+    ): ((vh?, op, pos, zi), (ovh?, ovs?, br, bw.left))
   end
+end
+
+fn clamp_f(v: Float, lo: Float, hi: Float) : Float
+  min_f(max_f(v, lo), hi)
+end
+
+## Shifts a `PaintCmd`'s screen coordinates by `(dx, dy)`.
+fn translate_paint_cmd(cmd: PaintCmd, dx: Float, dy: Float) : PaintCmd
+  case cmd
+    FillRect(x: x, y: y, w: w, h: h, color: c, radius: r): FillRect(
+      x: x + dx,
+      y: y + dy,
+      w: w,
+      h: h,
+      color: c,
+      radius: r
+    )
+    FillLinearGradient(x: x, y: y, w: w, h: h, radius: r, angle_deg: a, stops: s): FillLinearGradient(
+      x: x + dx,
+      y: y + dy,
+      w: w,
+      h: h,
+      radius: r,
+      angle_deg: a,
+      stops: s
+    )
+    StrokeRect(x: x, y: y, w: w, h: h, color: c, line_width: lw, radius: r): StrokeRect(
+      x: x + dx,
+      y: y + dy,
+      w: w,
+      h: h,
+      color: c,
+      line_width: lw,
+      radius: r
+    )
+    DrawText(
+      x: x,
+      y: y,
+      text: t,
+      color: c,
+      font_size: fs,
+      bold?: b,
+      italic?: it,
+      monospace?: mo,
+      underline?: ul
+    ): DrawText(
+      x: x + dx,
+      y: y + dy,
+      text: t,
+      color: c,
+      font_size: fs,
+      bold?: b,
+      italic?: it,
+      monospace?: mo,
+      underline?: ul
+    )
+    DrawTextFont(
+      x: x,
+      y: y,
+      text: t,
+      font_family: ff,
+      color: c,
+      font_size: fs,
+      bold?: b,
+      italic?: it,
+      monospace?: mo,
+      underline?: ul
+    ): DrawTextFont(
+      x: x + dx,
+      y: y + dy,
+      text: t,
+      font_family: ff,
+      color: c,
+      font_size: fs,
+      bold?: b,
+      italic?: it,
+      monospace?: mo,
+      underline?: ul
+    )
+    DrawLine(x1: x1, y1: y1, x2: x2, y2: y2, color: c, line_width: lw): DrawLine(
+      x1: x1 + dx,
+      y1: y1 + dy,
+      x2: x2 + dx,
+      y2: y2 + dy,
+      color: c,
+      line_width: lw
+    )
+    PushClip(x: x, y: y, w: w, h: h, radius: r): PushClip(
+      x: x + dx,
+      y: y + dy,
+      w: w,
+      h: h,
+      radius: r
+    )
+    PopClip: PopClip
+    PushOpacity(alpha: a): PushOpacity(alpha: a)
+    PopOpacity: PopOpacity
+    BoxShadow(x: x, y: y, w: w, h: h, radius: r, dx: sdx, dy: sdy, blur: bl, color: c): BoxShadow(
+      x: x + dx,
+      y: y + dy,
+      w: w,
+      h: h,
+      radius: r,
+      dx: sdx,
+      dy: sdy,
+      blur: bl,
+      color: c
+    )
+    FillCircle(cx: cx, cy: cy, r: r, color: c): FillCircle(cx: cx + dx, cy: cy + dy, r: r, color: c)
+    StrokeCircle(cx: cx, cy: cy, r: r, color: c, line_width: lw): StrokeCircle(
+      cx: cx + dx,
+      cy: cy + dy,
+      r: r,
+      color: c,
+      line_width: lw
+    )
+    DrawPolyline(points: pts, fill_color: fc, stroke_color: sc, line_width: lw, closed?: cl): DrawPolyline(
+      points: pts.map(fn(p) (p.0 + dx, p.1 + dy) end),
+      fill_color: fc,
+      stroke_color: sc,
+      line_width: lw,
+      closed?: cl
+    )
+    DrawImage(x: x, y: y, w: w, h: h, img_w: iw, img_h: ih, rgba_b64: b64, alt: alt): DrawImage(
+      x: x + dx,
+      y: y + dy,
+      w: w,
+      h: h,
+      img_w: iw,
+      img_h: ih,
+      rgba_b64: b64,
+      alt: alt
+    )
+  end
+end
+
+## Shifts a `HitRegion`'s bounding rectangle by `(dx, dy)`.
+fn translate_hit_region(hr: HitRegion, dx: Float, dy: Float) : HitRegion
+  var out = hr
+  out.x = hr.x + dx
+  out.y = hr.y + dy
+  out
+end
+
+fn translate_cmds_hits(cmds: List(PaintCmd), hits: List(HitRegion), dx: Float, dy: Float) : (
+  List(PaintCmd),
+  List(HitRegion)
+)
+  return (cmds, hits) if dx == 0.0 and dy == 0.0
+  (
+    cmds.map(fn(c) translate_paint_cmd(c, dx, dy) end),
+    hits.map(fn(h) translate_hit_region(h, dx, dy) end)
+  )
+end
+
+fn translate_scroll_regions(regs: List(ScrollRegion), dx: Float, dy: Float) : List(ScrollRegion)
+  return regs if dx == 0.0 and dy == 0.0
+  regs.map(fn(sr)
+    var out = sr
+    out.x = sr.x + dx
+    out.y = sr.y + dy
+    out
+  end)
+end
+
+fn measure_descendant_content_size(tree: Layout.LayoutTree, parent_lb: Layout.LayoutBox) : (
+  Float,
+  Float
+)
+  pb = parent_lb.padding_box
+  var max_cw = pb.w
+  var max_ch = pb.h
+  var work = parent_lb.children
+  while not work.empty?
+    cid = work.last or 0
+    work = work.take(work.size - 1)
+    if tree.boxes.get(cid) is Some(cb)
+      cw = cb.border_box.x + cb.border_box.w - pb.x
+      ch = cb.border_box.y + cb.border_box.h - pb.y
+      if cw > max_cw
+        max_cw = cw
+      end
+      if ch > max_ch
+        max_ch = ch
+      end
+      for gcid in cb.children
+        work = work.append(gcid)
+      end
+    end
+  end
+  (max_cw, max_ch)
+end
+
+fn paint_scrollbar_cmds(pb: Layout.Rect, content_w: Float, content_h: Float, sx: Float, sy: Float) : List(
+  PaintCmd
+)
+  var out = []
+  if content_h > pb.h + 0.5 and pb.h > 8.0 and pb.w > 8.0
+    max_sy = max_f(content_h - pb.h, 1.0)
+    thumb_h = clamp_f((pb.h / content_h) * pb.h, 18.0, max_f(pb.h - 4.0, 18.0))
+    track_h = max_f(pb.h - thumb_h - 4.0, 0.0)
+    thumb_y = pb.y + 2.0 + (sy / max_sy) * track_h
+    out = out.append(
+      FillRect(
+        x: pb.x + pb.w - 6.0,
+        y: thumb_y,
+        w: 4.0,
+        h: thumb_h,
+        color: "rgba(100, 116, 139, 0.45)",
+        radius: 2.0
+      )
+    )
+  end
+  if content_w > pb.w + 0.5 and pb.w > 8.0 and pb.h > 8.0
+    max_sx = max_f(content_w - pb.w, 1.0)
+    thumb_w = clamp_f((pb.w / content_w) * pb.w, 18.0, max_f(pb.w - 4.0, 18.0))
+    track_w = max_f(pb.w - thumb_w - 4.0, 0.0)
+    thumb_x = pb.x + 2.0 + (sx / max_sx) * track_w
+    out = out.append(
+      FillRect(
+        x: thumb_x,
+        y: pb.y + pb.h - 6.0,
+        w: thumb_w,
+        h: 4.0,
+        color: "rgba(100, 116, 139, 0.45)",
+        radius: 2.0
+      )
+    )
+  end
+  out
+end
+
+fn resolve_sticky_shift(
+  st: Style.ComputedStyle,
+  lb: Layout.LayoutBox,
+  cb_bottom: Float,
+  scroll_y: Float
+) : Float
+  top_px = case st.top
+    Some(Css.LenPx(v)): v
+    Some(Css.LenEm(v)): v * st.font_size
+    Some(Css.LenRem(v)): v * 16.0
+    Some(Css.LenPercent(_)) | Some(Css.LenAuto) | Some(Css.LenCalc(_)) | None: return 0.0
+  end
+  orig_y = lb.border_box.y
+  desired_y = scroll_y + top_px
+  return 0.0 if desired_y <= orig_y
+  max_y = max_f(cb_bottom - lb.border_box.h, orig_y)
+  clamped_y = min_f(desired_y, max_y)
+  clamped_y - orig_y
 end
 
 fn paint_stacking_context(
@@ -1094,16 +1414,21 @@ fn paint_stacking_context(
   open_details: Set(Int),
   clickable_nodes: Set(Int),
   tree: Layout.LayoutTree,
-  sc_box_id: Int
-) : (List(PaintCmd), List(HitRegion))
+  sc_box_id: Int,
+  container_scrolls: Map(Int, (Float, Float)),
+  viewport_scroll_y: Float,
+  cb_bounds: (Float, Float)
+) : (List(PaintCmd), List(HitRegion), List(ScrollRegion))
   lb = case tree.boxes.get(sc_box_id)
     Some(b): b
-    None: return ([], [])
+    None: return ([], [], [])
   end
   st = Style.style_of(styles, lb.node_id)
-  (st_vh?, st_op, _, _, st_ovh?, st_br, st_bw_left) = unpack_sc_flags(st)
+  (sc_f, sc_box) = unpack_sc_flags(st)
+  (st_vh?, st_op, st_pos, _) = sc_f
+  (st_ovh?, st_ovs?, st_br, st_bw_left) = sc_box
   if st_vh? or st_op <= 0.0
-    return ([], [])
+    return ([], [], [])
   end
 
   (self_cmds, self_hits) = emit_box_self(
@@ -1120,6 +1445,12 @@ fn paint_stacking_context(
   )
   opacity_layer? = lb.node_id != 0 and st_op > 0.0 and st_op < 1.0
   clip? = st_ovh? and lb.node_id != 0 and lb.padding_box.w > 0.0 and lb.padding_box.h > 0.0
+  self_cb_top = if lb.node_id == 0: 0.0 else: lb.content.y
+  self_cb_bot = if lb.node_id == 0
+    max_f(tree.content_height, cb_bounds.1)
+  else
+    max_f(lb.content.y + lb.content.h, lb.border_box.y + lb.border_box.h)
+  end
 
   var neg_scs = []
   var pos_scs = []
@@ -1127,38 +1458,41 @@ fn paint_stacking_context(
   var norm_hits = []
   var auto_cmds = []
   var auto_hits = []
+  var out_scroll_regions = []
 
   var work = []
   var ci = lb.children.size - 1
   while ci >= 0
     if lb.children.get(ci) is Some(cid)
-      work = work.append((cid, false))
+      work = work.append((cid, false, self_cb_top, self_cb_bot))
     end
     ci -= 1
   end
 
   while not work.empty?
-    (cid, in_pos_auto?) = work.last or (0, false)
+    (cid, in_pos_auto?, c_cb_top, c_cb_bot) = work.last or (0, false, 0.0, self_cb_bot)
     work = work.take(work.size - 1)
     cb = case tree.boxes.get(cid)
       Some(b): b
       None: continue
     end
     cst = Style.style_of(styles, cb.node_id)
-    (c_vh?, c_op, c_pos, c_zi, c_ovh?, _, _) = unpack_sc_flags(cst)
+    (c_f, c_box) = unpack_sc_flags(cst)
+    (c_vh?, c_op, c_pos, c_zi) = c_f
+    (c_ovh?, _, _, _) = c_box
     if c_vh? or c_op <= 0.0
       continue
     end
     if c_pos != Css.PosStatic and c_zi is Some(z)
       if z < 0
-        neg_scs = neg_scs.append((z, cid))
+        neg_scs = neg_scs.append((z, cid, (c_cb_top, c_cb_bot)))
       else
-        pos_scs = pos_scs.append((z, cid))
+        pos_scs = pos_scs.append((z, cid, (c_cb_top, c_cb_bot)))
       end
-    else if (c_ovh? and cb.node_id != 0 and cb.padding_box.w > 0.0 and cb.padding_box.h > 0.0) or (
-      cb.node_id != 0 and c_op > 0.0 and c_op < 1.0
-    )
-      (sub_c, sub_h) = paint_stacking_context(
+    else if c_pos == Css.PosSticky or (
+      c_ovh? and cb.node_id != 0 and cb.padding_box.w > 0.0 and cb.padding_box.h > 0.0
+    ) or (cb.node_id != 0 and c_op > 0.0 and c_op < 1.0)
+      (sub_c, sub_h, sub_r) = paint_stacking_context(
         doc,
         styles,
         node_links,
@@ -1166,23 +1500,19 @@ fn paint_stacking_context(
         open_details,
         clickable_nodes,
         tree,
-        cid
+        cid,
+        container_scrolls,
+        viewport_scroll_y,
+        (c_cb_top, c_cb_bot)
       )
+      out_scroll_regions = out_scroll_regions.concat(sub_r)
       pos_auto? = in_pos_auto? or c_pos != Css.PosStatic
       if pos_auto?
-        if not sub_c.empty?
-          auto_cmds = auto_cmds.concat(sub_c)
-        end
-        if not sub_h.empty?
-          auto_hits = auto_hits.concat(sub_h)
-        end
+        auto_cmds = auto_cmds.concat(sub_c)
+        auto_hits = auto_hits.concat(sub_h)
       else
-        if not sub_c.empty?
-          norm_cmds = norm_cmds.concat(sub_c)
-        end
-        if not sub_h.empty?
-          norm_hits = norm_hits.concat(sub_h)
-        end
+        norm_cmds = norm_cmds.concat(sub_c)
+        norm_hits = norm_hits.concat(sub_h)
       end
     else
       (c2, h2) = emit_box_self(
@@ -1199,27 +1529,89 @@ fn paint_stacking_context(
       )
       pos_auto? = in_pos_auto? or c_pos != Css.PosStatic
       if pos_auto?
-        if not c2.empty?
-          auto_cmds = auto_cmds.concat(c2)
-        end
-        if not h2.empty?
-          auto_hits = auto_hits.concat(h2)
-        end
+        auto_cmds = auto_cmds.concat(c2)
+        auto_hits = auto_hits.concat(h2)
       else
-        if not c2.empty?
-          norm_cmds = norm_cmds.concat(c2)
-        end
-        if not h2.empty?
-          norm_hits = norm_hits.concat(h2)
-        end
+        norm_cmds = norm_cmds.concat(c2)
+        norm_hits = norm_hits.concat(h2)
       end
+      next_cb_top = cb.content.y
+      next_cb_bot = max_f(cb.content.y + cb.content.h, cb.border_box.y + cb.border_box.h)
       var gj = cb.children.size - 1
       while gj >= 0
         if cb.children.get(gj) is Some(gcid)
-          work = work.append((gcid, pos_auto?))
+          work = work.append((gcid, pos_auto?, next_cb_top, next_cb_bot))
         end
         gj -= 1
       end
+    end
+  end
+
+  var inner_cmds = []
+  var inner_hits = []
+  neg_sorted = neg_scs.sort_by(fn(p) p.0 end)
+  for (_, child_sc, ch_bounds) in neg_sorted
+    (nc, nh, nr) = paint_stacking_context(
+      doc,
+      styles,
+      node_links,
+      images,
+      open_details,
+      clickable_nodes,
+      tree,
+      child_sc,
+      container_scrolls,
+      viewport_scroll_y,
+      ch_bounds
+    )
+    inner_cmds = inner_cmds.concat(nc)
+    inner_hits = inner_hits.concat(nh)
+    out_scroll_regions = out_scroll_regions.concat(nr)
+  end
+  inner_cmds = inner_cmds.concat(norm_cmds).concat(auto_cmds)
+  inner_hits = inner_hits.concat(norm_hits).concat(auto_hits)
+  pos_sorted = pos_scs.sort_by(fn(p) p.0 end)
+  for (_, child_sc, ch_bounds) in pos_sorted
+    (nc, nh, nr) = paint_stacking_context(
+      doc,
+      styles,
+      node_links,
+      images,
+      open_details,
+      clickable_nodes,
+      tree,
+      child_sc,
+      container_scrolls,
+      viewport_scroll_y,
+      ch_bounds
+    )
+    inner_cmds = inner_cmds.concat(nc)
+    inner_hits = inner_hits.concat(nh)
+    out_scroll_regions = out_scroll_regions.concat(nr)
+  end
+
+  if st_ovs? and clip?
+    pb = lb.padding_box
+    (max_cw, max_ch) = measure_descendant_content_size(tree, lb)
+    if max_cw > pb.w + 0.5 or max_ch > pb.h + 0.5
+      reg = ScrollRegion(
+        node_id: lb.node_id,
+        x: pb.x,
+        y: pb.y,
+        w: pb.w,
+        h: pb.h,
+        content_w: max_cw,
+        content_h: max_ch
+      )
+      (raw_sx, raw_sy) = container_scrolls.get(lb.node_id) or (0.0, 0.0)
+      sx = clamp_f(raw_sx, 0.0, max_f(max_cw - pb.w, 0.0))
+      sy = clamp_f(raw_sy, 0.0, max_f(max_ch - pb.h, 0.0))
+      (tc, th) = translate_cmds_hits(inner_cmds, inner_hits, 0.0 - sx, 0.0 - sy)
+      inner_cmds = tc.concat(paint_scrollbar_cmds(pb, max_cw, max_ch, sx, sy))
+      inner_hits = th
+      out_scroll_regions = translate_scroll_regions(out_scroll_regions, 0.0 - sx, 0.0 - sy).append(
+        reg
+      )
     end
   end
 
@@ -1228,74 +1620,66 @@ fn paint_stacking_context(
   else
     self_cmds
   end
-  var out_hits = self_hits
   if clip?
     pb = lb.padding_box
     inner_r = max_f(st_br - st_bw_left, 0.0)
     out_cmds = out_cmds.append(PushClip(x: pb.x, y: pb.y, w: pb.w, h: pb.h, radius: inner_r))
   end
-
-  neg_sorted = neg_scs.sort_by(fn(p) p.0 end)
-  for (_, child_sc) in neg_sorted
-    (nc, nh) = paint_stacking_context(
-      doc,
-      styles,
-      node_links,
-      images,
-      open_details,
-      clickable_nodes,
-      tree,
-      child_sc
-    )
-    if not nc.empty?
-      out_cmds = out_cmds.concat(nc)
-    end
-    if not nh.empty?
-      out_hits = out_hits.concat(nh)
-    end
-  end
-
-  if not norm_cmds.empty?
-    out_cmds = out_cmds.concat(norm_cmds)
-  end
-  if not norm_hits.empty?
-    out_hits = out_hits.concat(norm_hits)
-  end
-  if not auto_cmds.empty?
-    out_cmds = out_cmds.concat(auto_cmds)
-  end
-  if not auto_hits.empty?
-    out_hits = out_hits.concat(auto_hits)
-  end
-
-  pos_sorted = pos_scs.sort_by(fn(p) p.0 end)
-  for (_, child_sc) in pos_sorted
-    (nc, nh) = paint_stacking_context(
-      doc,
-      styles,
-      node_links,
-      images,
-      open_details,
-      clickable_nodes,
-      tree,
-      child_sc
-    )
-    if not nc.empty?
-      out_cmds = out_cmds.concat(nc)
-    end
-    if not nh.empty?
-      out_hits = out_hits.concat(nh)
-    end
-  end
-
+  out_cmds = out_cmds.concat(inner_cmds)
   if clip?
     out_cmds = out_cmds.append(PopClip)
   end
   if opacity_layer?
     out_cmds = out_cmds.append(PopOpacity)
   end
+  out_hits = self_hits.concat(inner_hits)
 
-  (out_cmds, out_hits)
+  if st_pos == Css.PosSticky
+    sticky_dy = resolve_sticky_shift(st, lb, cb_bounds.1, viewport_scroll_y)
+    if sticky_dy != 0.0
+      (sc_c, sc_h) = translate_cmds_hits(out_cmds, out_hits, 0.0, sticky_dy)
+      return (sc_c, sc_h, translate_scroll_regions(out_scroll_regions, 0.0, sticky_dy))
+    end
+  end
+
+  (out_cmds, out_hits, out_scroll_regions)
+end
+
+## Generates a `DisplayList` with container scroll offsets and `position: sticky` viewport scroll applied.
+fn paint_with_scroll(
+  doc: Dom.Document,
+  styles: Style.StyleTree,
+  layout: Layout.LayoutTree,
+  images: Map(Text, LoadedImage),
+  open_details: Set(Int),
+  clickable_nodes: Set(Int),
+  container_scrolls: Map(Int, (Float, Float)),
+  viewport_scroll_y: Float
+) : DisplayList
+  bg = root_canvas_bg(doc, styles)
+  node_links = compute_node_links(doc)
+  (cmds, hits, scroll_regs) = paint_stacking_context(
+    doc,
+    styles,
+    node_links,
+    images,
+    open_details,
+    clickable_nodes,
+    layout,
+    layout.root,
+    container_scrolls,
+    viewport_scroll_y,
+    (0.0, layout.content_height)
+  )
+  DisplayList(
+    width: layout.viewport_w,
+    height: layout.content_height,
+    bg_color: bg,
+    commands: cmds,
+    hit_regions: hits,
+    scroll_regions: scroll_regs,
+    has_sticky?: Style.has_sticky?(styles)
+  )
 end
 
 ## Generates a `DisplayList` and hit regions with decoded images, `<details>`, and interactive JS clickable nodes.
@@ -1307,25 +1691,7 @@ fn paint_with_interactive(
   open_details: Set(Int),
   clickable_nodes: Set(Int)
 ) : DisplayList
-  bg = root_canvas_bg(doc, styles)
-  node_links = compute_node_links(doc)
-  (cmds, hits) = paint_stacking_context(
-    doc,
-    styles,
-    node_links,
-    images,
-    open_details,
-    clickable_nodes,
-    layout,
-    layout.root
-  )
-  DisplayList(
-    width: layout.viewport_w,
-    height: layout.content_height,
-    bg_color: bg,
-    commands: cmds,
-    hit_regions: hits
-  )
+  paint_with_scroll(doc, styles, layout, images, open_details, clickable_nodes, {}, 0.0)
 end
 
 ## Generates a `DisplayList` and hit regions with decoded images and interactive `<details>` open state.
@@ -1396,6 +1762,18 @@ fn paint_cmd_sig(cmd: PaintCmd) : Text
       monospace?: mo,
       underline?: un
     ): "DT:#{x.round}:#{y.round}:#{t}:#{c}:#{fs}:#{bo}:#{it}:#{mo}:#{un}"
+    DrawTextFont(
+      x: x,
+      y: y,
+      text: t,
+      font_family: ff,
+      color: c,
+      font_size: fs,
+      bold?: bo,
+      italic?: it,
+      monospace?: mo,
+      underline?: un
+    ): "DTF:#{x.round}:#{y.round}:#{ff}:#{t}:#{c}:#{fs}:#{bo}:#{it}:#{mo}:#{un}"
     DrawLine(x1: x1, y1: y1, x2: x2, y2: y2, color: c, line_width: lw): "DL:#{x1.round}:#{y1.round}:#{x2
       .round}:#{y2.round}:#{c}:#{lw}"
     PushClip(x: x, y: y, w: w, h: h, radius: r): "PC:#{x.round}:#{y.round}:#{w.round}:#{h.round}:#{r
@@ -1443,6 +1821,17 @@ fn count_rects_and_imgs(cmds: List(PaintCmd)) : (Int, Int)
         x: _,
         y: _,
         text: _,
+        color: _,
+        font_size: _,
+        bold?: _,
+        italic?: _,
+        monospace?: _,
+        underline?: _
+      ) | DrawTextFont(
+        x: _,
+        y: _,
+        text: _,
+        font_family: _,
         color: _,
         font_size: _,
         bold?: _,
@@ -1507,6 +1896,20 @@ fn diff_display_lists(before: DisplayList, after: DisplayList) : DisplayListDiff
           underline?: _
         )
         text_added = text_added.append(t)
+      else if cmd is
+        DrawTextFont(
+          x: _,
+          y: _,
+          text: t,
+          font_family: _,
+          color: _,
+          font_size: _,
+          bold?: _,
+          italic?: _,
+          monospace?: _,
+          underline?: _
+        )
+        text_added = text_added.append(t)
       end
     end
   end
@@ -1524,6 +1927,20 @@ fn diff_display_lists(before: DisplayList, after: DisplayList) : DisplayListDiff
           x: _,
           y: _,
           text: t,
+          color: _,
+          font_size: _,
+          bold?: _,
+          italic?: _,
+          monospace?: _,
+          underline?: _
+        )
+        text_removed = text_removed.append(t)
+      else if cmd is
+        DrawTextFont(
+          x: _,
+          y: _,
+          text: t,
+          font_family: _,
           color: _,
           font_size: _,
           bold?: _,
@@ -1704,6 +2121,29 @@ fn to_svg(dl: DisplayList) : Text
             t
           )}</text>"
         )
+      DrawTextFont(
+        x: x,
+        y: y,
+        text: t,
+        font_family: fam,
+        color: c,
+        font_size: fs,
+        bold?: b,
+        italic?: it,
+        monospace?: mono,
+        underline?: u
+      ):
+        fb = if mono: "ui-monospace, monospace" else: "system-ui, sans-serif"
+        ff = if fam.empty?: fb else: "#{escape_xml(fam)}, #{fb}"
+        fw = if b: "bold" else: "normal"
+        fst = if it: "italic" else: "normal"
+        td = if u: "underline" else: "none"
+        baseline_y = y + fs * 0.85
+        lines = lines.append(
+          "  <text x=\"#{x}\" y=\"#{baseline_y}\" fill=\"#{escape_xml(c)}\" font-family=\"#{ff}\" font-size=\"#{fs}\" font-weight=\"#{fw}\" font-style=\"#{fst}\" text-decoration=\"#{td}\">#{escape_xml(
+            t
+          )}</text>"
+        )
     end
   end
   while group_depth > 0
@@ -1770,12 +2210,14 @@ fn unpack_plain_style(st: Style.ComputedStyle) : (Style.Display, Bool, Bool)
       min_height: _,
       max_height: _,
       overflow_hidden?: _,
+      overflow_scroll?: _,
       font_size: _,
       line_height: _,
       bold?: _,
       italic?: _,
       underline?: _,
       monospace?: _,
+      font_family: _,
       text_align: _,
       box_sizing: _,
       flex_dir: _,
@@ -1991,6 +2433,17 @@ test "z-index stacking order governs both PaintCmd draw order and HitRegion hit 
         italic?: _,
         monospace?: _,
         underline?: _
+      ) | DrawTextFont(
+        x: _,
+        y: _,
+        text: _,
+        font_family: _,
+        color: _,
+        font_size: _,
+        bold?: _,
+        italic?: _,
+        monospace?: _,
+        underline?: _
       ) | DrawLine(x1: _, y1: _, x2: _, y2: _, color: _, line_width: _) | PushClip(
         x: _,
         y: _,
@@ -2155,6 +2608,17 @@ test "textarea paints clipped multi-line DrawText commands and select shows drop
         italic?: _,
         monospace?: _,
         underline?: _
+      ) | DrawTextFont(
+        x: _,
+        y: y,
+        text: t,
+        font_family: _,
+        color: _,
+        font_size: _,
+        bold?: _,
+        italic?: _,
+        monospace?: _,
+        underline?: _
       ): Some((t, y))
       FillRect(x: _, y: _, w: _, h: _, color: _, radius: _) | FillLinearGradient(
         x: _,
@@ -2206,4 +2670,360 @@ test "textarea paints clipped multi-line DrawText commands and select shows drop
   assert y1 < y2 and y2 < y3
   assert texts.any?(fn(p) p.0 == "▾" end)
   assert dl.commands.any?(fn(c) c is PushClip(x: _, y: _, w: _, h: _, radius: _) end)
+end
+
+test "paint emits DrawTextFont, ScrollRegion container scroll offsets, and clamped position sticky"
+  d0 = Dom.empty()
+  (d1, html_id) = Dom.add_element(d0, d0.root, "html", [])
+  (d2, body_id) = Dom.add_element(d1, html_id, "body", [("style", "margin: 0;")])
+  (d3, sec_id) = Dom.add_element(
+    d2,
+    body_id,
+    "div",
+    [("style", "height: 600px; font-family: 'Web Sans', sans-serif;")]
+  )
+  (d4, stk_id) = Dom.add_element(
+    d3,
+    sec_id,
+    "div",
+    [("style", "position: sticky; top: 10px; height: 40px; background: #1e293b;")]
+  )
+  (d5, _) = Dom.add_text(d4, stk_id, "Sticky Bar")
+  (d6, box_id) = Dom.add_element(
+    d5,
+    sec_id,
+    "div",
+    [("style", "overflow: auto; width: 160px; height: 60px;")]
+  )
+  (d7, inn_id) = Dom.add_element(d6, box_id, "div", [("style", "height: 240px;")])
+  (d8, lnk_id) = Dom.add_element(d7, inn_id, "a", [("href", "#inside")])
+  (d9, _) = Dom.add_text(d8, lnk_id, "Scrolled Item")
+  _ = html_id
+
+  st = Style.compute_styles(d9, [])
+  tree = Layout.compute_layout(d9, st, 800.0, 600.0)
+  dl0 = paint(d9, st, tree)
+  assert dl0.has_sticky?
+  assert dl0.scroll_regions.size == 1
+  sr = (dl0.scroll_regions.first) or stop "scroll region"
+  assert sr.node_id == box_id and sr.content_h > sr.h
+  assert dl0.commands.any?(fn(c)
+    c is
+      DrawTextFont(
+        x: _,
+        y: _,
+        text: "Sticky Bar",
+        font_family: "Web Sans",
+        color: _,
+        font_size: _,
+        bold?: _,
+        italic?: _,
+        monospace?: _,
+        underline?: _
+      )
+  end)
+
+  # Scrolling viewport down clamps Sticky Bar at scroll_y + 10.0
+  dl_stk = paint_with_scroll(d9, st, tree, {}, Set.empty, Set.empty, {}, 150.0)
+  y0 = case dl0.commands.find(fn(c)
+    c is
+      DrawTextFont(
+        x: _,
+        y: _,
+        text: "Sticky Bar",
+        font_family: _,
+        color: _,
+        font_size: _,
+        bold?: _,
+        italic?: _,
+        monospace?: _,
+        underline?: _
+      )
+  end)
+    Some(cmd):
+      case translate_paint_cmd(cmd, 0.0, 0.0)
+        DrawTextFont(
+          x: _,
+          y: y,
+          text: _,
+          font_family: _,
+          color: _,
+          font_size: _,
+          bold?: _,
+          italic?: _,
+          monospace?: _,
+          underline?: _
+        ): y
+        DrawText(
+          x: _,
+          y: _,
+          text: _,
+          color: _,
+          font_size: _,
+          bold?: _,
+          italic?: _,
+          monospace?: _,
+          underline?: _
+        ) | FillRect(x: _, y: _, w: _, h: _, color: _, radius: _) | FillLinearGradient(
+          x: _,
+          y: _,
+          w: _,
+          h: _,
+          radius: _,
+          angle_deg: _,
+          stops: _
+        ) | StrokeRect(x: _, y: _, w: _, h: _, color: _, line_width: _, radius: _) | DrawLine(
+          x1: _,
+          y1: _,
+          x2: _,
+          y2: _,
+          color: _,
+          line_width: _
+        ) | PushClip(x: _, y: _, w: _, h: _, radius: _) | PopClip | PushOpacity(alpha: _) | PopOpacity | BoxShadow(
+          x: _,
+          y: _,
+          w: _,
+          h: _,
+          radius: _,
+          dx: _,
+          dy: _,
+          blur: _,
+          color: _
+        ) | FillCircle(cx: _, cy: _, r: _, color: _) | StrokeCircle(
+          cx: _,
+          cy: _,
+          r: _,
+          color: _,
+          line_width: _
+        ) | DrawPolyline(points: _, fill_color: _, stroke_color: _, line_width: _, closed?: _) | DrawImage(
+          x: _,
+          y: _,
+          w: _,
+          h: _,
+          img_w: _,
+          img_h: _,
+          rgba_b64: _,
+          alt: _
+        ): stop "sticky text 0"
+      end
+    None: stop "sticky text 0"
+  end
+  y1 = case dl_stk.commands.find(fn(c)
+    c is
+      DrawTextFont(
+        x: _,
+        y: _,
+        text: "Sticky Bar",
+        font_family: _,
+        color: _,
+        font_size: _,
+        bold?: _,
+        italic?: _,
+        monospace?: _,
+        underline?: _
+      )
+  end)
+    Some(cmd):
+      case translate_paint_cmd(cmd, 0.0, 0.0)
+        DrawTextFont(
+          x: _,
+          y: y,
+          text: _,
+          font_family: _,
+          color: _,
+          font_size: _,
+          bold?: _,
+          italic?: _,
+          monospace?: _,
+          underline?: _
+        ): y
+        DrawText(
+          x: _,
+          y: _,
+          text: _,
+          color: _,
+          font_size: _,
+          bold?: _,
+          italic?: _,
+          monospace?: _,
+          underline?: _
+        ) | FillRect(x: _, y: _, w: _, h: _, color: _, radius: _) | FillLinearGradient(
+          x: _,
+          y: _,
+          w: _,
+          h: _,
+          radius: _,
+          angle_deg: _,
+          stops: _
+        ) | StrokeRect(x: _, y: _, w: _, h: _, color: _, line_width: _, radius: _) | DrawLine(
+          x1: _,
+          y1: _,
+          x2: _,
+          y2: _,
+          color: _,
+          line_width: _
+        ) | PushClip(x: _, y: _, w: _, h: _, radius: _) | PopClip | PushOpacity(alpha: _) | PopOpacity | BoxShadow(
+          x: _,
+          y: _,
+          w: _,
+          h: _,
+          radius: _,
+          dx: _,
+          dy: _,
+          blur: _,
+          color: _
+        ) | FillCircle(cx: _, cy: _, r: _, color: _) | StrokeCircle(
+          cx: _,
+          cy: _,
+          r: _,
+          color: _,
+          line_width: _
+        ) | DrawPolyline(points: _, fill_color: _, stroke_color: _, line_width: _, closed?: _) | DrawImage(
+          x: _,
+          y: _,
+          w: _,
+          h: _,
+          img_w: _,
+          img_h: _,
+          rgba_b64: _,
+          alt: _
+        ): stop "sticky text 1"
+      end
+    None: stop "sticky text 1"
+  end
+  assert y1 > y0
+
+  # Scrolling container offsets child text & hit region upward
+  dl_cnt = paint_with_scroll(
+    d9,
+    st,
+    tree,
+    {},
+    Set.empty,
+    Set.empty,
+    {}.set(box_id, (0.0, 50.0)),
+    0.0
+  )
+  hr0 = (dl0.hit_regions.find(fn(h) h.kind == HitLink(href: "#inside") end)) or stop "hit 0"
+  hr1 = (dl_cnt.hit_regions.find(fn(h) h.kind == HitLink(href: "#inside") end)) or stop "hit 1"
+  assert (hr0.y - hr1.y - 50.0).abs < 0.01
+
+  # Sticky with explicit z-index >= 0 shifts cleanly at viewport_scroll_y
+  e0 = Dom.empty()
+  (e1, eh_id) = Dom.add_element(e0, e0.root, "html", [])
+  (e2, eb_id) = Dom.add_element(e1, eh_id, "body", [("style", "margin: 0;")])
+  (e3, ew_id) = Dom.add_element(e2, eb_id, "div", [("style", "height: 400px;")])
+  (e4, es_id) = Dom.add_element(
+    e3,
+    ew_id,
+    "div",
+    [("style", "position: sticky; top: 8px; z-index: 10;")]
+  )
+  (d10, _) = Dom.add_text(e4, es_id, "StickyZ")
+  _ = eh_id
+  st10 = Style.compute_styles(d10, [])
+  assert Style.has_sticky?(st10)
+  tr10 = Layout.compute_layout(d10, st10, 800.0, 600.0)
+  dlz0 = paint_with_scroll(d10, st10, tr10, {}, Set.empty, Set.empty, {}, 0.0)
+  dlz1 = paint_with_scroll(d10, st10, tr10, {}, Set.empty, Set.empty, {}, 120.0)
+  assert dlz0.has_sticky? and dlz1.has_sticky?
+  extract_dt_y = fn(dl)
+    dt = (
+      dl.commands.find(fn(c)
+        c is
+          DrawText(
+            x: _,
+            y: _,
+            text: _,
+            color: _,
+            font_size: _,
+            bold?: _,
+            italic?: _,
+            monospace?: _,
+            underline?: _
+          ) or
+          c is
+            DrawTextFont(
+              x: _,
+              y: _,
+              text: _,
+              font_family: _,
+              color: _,
+              font_size: _,
+              bold?: _,
+              italic?: _,
+              monospace?: _,
+              underline?: _
+            )
+      end)
+    ) or
+      stop "sticky z dt"
+    case dt
+      DrawText(
+        x: _,
+        y: y,
+        text: _,
+        color: _,
+        font_size: _,
+        bold?: _,
+        italic?: _,
+        monospace?: _,
+        underline?: _
+      ): y
+      DrawTextFont(
+        x: _,
+        y: y,
+        text: _,
+        font_family: _,
+        color: _,
+        font_size: _,
+        bold?: _,
+        italic?: _,
+        monospace?: _,
+        underline?: _
+      ): y
+      FillRect(x: _, y: _, w: _, h: _, color: _, radius: _) | FillLinearGradient(
+        x: _,
+        y: _,
+        w: _,
+        h: _,
+        radius: _,
+        angle_deg: _,
+        stops: _
+      ) | StrokeRect(x: _, y: _, w: _, h: _, color: _, line_width: _, radius: _) | DrawLine(
+        x1: _,
+        y1: _,
+        x2: _,
+        y2: _,
+        color: _,
+        line_width: _
+      ) | PushClip(x: _, y: _, w: _, h: _, radius: _) | PopClip | PushOpacity(alpha: _) | PopOpacity | BoxShadow(
+        x: _,
+        y: _,
+        w: _,
+        h: _,
+        radius: _,
+        dx: _,
+        dy: _,
+        blur: _,
+        color: _
+      ) | FillCircle(cx: _, cy: _, r: _, color: _) | StrokeCircle(
+        cx: _,
+        cy: _,
+        r: _,
+        color: _,
+        line_width: _
+      ) | DrawPolyline(points: _, fill_color: _, stroke_color: _, line_width: _, closed?: _) | DrawImage(
+        x: _,
+        y: _,
+        w: _,
+        h: _,
+        img_w: _,
+        img_h: _,
+        rgba_b64: _,
+        alt: _
+      ): 0.0
+    end
+  end
+  assert extract_dt_y(dlz1) > extract_dt_y(dlz0)
 end

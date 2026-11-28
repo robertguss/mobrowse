@@ -25,7 +25,9 @@ has_click_handler?,
 has_event_handler?,
 clickable_node_ids,
 run_page_scripts,
+run_page_scripts_with_storage,
 run_scripts_with_fetch,
+run_scripts_with_fetch_and_storage,
 eval,
 eval_with_fetch,
 dispatch_event,
@@ -4818,22 +4820,25 @@ fn invoke_dcl_listeners(ctx0: ExecCtx) : ExecCtx
   c
 end
 
-## Executes ordered script sources (`inline` + fetched external `<script src>`) + `DOMContentLoaded` + async queues.
-fn run_scripts_with_fetch(
+## Executes ordered script sources (`inline` + fetched external `<script src>`) with pre-seeded `localStorage`.
+fn run_scripts_with_fetch_and_storage(
   doc: Dom.Document,
   url: Text,
   scripts: List(Text),
   form_values: Map(Text, Text),
   checked_boxes: List(Int),
   enable_fetch?: Bool,
+  initial_storage: Map(Text, Text),
   cfg: JsConfig
 ) : JsResult
+  var init_st = empty_state()
+  init_st.storage = initial_storage
   if scripts.empty?
     return JsResult(
       value: JsUndefined,
       doc: doc,
       doc_mutated?: false,
-      state: empty_state(),
+      state: init_st,
       form_values: form_values,
       checked_boxes: checked_boxes,
       default_prevented?: false,
@@ -4842,16 +4847,7 @@ fn run_scripts_with_fetch(
       error: None
     )
   end
-  var c = make_ctx_with_fetch(
-    doc,
-    url,
-    empty_state(),
-    form_values,
-    checked_boxes,
-    enable_fetch?,
-    0,
-    cfg
-  )
+  var c = make_ctx_with_fetch(doc, url, init_st, form_values, checked_boxes, enable_fetch?, 0, cfg)
   var total_bytes = 0
   var last_v = JsUndefined
   var first_err = None
@@ -4899,6 +4895,50 @@ fn run_scripts_with_fetch(
   )
 end
 
+## Executes ordered script sources (`inline` + fetched external `<script src>`) + `DOMContentLoaded` + async queues.
+fn run_scripts_with_fetch(
+  doc: Dom.Document,
+  url: Text,
+  scripts: List(Text),
+  form_values: Map(Text, Text),
+  checked_boxes: List(Int),
+  enable_fetch?: Bool,
+  cfg: JsConfig
+) : JsResult
+  run_scripts_with_fetch_and_storage(
+    doc,
+    url,
+    scripts,
+    form_values,
+    checked_boxes,
+    enable_fetch?,
+    empty_text_map(),
+    cfg
+  )
+end
+
+## Runs all inline JavaScript `<script>` elements in `doc` with pre-seeded `localStorage`.
+fn run_page_scripts_with_storage(
+  doc: Dom.Document,
+  url: Text,
+  form_values: Map(Text, Text),
+  checked_boxes: List(Int),
+  initial_storage: Map(Text, Text),
+  cfg: JsConfig
+) : JsResult
+  scripts = Dom.script_texts(doc).map(fn(p) p.1 end)
+  run_scripts_with_fetch_and_storage(
+    doc,
+    url,
+    scripts,
+    form_values,
+    checked_boxes,
+    false,
+    initial_storage,
+    cfg
+  )
+end
+
 ## Runs all inline JavaScript `<script>` elements in `doc` (isolating errors per tag) + `DOMContentLoaded`.
 fn run_page_scripts(
   doc: Dom.Document,
@@ -4907,8 +4947,7 @@ fn run_page_scripts(
   checked_boxes: List(Int),
   cfg: JsConfig
 ) : JsResult
-  scripts = Dom.script_texts(doc).map(fn(p) p.1 end)
-  run_scripts_with_fetch(doc, url, scripts, form_values, checked_boxes, false, cfg)
+  run_page_scripts_with_storage(doc, url, form_values, checked_boxes, empty_text_map(), cfg)
 end
 
 ## Dispatches DOM event `event_name` with custom event fields (`detail`), bubbling, queued `fetch()`, and async queues.

@@ -526,7 +526,9 @@ fn send_request(
       js_state: js_st,
       viewport_w: b.view.state.viewport_w,
       viewport_h: b.view.state.viewport_h,
-      scroll_y: 0.0
+      scroll_y: 0.0,
+      loaded_fonts: [],
+      container_scrolls: {}
     )
     rendered = Session.render_with_doc(tab, doc)
     return Ok(
@@ -1501,7 +1503,9 @@ fn inertia_partial(
     js_state: b.view.state.js_state,
     viewport_w: b.view.state.viewport_w,
     viewport_h: b.view.state.viewport_h,
-    scroll_y: 0.0
+    scroll_y: 0.0,
+    loaded_fonts: [],
+    container_scrolls: {}
   )
   Ok(
     ArvoBrowser(

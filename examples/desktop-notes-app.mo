@@ -16,6 +16,7 @@ struct NoteItem
   id: Int
   title: Text
   body: Text
+  category: Text
   updated_at: Text
 end
 
@@ -26,6 +27,7 @@ struct NotesState
   selected_id: Option(Int)
   draft_title: Text
   draft_body: Text
+  draft_category: Text
   search: Text
   status: Text
 end
@@ -37,12 +39,32 @@ fn esc_html(s: Text) : Text
   )
 end
 
+fn normalize_category(cat: Text) : Text
+  trimmed = cat.trim
+  if trimmed == "Work" or trimmed == "Ideas" or trimmed == "General"
+    trimmed
+  else
+    "General"
+  end
+end
+
 ## Ensures the `notes` table exists and seeds an initial welcome note if empty.
 fn open_notes_schema(db: Sqlite.Database) : Result(Unit, SqliteError)
   _r = try db.run(
-    "CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, body TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT '') STRICT",
+    "CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, body TEXT NOT NULL, category TEXT NOT NULL DEFAULT 'General', updated_at TEXT NOT NULL DEFAULT '') STRICT",
     []
   )
+  cols = try db.query("PRAGMA table_info(notes)", [])
+  var has_cat? = false
+  for row in cols.rows
+    if row.get(1) == Some(Sqlite.String("category"))
+      has_cat? = true
+      break
+    end
+  end
+  if not has_cat?
+    _alt = try db.run("ALTER TABLE notes ADD COLUMN category TEXT NOT NULL DEFAULT 'General'", [])
+  end
   existing = try db.query("SELECT COUNT(*) FROM notes", [])
   cnt = case existing.rows.first
     Some(row):
@@ -56,10 +78,13 @@ fn open_notes_schema(db: Sqlite.Database) : Result(Unit, SqliteError)
   end
   if cnt == 0
     _ins = try db.run(
-      "INSERT INTO notes (title, body, updated_at) VALUES (?, ?, ?)",
+      "INSERT INTO notes (title, body, category, updated_at) VALUES (?, ?, ?, ?)",
       [
         Sqlite.String("Welcome to Mo Notes"),
-        Sqlite.String("Pure-Mo HTML/CSS desktop UI backed by SQLite."),
+        Sqlite.String(
+          "Pure-Mo HTML/CSS desktop UI backed by SQLite.\nPress Enter in body for multiple lines."
+        ),
+        Sqlite.String("General"),
         Sqlite.String("seed")
       ]
     )
@@ -71,37 +96,42 @@ end
 fn load_notes(db: Sqlite.Database, search: Text) : Result(List(NoteItem), Text)
   q = search.trim
   rows = if q.empty?
-    try db.query("SELECT id, title, body, updated_at FROM notes ORDER BY id DESC", []).map_error(
-      fn(e) "#{e}" end
-    )
+    try db.query("SELECT id, title, body, category, updated_at FROM notes ORDER BY id DESC", [])
+      .map_error(fn(e) "#{e}" end)
   else
     pat = "%#{q}%"
     try db.query(
-      "SELECT id, title, body, updated_at FROM notes WHERE title LIKE ? OR body LIKE ? ORDER BY id DESC",
-      [Sqlite.String(pat), Sqlite.String(pat)]
+      "SELECT id, title, body, category, updated_at FROM notes WHERE title LIKE ? OR body LIKE ? OR category LIKE ? ORDER BY id DESC",
+      [Sqlite.String(pat), Sqlite.String(pat), Sqlite.String(pat)]
     ).map_error(fn(e) "#{e}" end)
   end
   Sqlite.decode[NoteItem](rows).map_error(fn(e) e.to_text end)
 end
 
 ## Inserts or updates a note row, returning its persisted row ID.
-fn save_note(db: Sqlite.Database, note_id: Option(Int), title: Text, body: Text) : Result(
+fn save_note(db: Sqlite.Database, note_id: Option(Int), title: Text, body: Text, category: Text) : Result(
   Int,
   SqliteError
 )
   clean_title = if title.trim.empty?: "Untitled Note" else: title.trim
+  clean_cat = normalize_category(category)
   case note_id
     Some(nid):
       _u = try db.run(
-        "UPDATE notes SET title = ?, body = ?, updated_at = 'edited' WHERE id = ?",
-        [Sqlite.String(clean_title), Sqlite.String(body), Sqlite.Integer(nid)]
+        "UPDATE notes SET title = ?, body = ?, category = ?, updated_at = 'edited' WHERE id = ?",
+        [
+          Sqlite.String(clean_title),
+          Sqlite.String(body),
+          Sqlite.String(clean_cat),
+          Sqlite.Integer(nid)
+        ]
       )
       Ok(nid)
     None:
       res = try Sqlite.execute(
         db,
-        "INSERT INTO notes (title, body, updated_at) VALUES (?, ?, 'created')",
-        [Sqlite.String(clean_title), Sqlite.String(body)]
+        "INSERT INTO notes (title, body, category, updated_at) VALUES (?, ?, ?, 'created')",
+        [Sqlite.String(clean_title), Sqlite.String(body), Sqlite.String(clean_cat)]
       )
       Ok(res.last_insert_rowid)
   end
@@ -124,6 +154,7 @@ fn init_state(db: Sqlite.Database) : NotesState
       selected_id: Some(n.id),
       draft_title: n.title,
       draft_body: n.body,
+      draft_category: normalize_category(n.category),
       search: "",
       status: "#{items.size} notes loaded"
     )
@@ -133,6 +164,7 @@ fn init_state(db: Sqlite.Database) : NotesState
       selected_id: None,
       draft_title: "",
       draft_body: "",
+      draft_category: "General",
       search: "",
       status: "Ready"
     )
@@ -159,6 +191,7 @@ fn refresh_with_selection(db: Sqlite.Database, search: Text, sel_id: Option(Int)
       selected_id: Some(n.id),
       draft_title: n.title,
       draft_body: n.body,
+      draft_category: normalize_category(n.category),
       search: search,
       status: status
     )
@@ -168,10 +201,16 @@ fn refresh_with_selection(db: Sqlite.Database, search: Text, sel_id: Option(Int)
       selected_id: None,
       draft_title: "",
       draft_body: "",
+      draft_category: "General",
       search: search,
       status: status
     )
   end
+end
+
+fn option_tag(value: Text, selected_cat: Text) : Text
+  sel_attr = if value == selected_cat: " selected" else: ""
+  "<option value=\"#{esc_html(value)}\"#{sel_attr}>#{esc_html(value)}</option>"
 end
 
 ## Renders the responsive two-column HTML/CSS desktop interface for `st`.
@@ -180,20 +219,25 @@ fn render_notes_html(st: NotesState) : Text
   for n in st.notes
     active? = st.selected_id == Some(n.id)
     cls = if active?: "note-link active" else: "note-link"
-    preview = if n.body.trim.empty?: "Empty note" else: n.body.trim
+    preview = if n.body.trim.empty?: "Empty note" else: n.body.trim.replace("\n", " ")
     sidebar_items = sidebar_items.append(
-      "<a class=\"#{cls}\" href=\"note://select/#{n.id}\"><div class=\"note-title\">#{esc_html(
-        n.title
-      )}</div><div class=\"note-sub\">#{esc_html(preview)}</div></a>"
+      "<a class=\"#{cls}\" href=\"note://select/#{n.id}\"><div class=\"note-title\">[#{esc_html(
+        n.category
+      )}] #{esc_html(n.title)}</div><div class=\"note-sub\">#{esc_html(preview)}</div></a>"
     )
   end
   if sidebar_items.empty?
     sidebar_items = ["<div class=\"empty-list\">No matching notes</div>"]
   end
   mode_badge = case st.selected_id
-    Some(id): "Editing ##{id}"
+    Some(id): "Editing ##{id} (#{st.draft_category})"
     None: "New draft"
   end
+  cat_opts = [
+    option_tag("General", st.draft_category),
+    option_tag("Work", st.draft_category),
+    option_tag("Ideas", st.draft_category)
+  ].join("")
 
   """
     <!doctype html>
@@ -238,9 +282,13 @@ fn render_notes_html(st: NotesState) : Text
             </div>
             <form action="/save">
               <div class="field-label">Title</div>
-              <input type="text" name="title" value="#{esc_html(st.draft_title)}" placeholder="Note title" style="width: 520px; height: 32px; margin-bottom: 14px;" />
+              <input type="text" name="title" value="#{esc_html(st.draft_title)}" placeholder="Note title" style="width: 520px; height: 32px; margin-bottom: 12px;" />
+              <div class="field-label">Category</div>
+              <select name="category" style="display: block; width: 180px; height: 30px; margin-bottom: 12px;">
+                #{cat_opts}
+              </select>
               <div class="field-label">Body</div>
-              <textarea name="body" placeholder="Write note markdown or plain text..." style="width: 520px; height: 320px;">#{esc_html(
+              <textarea name="body" placeholder="Write note markdown or plain text..." style="width: 520px; height: 280px;">#{esc_html(
     st.draft_body
   )}</textarea>
               <div class="actions">
@@ -264,6 +312,7 @@ fn handle_notes_event(st: NotesState, ev: Desktop.AppEvent) : Desktop.DesktopAct
         upd.selected_id = None
         upd.draft_title = ""
         upd.draft_body = ""
+        upd.draft_category = "General"
         upd.status = "Composing new note"
         return Desktop.Update(state: upd)
       else if href.starts_with?("note://select/")
@@ -306,7 +355,8 @@ fn handle_notes_event(st: NotesState, ev: Desktop.AppEvent) : Desktop.DesktopAct
       else
         t = fields.get("title") or st.draft_title
         b = fields.get("body") or st.draft_body
-        case save_note(st.db, st.selected_id, t, b)
+        c = fields.get("category") or st.draft_category
+        case save_note(st.db, st.selected_id, t, b, c)
           Ok(nid): return Desktop.Update(
             state: refresh_with_selection(st.db, st.search, Some(nid), "Saved note ##{nid}")
           )
@@ -364,7 +414,7 @@ test "desktop notes app CRUD and search roundtrip with Display.fake and Sqlite.i
     Desktop.AppFormSubmitted(
       action: "/save",
       method: "GET",
-      fields: {"title": "Groceries", "body": "Apples and oats", "op": "save"}
+      fields: {"title": "Groceries", "body": "Apples\nand oats", "category": "Work", "op": "save"}
     )
   )
     Desktop.Update(state: ns): ns
@@ -375,10 +425,13 @@ test "desktop notes app CRUD and search roundtrip with Display.fake and Sqlite.i
   end
   assert s2.notes.size == 2
   assert s2.draft_title == "Groceries"
+  assert s2.draft_body == "Apples\nand oats"
+  assert s2.draft_category == "Work"
+  assert render_notes_html(s2).contains?("value=\"Work\" selected")
 
   s3 = case handle_notes_event(
     s2,
-    Desktop.AppFormSubmitted(action: "/search", method: "GET", fields: {"q": "oats"})
+    Desktop.AppFormSubmitted(action: "/search", method: "GET", fields: {"q": "Work"})
   )
     Desktop.Update(state: ns): ns
     Desktop.Keep(state: _) | Desktop.SetTitle(title: _, state: _) | Desktop.Quit(
@@ -387,6 +440,7 @@ test "desktop notes app CRUD and search roundtrip with Display.fake and Sqlite.i
     ): stop "expected search Update"
   end
   assert s3.notes.size == 1
+  assert (s3.notes.first or stop "note").body == "Apples\nand oats"
 
   # Drive actual Display window loop with seeded close event to verify rendering end to end.
   disp = Display.fake([Display.CloseRequested])

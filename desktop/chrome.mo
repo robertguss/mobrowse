@@ -18,12 +18,16 @@ devtools_y,
 status_bar_y,
 max_f,
 min_f,
+FindMatchRect(..),
 count_find_matches,
+find_match_rects,
+render_find_highlights,
 render_chrome,
 hit_test_chrome
 use Display
 use Mobrowse.Desktop
 use Mobrowse.Dom
+use Mobrowse.Paint
 use Mobrowse.Session
 
 tab_bar_h = 36.to_float
@@ -74,6 +78,8 @@ struct ChromeState
   devjs_editor: Desktop.TextInputEditor
   dev_output: Text
   status_msg: Text
+  bookmarked?: Bool
+  zoom_pct: Int
 end
 
 ## Semantic target hit by a pointer click in the browser window.
@@ -85,6 +91,7 @@ enum ChromeHit
   HitForward
   HitReload
   HitUrlBar
+  HitBookmarkToggle
   HitGo
   HitFindToggle
   HitDevToolsToggle
@@ -174,19 +181,42 @@ end
 
 fn url_bar_bounds(win_w: Float) : (Float, Float, Float, Float)
   x = 120.0
-  right_reserved = 188.0
+  right_reserved = 224.0
   w = max_f(win_w - x - right_reserved, 120.0)
   (x, toolbar_y() + 7.0, w, 30.0)
 end
 
-fn count_substr(hay_low: Text, needle_low: Text) : Int
-  return 0 if needle_low.empty? or hay_low.empty?
+## Document-space rectangle covering a single Find-in-Page text match.
+struct FindMatchRect
+  x: Float
+  y: Float
+  w: Float
+  h: Float
+end
+
+fn measure_find_segment(
+  win_opt: Option(Display.Window),
+  txt: Text,
+  font_size: Float,
+  bold?: Bool,
+  italic?: Bool,
+  monospace?: Bool
+) : Float
+  return 0.0 if txt.empty?
+  case win_opt
+    Some(win): (Display.measure_text(win, txt, font_size, bold?, italic?, monospace?)).width
+    None: txt.char_count.to_float * (if monospace?: font_size * 0.60 else: font_size * 0.54)
+  end
+end
+
+fn find_match_offsets(hay_low: Text, needle_low: Text) : List(Int)
+  return [] if needle_low.empty? or hay_low.empty?
   nlen = needle_low.byte_count
   hlen = hay_low.byte_count
-  return 0 if nlen > hlen
+  return [] if nlen > hlen
   hbs = hay_low.bytes
   nbs = needle_low.bytes
-  var hits = 0
+  var offsets = []
   var i = 0
   while i <= hlen - nlen
     var j = 0
@@ -199,13 +229,17 @@ fn count_substr(hay_low: Text, needle_low: Text) : Int
       j += 1
     end
     if match?
-      hits += 1
+      offsets = offsets.append(i)
       i += nlen
     else
       i += 1
     end
   end
-  hits
+  offsets
+end
+
+fn count_substr(hay_low: Text, needle_low: Text) : Int
+  find_match_offsets(hay_low, needle_low).size
 end
 
 ## Counts case-insensitive occurrences of `query` in rendered text nodes of `doc`.
@@ -220,6 +254,134 @@ fn count_find_matches(doc: Dom.Document, query: Text) : Int
     end
   end
   total
+end
+
+## Finds painted document-space bounding boxes for case-insensitive matches of `query` in `dl`.
+fn find_match_rects(win_opt: Option(Display.Window), dl: Paint.DisplayList, query: Text) : List(
+  FindMatchRect
+)
+  q_low = query.trim.ascii_lowercase
+  return [] if q_low.empty?
+  nlen = q_low.byte_count
+  var out = []
+  for cmd in dl.commands
+    case cmd
+      Paint.DrawText(
+        x: tx,
+        y: ty,
+        text: t,
+        color: _,
+        font_size: fs,
+        bold?: b?,
+        italic?: it?,
+        monospace?: mo?,
+        underline?: _
+      ):
+        offsets = find_match_offsets(t.ascii_lowercase, q_low)
+        if not offsets.empty?
+          tbs = t.bytes
+          for pos in offsets
+            pre = tbs.slice(0, pos).decode_utf8 or ""
+            seg = tbs.slice(pos, pos + nlen).decode_utf8 or q_low
+            pre_w = measure_find_segment(win_opt, pre, fs, b?, it?, mo?)
+            seg_w = measure_find_segment(win_opt, seg, fs, b?, it?, mo?)
+            out = out.append(
+              FindMatchRect(x: tx + pre_w, y: ty - 1.0, w: max_f(seg_w, 6.0), h: fs * 1.3)
+            )
+          end
+        end
+      Paint.FillRect(x: _, y: _, w: _, h: _, color: _, radius: _) | Paint.FillLinearGradient(
+        x: _,
+        y: _,
+        w: _,
+        h: _,
+        radius: _,
+        angle_deg: _,
+        stops: _
+      ) | Paint.StrokeRect(x: _, y: _, w: _, h: _, color: _, line_width: _, radius: _) | Paint
+        .DrawLine(x1: _, y1: _, x2: _, y2: _, color: _, line_width: _) | Paint.PushClip(
+          x: _,
+          y: _,
+          w: _,
+          h: _,
+          radius: _
+        ) | Paint.PopClip | Paint.PushOpacity(alpha: _) | Paint.PopOpacity | Paint.BoxShadow(
+          x: _,
+          y: _,
+          w: _,
+          h: _,
+          radius: _,
+          dx: _,
+          dy: _,
+          blur: _,
+          color: _
+        ) | Paint.FillCircle(cx: _, cy: _, r: _, color: _) | Paint.StrokeCircle(
+          cx: _,
+          cy: _,
+          r: _,
+          color: _,
+          line_width: _
+        ) | Paint.DrawPolyline(points: _, fill_color: _, stroke_color: _, line_width: _, closed?: _) | Paint
+        .DrawImage(x: _, y: _, w: _, h: _, img_w: _, img_h: _, rgba_b64: _, alt: _): Unit
+    end
+  end
+  out
+end
+
+## Renders viewport-clipped Find-in-Page highlight overlays (amber for active match, yellow for others).
+fn render_find_highlights(
+  matches: List(FindMatchRect),
+  active_index: Int,
+  vp_y: Float,
+  scroll_y: Float,
+  clip_w: Float,
+  clip_h: Float
+) : List(Display.DrawCmd)
+  return [] if matches.empty?
+  var cmds = [
+    Display.PushClip(x: 0.0, y: vp_y, w: max_f(clip_w, 0.0), h: max_f(clip_h, 0.0), radius: 0.0)
+  ]
+  var idx = 0
+  for m in matches
+    sy = m.y + vp_y - scroll_y
+    if sy + m.h >= vp_y and sy <= vp_y + clip_h
+      if idx + 1 == active_index
+        cmds = cmds.append(
+          Display.FillRect(
+            x: m.x,
+            y: sy,
+            w: m.w,
+            h: m.h,
+            color: Display.rgba(249, 115, 22, 145),
+            radius: 2.0
+          )
+        ).append(
+          Display.StrokeRect(
+            x: m.x,
+            y: sy,
+            w: m.w,
+            h: m.h,
+            color: Display.hex(0xEA580C),
+            line_width: 1.0,
+            radius: 2.0
+          )
+        )
+      else
+        cmds = cmds.append(
+          Display.FillRect(
+            x: m.x,
+            y: sy,
+            w: m.w,
+            h: m.h,
+            color: Display.rgba(250, 204, 21, 120),
+            radius: 2.0
+          )
+        )
+      end
+    end
+    idx += 1
+  end
+  cmds.append(Display.PopClip)
 end
 
 fn draw_button(
@@ -507,9 +669,24 @@ fn render_chrome(st: ChromeState, active_view: Session.PageView, snap_text: Text
   )
 
   rx = ux + uw + 6.0
+  star_bg = if st.bookmarked?: Display.hex(0xFEF3C7) else: Display.hex(0xFFFFFF)
+  star_fg = if st.bookmarked?: Display.hex(0xD97706) else: Display.hex(0x475569)
+  star_lbl = if st.bookmarked?: "★" else: "☆"
   cmds = draw_button(
     cmds,
     rx,
+    uy,
+    30.0,
+    30.0,
+    star_bg,
+    Display.hex(0xCBD5E1),
+    star_lbl,
+    star_fg,
+    13.0
+  )
+  cmds = draw_button(
+    cmds,
+    rx + 36.0,
     uy,
     38.0,
     30.0,
@@ -522,7 +699,7 @@ fn render_chrome(st: ChromeState, active_view: Session.PageView, snap_text: Text
   find_bg = if st.find_open?: Display.hex(0xE0F2FE) else: Display.hex(0xFFFFFF)
   cmds = draw_button(
     cmds,
-    rx + 44.0,
+    rx + 80.0,
     uy,
     42.0,
     30.0,
@@ -535,7 +712,7 @@ fn render_chrome(st: ChromeState, active_view: Session.PageView, snap_text: Text
   dev_bg = if st.devtools_open?: Display.hex(0xE0F2FE) else: Display.hex(0xFFFFFF)
   cmds = draw_button(
     cmds,
-    rx + 92.0,
+    rx + 128.0,
     uy,
     38.0,
     30.0,
@@ -547,7 +724,7 @@ fn render_chrome(st: ChromeState, active_view: Session.PageView, snap_text: Text
   )
   cmds = draw_button(
     cmds,
-    rx + 136.0,
+    rx + 172.0,
     uy,
     40.0,
     30.0,
@@ -813,6 +990,7 @@ fn render_chrome(st: ChromeState, active_view: Session.PageView, snap_text: Text
 
   # 5. Status bar
   sy = status_bar_y(h, st.find_open?, st.devtools_open?)
+  status_max_w = if st.zoom_pct != 100: w - 76.0 else: w - 20.0
   cmds = cmds.append(
     Display.FillRect(
       x: 0.0,
@@ -826,7 +1004,7 @@ fn render_chrome(st: ChromeState, active_view: Session.PageView, snap_text: Text
     Display.DrawText(
       x: 10.0,
       y: sy + 6.0,
-      text: clamp_chars_fit(st.status_msg, w - 20.0, 11.0),
+      text: clamp_chars_fit(st.status_msg, status_max_w, 11.0),
       color: Display.hex(0x334155),
       font_size: 11.0,
       bold?: false,
@@ -835,6 +1013,21 @@ fn render_chrome(st: ChromeState, active_view: Session.PageView, snap_text: Text
       underline?: false
     )
   )
+  if st.zoom_pct != 100
+    cmds = cmds.append(
+      Display.DrawText(
+        x: max_f(w - 54.0, 12.0),
+        y: sy + 6.0,
+        text: "#{st.zoom_pct}%",
+        color: Display.hex(0x475569),
+        font_size: 11.0,
+        bold?: false,
+        italic?: false,
+        monospace?: false,
+        underline?: false
+      )
+    )
+  end
   cmds
 end
 
@@ -877,13 +1070,15 @@ fn hit_test_chrome(st: ChromeState, px: Float, py: Float) : ChromeHit
       return HitUrlBar
     end
     rx = ux + uw + 6.0
-    if point_in?(px, py, rx, uy, 38.0, 30.0)
+    if point_in?(px, py, rx, uy, 30.0, 30.0)
+      return HitBookmarkToggle
+    else if point_in?(px, py, rx + 36.0, uy, 38.0, 30.0)
       return HitGo
-    else if point_in?(px, py, rx + 44.0, uy, 42.0, 30.0)
+    else if point_in?(px, py, rx + 80.0, uy, 42.0, 30.0)
       return HitFindToggle
-    else if point_in?(px, py, rx + 92.0, uy, 38.0, 30.0)
+    else if point_in?(px, py, rx + 128.0, uy, 38.0, 30.0)
       return HitDevToolsToggle
-    else if point_in?(px, py, rx + 136.0, uy, 40.0, 30.0)
+    else if point_in?(px, py, rx + 172.0, uy, 40.0, 30.0)
       return HitSavePng
     end
     return HitChromeEmpty
@@ -956,11 +1151,15 @@ test "chrome hit testing and rendering cover tab strip, toolbar, find, devtools,
     devtools_tab: DevConsole,
     devjs_editor: Desktop.editor_from_text("document.title"),
     dev_output: "MoBrowse",
-    status_msg: "Ready"
+    status_msg: "Ready",
+    bookmarked?: true,
+    zoom_pct: 120
   )
   assert hit_test_chrome(st, 20.0, 18.0) == HitTab(index: 0)
   assert hit_test_chrome(st, 24.0, toolbar_y() + 18.0) == HitBack
   assert hit_test_chrome(st, 220.0, toolbar_y() + 18.0) == HitUrlBar
+  assert hit_test_chrome(st, 816.0, toolbar_y() + 18.0) == HitBookmarkToggle
+  assert hit_test_chrome(st, 850.0, toolbar_y() + 18.0) == HitGo
   assert hit_test_chrome(st, 40.0, find_bar_y() + 18.0) == HitFindInput
   assert hit_test_chrome(st, 100.0, viewport_y(true) + 40.0) == HitViewport(x: 100.0, y: 40.0)
   dy = devtools_y(760.0, true, true)
@@ -969,6 +1168,24 @@ test "chrome hit testing and rendering cover tab strip, toolbar, find, devtools,
 
   pv = Session.default_tab(1024.0, 400.0)
   assert count_find_matches(pv.doc, "mobrowse") >= 1
+  rects = find_match_rects(None, pv.display_list, "mobrowse")
+  assert not rects.empty?
+  hcmds = render_find_highlights(rects, 1, viewport_y(true), 0.0, 1024.0, 400.0)
+  assert hcmds.any?(fn(c) c is Display.FillRect(x: _, y: _, w: _, h: _, color: _, radius: _) end)
   cmds = render_chrome(st, pv, Session.format_agent_snapshot(Session.agent_snapshot(pv)))
   assert not cmds.empty?
+  assert cmds.any?(fn(c)
+    c is
+      Display.DrawText(
+        x: _,
+        y: _,
+        text: "120%",
+        color: _,
+        font_size: _,
+        bold?: _,
+        italic?: _,
+        monospace?: _,
+        underline?: _
+      )
+  end)
 end

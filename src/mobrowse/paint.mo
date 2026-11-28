@@ -643,12 +643,13 @@ fn emit_box_self(
           )
         )
       else
+        r = max_f(brd_r, 4.0)
         bg = case bg_c
           Some(c): Css.color_to_css(c)
           None: "#ffffff"
         end
         out_cmds = out_cmds.append(
-          FillRect(x: bb.x, y: bb.y, w: bb.w, h: bb.h, color: bg, radius: max_f(brd_r, 4.0))
+          FillRect(x: bb.x, y: bb.y, w: bb.w, h: bb.h, color: bg, radius: r)
         ).append(
           StrokeRect(
             x: bb.x,
@@ -657,7 +658,7 @@ fn emit_box_self(
             h: bb.h,
             color: "#94a3b8",
             line_width: 1.0,
-            radius: max_f(brd_r, 4.0)
+            radius: r
           )
         )
         shown_text = if itype == "password" and not value.empty?
@@ -672,20 +673,77 @@ fn emit_box_self(
           ph
         end
         txt_col = if value.empty?: "#94a3b8" else: Css.color_to_css(col_v)
+        clip_w = if itype == "select"
+          max_f(bb.w - fs - 8.0, 1.0)
+        else
+          max_f(bb.w - 2.0, 1.0)
+        end
         if not shown_text.empty?
           out_cmds = out_cmds.append(
+            PushClip(x: bb.x + 1.0, y: bb.y + 1.0, w: clip_w, h: max_f(bb.h - 2.0, 1.0), radius: r)
+          )
+          if itype == "textarea"
+            lines = shown_text.replace("\r\n", "\n").split("\n")
+            line_h = fs * 1.35
+            var line_idx = 0
+            for ln in lines
+              if not ln.empty?
+                out_cmds = out_cmds.append(
+                  DrawText(
+                    x: lb.content.x + 6.0,
+                    y: lb.content.y + 6.0 + line_idx.to_float * line_h,
+                    text: ln,
+                    color: txt_col,
+                    font_size: fs,
+                    bold?: false,
+                    italic?: false,
+                    monospace?: mono?,
+                    underline?: false
+                  )
+                )
+              end
+              line_idx += 1
+            end
+          else
+            out_cmds = out_cmds.append(
+              DrawText(
+                x: lb.content.x + 6.0,
+                y: lb.content.y + 6.0,
+                text: shown_text,
+                color: txt_col,
+                font_size: fs,
+                bold?: false,
+                italic?: false,
+                monospace?: mono?,
+                underline?: false
+              )
+            )
+          end
+          out_cmds = out_cmds.append(PopClip)
+        end
+        if itype == "select"
+          arrow_col = if value.empty?: "#64748b" else: txt_col
+          out_cmds = out_cmds.append(
+            PushClip(
+              x: bb.x + 1.0,
+              y: bb.y + 1.0,
+              w: max_f(bb.w - 2.0, 1.0),
+              h: max_f(bb.h - 2.0, 1.0),
+              radius: r
+            )
+          ).append(
             DrawText(
-              x: lb.content.x + 6.0,
+              x: max_f(bb.x + bb.w - fs - 2.0, lb.content.x + 6.0),
               y: lb.content.y + 6.0,
-              text: shown_text,
-              color: txt_col,
+              text: "▾",
+              color: arrow_col,
               font_size: fs,
               bold?: false,
               italic?: false,
-              monospace?: mono?,
+              monospace?: false,
               underline?: false
             )
-          )
+          ).append(PopClip)
         end
         out_hits = out_hits.append(
           HitRegion(
@@ -2059,4 +2117,93 @@ test "paint emits FillLinearGradient, background-image url(), HitToggleDetails, 
   assert plain_closed.contains?("Reveal") and not plain_closed.contains?("Inside Details")
   plain_open = to_plain_text_with_details(d11, st, [det_id].to_set)
   assert plain_open.contains?("Inside Details")
+end
+
+test "textarea paints clipped multi-line DrawText commands and select shows dropdown indicator"
+  d0 = Dom.empty()
+  (d1, html_id) = Dom.add_element(d0, d0.root, "html", [])
+  (d2, body_id) = Dom.add_element(d1, html_id, "body", [])
+  (d3, ta_id) = Dom.add_element(
+    d2,
+    body_id,
+    "textarea",
+    [("name", "notes"), ("style", "width: 200px; height: 80px;")]
+  )
+  (d4, _) = Dom.add_text(d3, ta_id, "Line 1\nLine 2\nLine 3")
+  (d5, sel_id) = Dom.add_element(
+    d4,
+    body_id,
+    "select",
+    [("name", "role"), ("style", "width: 140px; height: 28px;")]
+  )
+  (d6, opt_id) = Dom.add_element(d5, sel_id, "option", [("value", "admin"), ("selected", "")])
+  (d7, _) = Dom.add_text(d6, opt_id, "Admin")
+
+  st = Style.compute_styles(d7, [])
+  tree = Layout.compute_layout(d7, st, 600.0, 400.0)
+  dl = paint(d7, st, tree)
+
+  texts = dl.commands.filter_map(fn(cmd)
+    case cmd
+      DrawText(
+        x: _,
+        y: y,
+        text: t,
+        color: _,
+        font_size: _,
+        bold?: _,
+        italic?: _,
+        monospace?: _,
+        underline?: _
+      ): Some((t, y))
+      FillRect(x: _, y: _, w: _, h: _, color: _, radius: _) | FillLinearGradient(
+        x: _,
+        y: _,
+        w: _,
+        h: _,
+        radius: _,
+        angle_deg: _,
+        stops: _
+      ) | StrokeRect(x: _, y: _, w: _, h: _, color: _, line_width: _, radius: _) | DrawLine(
+        x1: _,
+        y1: _,
+        x2: _,
+        y2: _,
+        color: _,
+        line_width: _
+      ) | PushClip(x: _, y: _, w: _, h: _, radius: _) | PopClip | PushOpacity(alpha: _) | PopOpacity | BoxShadow(
+        x: _,
+        y: _,
+        w: _,
+        h: _,
+        radius: _,
+        dx: _,
+        dy: _,
+        blur: _,
+        color: _
+      ) | FillCircle(cx: _, cy: _, r: _, color: _) | StrokeCircle(
+        cx: _,
+        cy: _,
+        r: _,
+        color: _,
+        line_width: _
+      ) | DrawPolyline(points: _, fill_color: _, stroke_color: _, line_width: _, closed?: _) | DrawImage(
+        x: _,
+        y: _,
+        w: _,
+        h: _,
+        img_w: _,
+        img_h: _,
+        rgba_b64: _,
+        alt: _
+      ): None
+    end
+  end)
+
+  y1 = (texts.find(fn(p) p.0 == "Line 1" end) or stop "Line 1").1
+  y2 = (texts.find(fn(p) p.0 == "Line 2" end) or stop "Line 2").1
+  y3 = (texts.find(fn(p) p.0 == "Line 3" end) or stop "Line 3").1
+  assert y1 < y2 and y2 < y3
+  assert texts.any?(fn(p) p.0 == "▾" end)
+  assert dl.commands.any?(fn(c) c is PushClip(x: _, y: _, w: _, h: _, radius: _) end)
 end

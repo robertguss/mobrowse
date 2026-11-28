@@ -49,6 +49,7 @@ AppEvent(..),
 DesktopAction(..),
 run_html_app,
 run_html_app_with_options,
+run_html_app_with_window,
 run_arvo_app
 use Display
 use Mobrowse.Arvo
@@ -1794,7 +1795,7 @@ end
 struct HtmlAppRuntime(S)
   win: Display.Window
   view_fn: fn(S) : Text
-  on_event: fn(S, AppEvent) : DesktopAction(S)
+  on_event: fn(Display.Window, S, AppEvent) : DesktopAction(S)
   text_scale: Layout.TextMetricScale
   app_state: S
   cur_html: Text
@@ -2065,7 +2066,7 @@ fn rt_apply_action(
   force_rerender?: Bool,
   reset_scroll_on_nav?: Bool
 ) : HtmlAppRuntime(S)
-  act = rt.on_event(rt.app_state, ev)
+  act = rt.on_event(rt.win, rt.app_state, ev)
   (cont?, ecode, nstate, nhtml, ndoc, nst, nfocus, ned, ch?) = apply_desktop_action(
     rt.win,
     act,
@@ -2612,14 +2613,14 @@ fn rt_current_editor_opts(rt: HtmlAppRuntime(S)) : EditorPaintOpts
   EditorPaintOpts(caret_visible?: vis?, scroll_x: 0.0, scroll_y: 0.0)
 end
 
-## Opens a native HTML/CSS desktop window with custom menus, fonts, and periodic tick options.
-fn run_html_app_with_options(
+## Opens a native HTML/CSS desktop window with custom menus, fonts, ticks, and `Display.Window` access in `on_event`.
+fn run_html_app_with_window(
   display: Display,
   spec: DesktopAppSpec,
   opts: DesktopAppOptions,
   initial: S,
   view: fn(S) : Text,
-  on_event: fn(S, AppEvent) : DesktopAction(S)
+  on_event: fn(Display.Window, S, AppEvent) : DesktopAction(S)
 ) : Result((Int, S), Display.DisplayError)
   win_spec = Display.WindowSpec(
     title: spec.title,
@@ -2762,6 +2763,18 @@ end
 
 fn rt_editor_paint_opts_wrap(rt: HtmlAppRuntime(S)) : EditorPaintOpts
   rt_current_editor_opts(rt)
+end
+
+## Opens a native HTML/CSS desktop window with custom menus, fonts, and periodic tick options.
+fn run_html_app_with_options(
+  display: Display,
+  spec: DesktopAppSpec,
+  opts: DesktopAppOptions,
+  initial: S,
+  view: fn(S) : Text,
+  on_event: fn(S, AppEvent) : DesktopAction(S)
+) : Result((Int, S), Display.DisplayError)
+  run_html_app_with_window(display, spec, opts, initial, view, fn(_win, s, ev) on_event(s, ev) end)
 end
 
 ## Opens a native HTML/CSS desktop window and dispatches UI events into `on_event`.
@@ -3430,4 +3443,66 @@ test "run_html_app_with_options supports top menu bar clicks, MenuTriggered shor
   assert r2 is Ok((0, (replaced_txt, final_tick)))
   assert replaced_txt.contains?("X") and replaced_txt.char_count < 7
   assert final_tick == 5
+end
+
+test "run_html_app_with_window supports open_file_dialog and clipboard_set with Display.fake_with_dialogs"
+  menus = [
+    Display.menu(
+      "File",
+      [
+        Display.menu_item("file.open", "Open", "CmdOrCtrl+O"),
+        Display.menu_item("edit.copy", "Copy", "CmdOrCtrl+C"),
+        Display.menu_item("file.quit", "Quit", "CmdOrCtrl+Q")
+      ]
+    )
+  ]
+  disp = Display.fake_with_dialogs(
+    [
+      Display.MenuTriggered(id: "file.open"),
+      Display.MenuTriggered(id: "edit.copy"),
+      Display.MenuTriggered(id: "file.quit")
+    ],
+    [Some("picked.modb")]
+  )
+  opts = DesktopAppOptions(menus: menus, tick_interval_ms: 0, custom_fonts: [])
+  res = run_html_app_with_window(
+    disp,
+    default_app_spec("Window Callback Test", 400, 260),
+    opts,
+    ("", ""),
+    fn(st) "<p>#{st.0} | #{st.1}</p>" end,
+    fn(win, st, ev)
+      case ev
+        AppMenuTriggered(id: mid):
+          if mid == "file.open"
+            case Display.open_file_dialog(win, "Open DB", "modb")
+              Ok(Some(p)): Update(state: (p, st.1))
+              Ok(None) | Error(_): Keep(state: st)
+            end
+          else if mid == "edit.copy"
+            _c = Display.clipboard_set(win, st.0)
+            copied = case Display.clipboard_get(win)
+              Ok(txt): txt
+              Error(_): ""
+            end
+            Update(state: (st.0, copied))
+          else if mid == "file.quit"
+            Quit(exit_code: 0, state: st)
+          else
+            Keep(state: st)
+          end
+        AppLinkClicked(href: _) | AppButtonClicked(name: _, value: _) | AppFormSubmitted(
+          action: _,
+          method: _,
+          fields: _
+        ) | AppInputChanged(name: _, value: _) | AppCheckboxToggled(name: _, value: _, checked?: _) | AppKeyPressed(
+          key: _,
+          modifiers: _
+        ) | AppFileDropped(path: _) | AppResized(width: _, height: _) | AppTick(tick: _): Keep(
+          state: st
+        )
+      end
+    end
+  )
+  assert res == Ok((0, ("picked.modb", "picked.modb")))
 end

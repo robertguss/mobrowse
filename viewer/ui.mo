@@ -1,4 +1,4 @@
-## Thin zero-dependency Canvas viewer HTML for MoBrowse v0.4.
+## Thin zero-dependency Canvas viewer HTML for MoBrowse v0.7.
 ## Renders ONLY MoBrowse's computed DisplayList commands — untrusted website HTML/CSS/JS never enters the host browser DOM.
 module Ui
 expose viewer_html
@@ -62,7 +62,7 @@ fn viewer_html() : Text
       <body>
         <div class="tab-bar" id="tab-bar"></div>
         <div class="chrome">
-          <span class="brand">MoBrowse</span>
+          <span class="brand">MoBrowse 0.7</span>
           <button class="btn" id="btn-back" title="Back">&larr;</button>
           <button class="btn" id="btn-fwd" title="Forward">&rarr;</button>
           <button class="btn" id="btn-reload" title="Reload">&#8635;</button>
@@ -85,6 +85,7 @@ fn viewer_html() : Text
           <button class="btn" id="btn-pick" title="Pick element on canvas">Pick</button>
           <button class="btn" id="btn-inspector">Inspector</button>
           <a class="btn" id="btn-svg" href="/api/svg" download="mobrowse-page.svg" style="text-decoration:none">SVG</a>
+          <a class="btn" id="btn-png" href="/api/screenshot" download="mobrowse-page.png" style="text-decoration:none">PNG</a>
         </div>
         <div class="find-bar" id="find-bar">
           <span style="color:#94a3b8">Find:</span>
@@ -119,7 +120,7 @@ fn viewer_html() : Text
           </aside>
         </div>
         <div class="status-bar">
-          <span id="status-left">Ready — pure-Mo Multi-Tab Canvas DisplayList renderer</span>
+          <span id="status-left">Ready — pure-Mo Multi-Tab Canvas DisplayList &amp; Raster PNG engine</span>
           <span id="status-right"></span>
         </div>
         <script>

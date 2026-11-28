@@ -9,13 +9,19 @@ parse_request,
 encode_result,
 encode_error,
 tool_result_text,
+tool_result_image,
+tool_screenshot_from_dl,
+tool_screenshot_result_json,
 tool_definitions_json,
+is_known_tool?,
+apply_focus_ref,
 handle_protocol,
 arg_text,
 opt_text,
 arg_int,
 opt_int,
 opt_float,
+opt_bool,
 format_page_summary,
 format_tabs_text,
 new_session,
@@ -30,6 +36,8 @@ use Mobrowse.Dom
 use Mobrowse.Js
 use Mobrowse.Net
 use Mobrowse.Paint
+use Mobrowse.Png
+use Mobrowse.Raster
 use Mobrowse.Session
 use Mobrowse.Url
 
@@ -122,6 +130,19 @@ fn tool_result_text(body: Text, is_error?: Bool) : Text
   "{\"content\":[#{item}],\"isError\":#{err_s}}"
 end
 
+## Encodes an MCP `2025-03-26` `tools/call` image content result with base64 image payload and caption text.
+fn tool_result_image(b64_png: Text, mime: Text, caption: Text) : Text
+  img_item = Json.to_text(
+    Json.Object({
+      "type": Json.String("image"),
+      "data": Json.String(b64_png),
+      "mimeType": Json.String(mime)
+    })
+  )
+  txt_item = Json.to_text(Json.Object({"type": Json.String("text"), "text": Json.String(caption)}))
+  "{\"content\":[#{img_item},#{txt_item}],\"isError\":false}"
+end
+
 fn str_prop(desc: Text) : Json
   Json.Object({"type": Json.String("string"), "description": Json.String(desc)})
 end
@@ -132,6 +153,10 @@ end
 
 fn num_prop(desc: Text) : Json
   Json.Object({"type": Json.String("number"), "description": Json.String(desc)})
+end
+
+fn bool_prop(desc: Text) : Json
+  Json.Object({"type": Json.String("boolean"), "description": Json.String(desc)})
 end
 
 fn tool_def(name: Text, desc: Text, props: Map(Text, Json), required: List(Text)) : Json
@@ -145,7 +170,7 @@ fn tool_def(name: Text, desc: Text, props: Map(Text, Json), required: List(Text)
   Json.Object({"name": Json.String(name), "description": Json.String(desc), "inputSchema": schema})
 end
 
-## Returns the JSON array of all 12 MoBrowse MCP tool definitions.
+## Returns the JSON array of all 14 MoBrowse MCP tool definitions.
 fn tool_definitions_json() : Text
   defs = [
     tool_def(
@@ -224,6 +249,25 @@ fn tool_definitions_json() : Text
       "Close a browser tab by tab_id (refuses to close the last remaining tab).",
       {"tab_id": str_prop("Tab ID to close.")},
       ["tab_id"]
+    ),
+    tool_def(
+      "mobrowse_screenshot",
+      "Rasterize the active browser tab into an image/png screenshot via MoBrowse's pure-Mo software rasterizer.",
+      {
+        "max_width": int_prop("Optional max image width in CSS pixels (64..1280, default 800)."),
+        "max_height": int_prop("Optional max image height in CSS pixels (64..1200, default 600)."),
+        "full_page": bool_prop("When true, capture full content height instead of viewport height.")
+      },
+      []
+    ),
+    tool_def(
+      "mobrowse_press_key",
+      "Dispatch a keydown event (e.g. Enter, Escape, Tab, ArrowDown) on the focused element or specified [ref], submitting an enclosing form on unprevented Enter.",
+      {
+        "key": str_prop("Keyboard key name (e.g. Enter, Escape, ArrowDown, a)."),
+        "ref": int_prop("Optional numeric [ref] element to focus before sending keydown.")
+      },
+      ["key"]
     )
   ]
   Json.to_text(Json.Array(defs))
@@ -233,7 +277,7 @@ fn initialize_result_json() : Text
   obj = Json.Object({
     "protocolVersion": Json.String(protocol_version),
     "capabilities": Json.Object({"tools": Json.Object({"listChanged": Json.Boolean(false)})}),
-    "serverInfo": Json.Object({"name": Json.String("mobrowse"), "version": Json.String("0.6.0")})
+    "serverInfo": Json.Object({"name": Json.String("mobrowse"), "version": Json.String("0.7.0")})
   })
   Json.to_text(obj)
 end
@@ -332,6 +376,33 @@ fn opt_float(args: Map(Text, Json), key: Text) : Result(Option(Float), Text)
       end
     Some(_): Error("argument '#{key}' must be a number")
   end
+end
+
+## Extracts an optional boolean argument from an MCP tool `arguments` map.
+fn opt_bool(args: Map(Text, Json), key: Text) : Result(Option(Bool), Text)
+  case args.get(key)
+    None | Some(Json.Null): Ok(None)
+    Some(Json.Boolean(b)): Ok(Some(b))
+    Some(_): Error("argument '#{key}' must be a boolean")
+  end
+end
+
+## Returns `true` when `name` matches one of MoBrowse's 14 MCP tool names.
+fn is_known_tool?(name: Text) : Bool
+  name == "mobrowse_navigate" or
+    name == "mobrowse_snapshot" or
+    name == "mobrowse_click" or
+    name == "mobrowse_type" or
+    name == "mobrowse_submit" or
+    name == "mobrowse_eval_js" or
+    name == "mobrowse_back" or
+    name == "mobrowse_forward" or
+    name == "mobrowse_tabs_list" or
+    name == "mobrowse_tab_new" or
+    name == "mobrowse_tab_switch" or
+    name == "mobrowse_tab_close" or
+    name == "mobrowse_screenshot" or
+    name == "mobrowse_press_key"
 end
 
 fn truncate_text(raw: Text, max_chars: Int) : Text
@@ -442,6 +513,55 @@ fn find_ref_by_id(view: Session.PageView, ref_id: Int) : Result(Session.AgentRef
   Error("ref [#{ref_id}] not found on current page")
 end
 
+## Sets `focused_node_id` on `view` to the DOM node referenced by `ref_id`.
+fn apply_focus_ref(view: Session.PageView, ref_id: Int) : Result(Session.PageView, Text)
+  r = try find_ref_by_id(view, ref_id)
+  var st = view.state
+  var jst = st.js_state
+  jst.focused_node_id = Some(r.node_id)
+  st.js_state = jst
+  var out = view
+  out.state = st
+  Ok(out)
+end
+
+fn clamp_int(v: Int, lo: Int, hi: Int) : Int
+  if v < lo: lo else if v > hi: hi else: v
+end
+
+## Rasterizes `dl` using `mobrowse_screenshot` arguments and encodes the MCP `ImageContent` result JSON.
+fn tool_screenshot_from_dl(dl: Paint.DisplayList, url: Text, args: Map(Text, Json)) : Result(
+  Text,
+  Text
+)
+  def_cfg = Raster.mcp_config()
+  mw = case try opt_int(args, "max_width")
+    Some(v): clamp_int(v, 64, 1280)
+    None: def_cfg.max_width
+  end
+  mh = case try opt_int(args, "max_height")
+    Some(v): clamp_int(v, 64, 1200)
+    None: def_cfg.max_height
+  end
+  fp? = (try opt_bool(args, "full_page")) or def_cfg.full_page?
+  rcfg = Raster.RasterConfig(
+    max_width: mw,
+    max_height: mh,
+    scale: 1.0,
+    full_page?: fp?,
+    background_rgba: def_cfg.background_rgba
+  )
+  (rw, rh, png_bs) = Raster.to_png_sized(dl, rcfg)
+  b64 = Png.rgba_to_base64(png_bs)
+  caption = "Screenshot #{rw}x#{rh} (#{png_bs.size} bytes PNG) — #{url}"
+  Ok(tool_result_image(b64, "image/png", caption))
+end
+
+## Rasterizes `view` using `mobrowse_screenshot` arguments and encodes the MCP `ImageContent` result JSON.
+fn tool_screenshot_result_json(view: Session.PageView, args: Map(Text, Json)) : Result(Text, Text)
+  tool_screenshot_from_dl(view.display_list, view.state.url, args)
+end
+
 fn tool_navigate(sess: McpSession, network: Network, args: Map(Text, Json)) : Result(
   (McpSession, Text),
   Text
@@ -513,7 +633,7 @@ fn tool_submit(sess: McpSession, network: Network, args: Map(Text, Json)) : Resu
         None: return Error("no <form> found on current page")
       end
   end
-  nv = try Session.submit_form(network, cur.view, fid, None, None)
+  nv = try Session.submit_form_with_config(network, cur.view, fid, None, None, sess.fetch_config)
   next_s = replace_active_tab(sess, nv)
   Ok((next_s, format_page_summary(nv, Some("Submitted form ##{fid}"))))
 end
@@ -613,10 +733,34 @@ fn tool_tab_close(sess: McpSession, args: Map(Text, Json)) : Result((McpSession,
   ))
 end
 
+fn tool_press_key(sess: McpSession, network: Network, args: Map(Text, Json)) : Result(
+  (McpSession, Text),
+  Text
+)
+  key = try arg_text(args, "key")
+  var cur_view = (try active_tab(sess)).view
+  if try opt_int(args, "ref") is Some(rid)
+    cur_view = try apply_focus_ref(cur_view, rid)
+  end
+  (nv, act) = try Session.press_key_with_config(network, cur_view, key, sess.fetch_config)
+  next_s = replace_active_tab(sess, nv)
+  Ok((next_s, format_page_summary(nv, Some("Key '#{key}' outcome: #{act}"))))
+end
+
 fn dispatch_stdio_tool(sess: McpSession, network: Network, name: Text, args: Map(Text, Json)) : (
   McpSession,
   Text
 )
+  if name == "mobrowse_screenshot"
+    return case active_tab(sess)
+      Error(msg): (sess, tool_result_text(msg, true))
+      Ok(cur):
+        case tool_screenshot_result_json(cur.view, args)
+          Ok(res_j): (sess, res_j)
+          Error(msg): (sess, tool_result_text(msg, true))
+        end
+    end
+  end
   res = if name == "mobrowse_navigate"
     tool_navigate(sess, network, args)
   else if name == "mobrowse_snapshot"
@@ -641,6 +785,8 @@ fn dispatch_stdio_tool(sess: McpSession, network: Network, name: Text, args: Map
     tool_tab_switch(sess, args)
   else if name == "mobrowse_tab_close"
     tool_tab_close(sess, args)
+  else if name == "mobrowse_press_key"
+    tool_press_key(sess, network, args)
   else
     Error("unknown tool '#{name}'")
   end
@@ -656,18 +802,7 @@ fn handle_message(sess: McpSession, network: Network, raw: Text) : (McpSession, 
     Notification: (sess, None)
     Handled(json: j): (sess, Some(j))
     ToolCall(id_json: id_j, name: name, args: args):
-      if name == "mobrowse_navigate" or
-        name == "mobrowse_snapshot" or
-        name == "mobrowse_click" or
-        name == "mobrowse_type" or
-        name == "mobrowse_submit" or
-        name == "mobrowse_eval_js" or
-        name == "mobrowse_back" or
-        name == "mobrowse_forward" or
-        name == "mobrowse_tabs_list" or
-        name == "mobrowse_tab_new" or
-        name == "mobrowse_tab_switch" or
-        name == "mobrowse_tab_close"
+      if is_known_tool?(name)
         (next_s, result_json) = dispatch_stdio_tool(sess, network, name, args)
         (next_s, Some(encode_result(id_j, result_json)))
       else
@@ -698,7 +833,7 @@ fn run_stdio(console: Console, network: Network, viewport_w: Float, viewport_h: 
   Ok(Unit)
 end
 
-test "MCP protocol errors, capabilities handshake, and 12 tool schemas"
+test "MCP protocol errors, capabilities handshake, and 14 tool schemas"
   assert parse_request("{bad") is Error((None, -32700, _))
   assert parse_request("[]") is Error((None, -32600, _))
   assert handle_protocol("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"unknown/op\"}") is
@@ -721,15 +856,16 @@ test "MCP protocol errors, capabilities handshake, and 12 tool schemas"
   assert Json.parse(list_j) is Ok(Json.Object(list_obj))
   assert list_obj.get("result") is Some(Json.Object(lres))
   assert lres.get("tools") is Some(Json.Array(tools))
-  assert tools.size == 12
+  assert tools.size == 14
 end
 
-test "MCP stdio session end-to-end: navigate, JS click, eval_js, form submit, back/forward, tabs"
+test "MCP stdio session end-to-end: navigate, JS click, eval_js, screenshot, press_key, form submit, back/forward, tabs"
   start_html = "<html><head><title>MCP Start</title></head><body><h1>Start</h1><p id=\"cnt\">0</p><button id=\"inc\" type=\"button\">+1</button><form action=\"/search\" method=\"GET\"><input type=\"text\" name=\"q\" placeholder=\"Search\"><button type=\"submit\">Go</button></form><script>var c=0;document.getElementById('inc').addEventListener('click',function(){c=c+1;document.getElementById('cnt').textContent=''+c;console.log('inc='+c);});</script></body></html>"
   search_html = "<html><head><title>Search Result</title></head><body><h1>Results</h1><p>Matched: mobrowse</p></body></html>"
   about_html = "<html><head><title>Second Tab</title></head><body><p>Tab Two Body</p></body></html>"
   net = Network.fake_scripted([
     ("GET", "/start", [Network.Respond(response: Http.reply(200, start_html))]),
+    ("GET", "/search", [Network.Respond(response: Http.reply(200, search_html))]),
     ("GET", "/search", [Network.Respond(response: Http.reply(200, search_html))]),
     ("GET", "/two", [Network.Respond(response: Http.reply(200, about_html))])
   ])
@@ -741,25 +877,32 @@ test "MCP stdio session end-to-end: navigate, JS click, eval_js, form submit, ba
     "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_navigate\",\"arguments\":{\"url\":\"http://mcp.local/start\"}}}",
     "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_click\",\"arguments\":{\"ref\":1}}}",
     "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_eval_js\",\"arguments\":{\"code\":\"document.getElementById('cnt').textContent\"}}}",
-    "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_type\",\"arguments\":{\"ref\":2,\"value\":\"mobrowse\"}}}",
-    "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_submit\",\"arguments\":{\"button_ref\":3}}}",
-    "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_back\"}}",
-    "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_forward\"}}",
-    "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_tab_new\",\"arguments\":{\"url\":\"http://mcp.local/two\"}}}",
-    "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_tabs_list\"}}",
-    "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_tab_switch\",\"arguments\":{\"tab_id\":\"tab-1\"}}}",
-    "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_tab_close\",\"arguments\":{\"tab_id\":\"tab-2\"}}}"
+    "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_screenshot\",\"arguments\":{\"max_width\":320,\"max_height\":200}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_type\",\"arguments\":{\"ref\":2,\"value\":\"mobrowse\"}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_press_key\",\"arguments\":{\"ref\":2,\"key\":\"Enter\"}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_back\"}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_submit\",\"arguments\":{\"button_ref\":3}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_back\"}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_forward\"}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_tab_new\",\"arguments\":{\"url\":\"http://mcp.local/two\"}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_tabs_list\"}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_tab_switch\",\"arguments\":{\"tab_id\":\"tab-1\"}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_tab_close\",\"arguments\":{\"tab_id\":\"tab-2\"}}}"
   ]
   con = Console.fake_input(lines)
   assert run_stdio(con, net, 900.0, 600.0) == Ok(Unit)
-  assert con.printed.size == 13
+  assert con.printed.size == 16
   assert (con.printed.get(2) or "").contains?("MCP Start")
   assert (con.printed.get(3) or "").contains?("inc=1")
   assert (con.printed.get(4) or "").contains?("JS result: 1")
-  assert (con.printed.get(6) or "").contains?("Search Result")
-  assert (con.printed.get(7) or "").contains?("MCP Start")
-  assert (con.printed.get(8) or "").contains?("Search Result")
-  assert (con.printed.get(9) or "").contains?("Tab Two Body")
-  assert (con.printed.get(10) or "").contains?("tab-2")
-  assert (con.printed.get(12) or "").contains?("Closed 'tab-2'")
+  shot_line = con.printed.get(5) or ""
+  assert shot_line.contains?("\"type\":\"image\"") and
+    shot_line.contains?("\"mimeType\":\"image/png\"")
+  assert (con.printed.get(7) or "").contains?("Search Result")
+  assert (con.printed.get(9) or "").contains?("Search Result")
+  assert (con.printed.get(10) or "").contains?("MCP Start")
+  assert (con.printed.get(11) or "").contains?("Search Result")
+  assert (con.printed.get(12) or "").contains?("Tab Two Body")
+  assert (con.printed.get(13) or "").contains?("tab-2")
+  assert (con.printed.get(15) or "").contains?("Closed 'tab-2'")
 end

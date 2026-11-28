@@ -3,6 +3,7 @@ module Mobrowse.Dom
 expose NodeKind(..),
 Node(..),
 Document(..),
+ScriptEntry(..),
 FormControl(..),
 FormSpec(..),
 empty,
@@ -39,6 +40,7 @@ inner_text,
 find_by_tag,
 style_texts,
 script_texts,
+script_entries,
 stylesheet_hrefs,
 supported_image_url?,
 image_srcs,
@@ -734,22 +736,53 @@ fn style_texts(doc: Document) : List(Text)
   out
 end
 
-## Extracts `(node_id, code)` pairs for inline JavaScript `<script>` elements (skipping external `src` and non-JS types).
+## One `<script>` entry extracted in document order (either inline JS or external `src`).
+struct ScriptEntry
+  inline_code: Option(Text)
+  src: Option(Text)
+end
+
+fn js_script_element?(doc: Document, sid: Int) : Bool
+  return false if has_attr?(doc, sid, "nomodule")
+  raw_t = (attr(doc, sid, "type") or "").trim.ascii_lowercase
+  base_t = (raw_t.split(";").first or raw_t).trim
+  base_t.empty? or
+    base_t == "text/javascript" or
+    base_t == "application/javascript" or
+    base_t == "text/ecmascript" or
+    base_t == "application/ecmascript"
+end
+
+## Extracts `(node_id, code)` pairs for inline JavaScript `<script>` elements (skipping external `src`, `nomodule`, and non-JS types).
 fn script_texts(doc: Document) : List((Int, Text))
   var out = []
   for sid in find_by_tag(doc, "script")
     continue if has_attr?(doc, sid, "src")
-    raw_t = (attr(doc, sid, "type") or "").trim.ascii_lowercase
-    base_t = (raw_t.split(";").first or raw_t).trim
-    ok_type? = base_t.empty? or
-      base_t == "text/javascript" or
-      base_t == "application/javascript" or
-      base_t == "text/ecmascript" or
-      base_t == "application/ecmascript"
-    continue if not ok_type?
+    continue if not js_script_element?(doc, sid)
     txt = raw_text(doc, sid)
     if not txt.trim.empty?
       out = out.append((sid, txt))
+    end
+  end
+  out
+end
+
+## Extracts executable JavaScript `<script>` entries (`inline_code` or `src`) in document order.
+fn script_entries(doc: Document) : List(ScriptEntry)
+  var out = []
+  for sid in find_by_tag(doc, "script")
+    continue if not js_script_element?(doc, sid)
+    case attr(doc, sid, "src")
+      Some(raw_src):
+        trimmed_src = raw_src.trim
+        if not trimmed_src.empty?
+          out = out.append(ScriptEntry(inline_code: None, src: Some(trimmed_src)))
+        end
+      None:
+        txt = raw_text(doc, sid)
+        if not txt.trim.empty?
+          out = out.append(ScriptEntry(inline_code: Some(txt), src: None))
+        end
     end
   end
   out
@@ -791,16 +824,14 @@ fn supported_image_url?(raw: Text) : Bool
     return t.starts_with?("data:image/png") or
       t.starts_with?("data:image/jpeg") or
       t.starts_with?("data:image/jpg") or
+      t.starts_with?("data:image/gif") or
+      t.starts_with?("data:image/webp") or
       t.starts_with?("data:image/svg+xml")
   end
   no_hash = (t.split("#").first or t)
   path_only = (no_hash.split("?").first or no_hash)
   not (
-    path_only.ends_with?(".webp") or
-      path_only.ends_with?(".avif") or
-      path_only.ends_with?(".gif") or
-      path_only.ends_with?(".ico") or
-      path_only.ends_with?(".bmp")
+    path_only.ends_with?(".avif") or path_only.ends_with?(".ico") or path_only.ends_with?(".bmp")
   )
 end
 
@@ -810,6 +841,8 @@ fn supported_mime?(mime: Text) : Bool
     low == "image/png" or
     low == "image/jpeg" or
     low == "image/jpg" or
+    low == "image/gif" or
+    low == "image/webp" or
     low == "image/svg+xml"
 end
 
@@ -1354,7 +1387,7 @@ test "DOM resolves <picture>/<source>, srcset, <select> options, and <details>/<
     d3,
     pic_id,
     "source",
-    [("srcset", "/hero.webp 1x, /hero@2x.webp 2x"), ("type", "image/webp")]
+    [("srcset", "/hero.avif 1x, /hero@2x.avif 2x"), ("type", "image/avif")]
   )
   (d5, _) = add_element(
     d4,
@@ -1370,7 +1403,7 @@ test "DOM resolves <picture>/<source>, srcset, <select> options, and <details>/<
     d6,
     body_id,
     "img",
-    [("src", "/skip.webp"), ("srcset", "/small.png 1x, /big.png 2x")]
+    [("src", "/skip.avif"), ("srcset", "/small.png 1x, /big.png 2x")]
   )
   (d8, sel_id) = add_element(d7, body_id, "select", [("name", "role")])
   (d9, opt1) = add_element(d8, sel_id, "option", [("value", "user")])
@@ -1446,6 +1479,15 @@ test "DOM supports attribute, text, child, classList, style, script_texts, graft
   assert not inner_text(d28, box_id).contains?("First")
 
   assert script_texts(d28) == [(s1_id, "console.log('hi')")]
+  assert script_entries(d28) == [
+    ScriptEntry(inline_code: Some("console.log('hi')"), src: None),
+    ScriptEntry(inline_code: None, src: Some("/app.js"))
+  ]
+  assert supported_image_url?("/anim.gif")
+  assert supported_image_url?("/hero.webp")
+  assert supported_image_url?("data:image/gif;base64,R0lGOD==")
+  assert supported_image_url?("data:image/webp;base64,UklGRg==")
+  assert not supported_image_url?("/photo.avif")
   html_out = to_html(d28)
   assert html_out.starts_with?("<!doctype html><html>")
   assert html_out.contains?("&lt;b&gt;")

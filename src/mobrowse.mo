@@ -1,17 +1,19 @@
 ## MoBrowse: A pure-Mo web browser engine, headless/agent browser, live canvas viewer,
 ## and zero-socket Arvo E2E test driver.
 module Mobrowse
-expose version, render_html, to_svg, render_text, query_text
+expose version, render_html, to_svg, to_png, render_text, query_text
 use Mobrowse.Cookie
 use Mobrowse.Dom
 use Mobrowse.Html
 use Mobrowse.Js
 use Mobrowse.Paint
+use Mobrowse.Png
+use Mobrowse.Raster
 use Mobrowse.Selector
 use Mobrowse.Session
 
 ## MoBrowse engine version string.
-version = "0.6.0"
+version = "0.7.0"
 
 ## Renders raw HTML and CSS into a full `Session.PageView` without network access.
 fn render_html(html: Text, css: Text, viewport_w: Float, viewport_h: Float) : Session.PageView
@@ -47,6 +49,30 @@ fn to_svg(html: Text, css: Text, viewport_w: Float, viewport_h: Float) : Text
   Paint.to_svg(view.display_list)
 end
 
+fn round_i(v: Float) : Int
+  case v.round.to_decimal
+    Some(d): d.to_int or 0
+    None: 0
+  end
+end
+
+## Renders HTML + CSS to an encoded PNG screenshot byte buffer via MoBrowse's pure-Mo software rasterizer.
+fn to_png(html: Text, css: Text, viewport_w: Float, viewport_h: Float) : Bytes
+  view = render_html(html, css, viewport_w, viewport_h)
+  wi = round_i(viewport_w)
+  hi = round_i(viewport_h)
+  w = if wi < 1: 1 else if wi > 1280: 1280 else: wi
+  h = if hi < 1: 1 else if hi > 1200: 1200 else: hi
+  rcfg = Raster.RasterConfig(
+    max_width: w,
+    max_height: h,
+    scale: 1.0,
+    full_page?: false,
+    background_rgba: 4294967295
+  )
+  Raster.to_png(view.display_list, rcfg)
+end
+
 ## Renders HTML + CSS to clean readable plain text respecting `display: none`.
 fn render_text(html: Text, css: Text) : Text
   view = render_html(html, css, 1280.0, 800.0)
@@ -73,5 +99,7 @@ test "top-level render_html produces SVG, plain text, and CSS selector results"
   css = ".hidden { display: none; } .lead { color: #0b57d0; }"
   assert render_text(html, css) == "Hello MoBrowse\nRendered from pure Mo."
   assert to_svg(html, css, 800.0, 600.0).contains?("Hello MoBrowse")
+  assert Png.decode_png(to_png(html, css, 240.0, 120.0), 2000000, 1280) is Ok(png_dec)
+  assert png_dec.width == 240 and png_dec.height == 120
   assert query_text(html, "p.lead") == ["Rendered from pure Mo."]
 end

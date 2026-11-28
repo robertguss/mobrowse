@@ -3,6 +3,15 @@ module Mobrowse.Js
 expose JsVal(..),
 JsFuncDef(..),
 JsListener(..),
+JsPromiseState(..),
+JsPromiseReaction(..),
+JsPromiseRec(..),
+JsMicrotask(..),
+JsTimer(..),
+JsPromiseAllRec(..),
+JsFetchReq(..),
+JsFetchResp(..),
+JsPendingFetch(..),
 JsState(..),
 JsConfig(..),
 JsResult(..),
@@ -16,8 +25,12 @@ has_click_handler?,
 has_event_handler?,
 clickable_node_ids,
 run_page_scripts,
+run_scripts_with_fetch,
 eval,
-dispatch_event
+eval_with_fetch,
+dispatch_event,
+dispatch_event_with_detail,
+resume_fetches
 use Json
 use Mobrowse.Dom
 use Mobrowse.Html
@@ -52,6 +65,76 @@ struct JsListener
   handler_fn: Text
 end
 
+## Settled/pending status of a deterministic JS `Promise`.
+enum JsPromiseState
+  PromisePending
+  PromiseFulfilled
+  PromiseRejected
+end
+
+## Registered `.then`/`.catch`/`.finally` reaction attached to a JS `Promise`.
+struct JsPromiseReaction
+  fulfill_fn: Option(JsVal)
+  reject_fn: Option(JsVal)
+  child_promise_id: Int
+  finally_cb: Option(JsVal)
+end
+
+## Stored JS `Promise` record inside `JsState`.
+struct JsPromiseRec
+  status: JsPromiseState
+  value: JsVal
+  reactions: List(JsPromiseReaction)
+end
+
+## Queued deterministic microtask callback or promise reaction.
+struct JsMicrotask
+  kind: Text
+  fn_val: JsVal
+  arg: JsVal
+  target_promise_id: Int
+  reject_mode?: Bool
+end
+
+## Queued deterministic timer (`setTimeout` / `requestAnimationFrame`).
+struct JsTimer
+  id: Int
+  fn_val: JsVal
+  delay_ms: Int
+end
+
+## Aggregation state for `Promise.all`.
+struct JsPromiseAllRec
+  target_promise_id: Int
+  total: Int
+  remaining: Int
+  settled?: Bool
+  results: List(Option(JsVal))
+end
+
+## Outbound request emitted by sandboxed JS `fetch(url, opts?)`.
+struct JsFetchReq
+  method: Text
+  url: Text
+  headers: List((Text, Text))
+  body: Option(Text)
+end
+
+## Host response delivered back to sandboxed JS `fetch(...)`.
+struct JsFetchResp
+  status: Int
+  status_text: Text
+  url: Text
+  headers: List((Text, Text))
+  body: Text
+end
+
+## Pending `fetch()` request awaiting resolution by the host capability (`Session` / `Arvo`).
+struct JsPendingFetch
+  promise_id: Int
+  req: JsFetchReq
+end
+
 ## Complete serializable JS heap & DOM listener state for a tab.
 struct JsState
   globals: Map(Text, JsVal)
@@ -63,6 +146,18 @@ struct JsState
   console_logs: List(Text)
   errors: List(Text)
   storage: Map(Text, Text)
+  promises: Map(Text, JsPromiseRec)
+  next_promise_id: Int
+  microtasks: List(JsMicrotask)
+  timers: List(JsTimer)
+  next_timer_id: Int
+  promise_alls: Map(Text, JsPromiseAllRec)
+  next_all_id: Int
+  param_bags: Map(Text, List((Text, Text)))
+  next_bag_id: Int
+  responses: Map(Text, JsFetchResp)
+  next_resp_id: Int
+  focused_node_id: Option(Int)
 end
 
 ## Execution safety caps bounding VM instruction work and script sizes.
@@ -83,6 +178,7 @@ struct JsResult
   checked_boxes: List(Int)
   default_prevented?: Bool
   navigate_to: Option(Text)
+  pending_fetches: List(JsPendingFetch)
   error: Option(Text)
 end
 
@@ -130,18 +226,30 @@ fn empty_state() : JsState
     listeners: [],
     console_logs: [],
     errors: [],
-    storage: empty_text_map()
+    storage: empty_text_map(),
+    promises: {},
+    next_promise_id: 1,
+    microtasks: [],
+    timers: [],
+    next_timer_id: 1,
+    promise_alls: {},
+    next_all_id: 1,
+    param_bags: {},
+    next_bag_id: 1,
+    responses: {},
+    next_resp_id: 1,
+    focused_node_id: None
   )
 end
 
 ## Standard execution limits for CLI, session navigation, and Arvo tests.
 fn default_config() : JsConfig
-  JsConfig(max_steps: 12000, max_depth: 32, max_script_bytes: 16384, max_total_script_bytes: 32768)
+  JsConfig(max_steps: 16000, max_depth: 32, max_script_bytes: 32768, max_total_script_bytes: 98304)
 end
 
 ## Tighter execution limits for interactive viewer routes inside `mo serve`.
 fn viewer_config() : JsConfig
-  JsConfig(max_steps: 6000, max_depth: 28, max_script_bytes: 12288, max_total_script_bytes: 24576)
+  JsConfig(max_steps: 8000, max_depth: 28, max_script_bytes: 32768, max_total_script_bytes: 98304)
 end
 
 ## Fast check for inline script tags or inline `on*` attributes before invoking the runtime.
@@ -151,7 +259,8 @@ fn has_page_scripts?(html: Text) : Bool
     html.contains?("onclick") or
     html.contains?("oninput") or
     html.contains?("onchange") or
-    html.contains?("onsubmit")
+    html.contains?("onsubmit") or
+    html.contains?("onkeydown")
 end
 
 ## Converts a `JsVal` into a JavaScript-style string representation.
@@ -1589,6 +1698,9 @@ struct ExecCtx
   stop_prop?: Bool
   navigate_to: Option(Text)
   fn_asts: Map(Text, List(Stmt))
+  enable_fetch?: Bool
+  pending_fetches: List(JsPendingFetch)
+  fetch_count: Int
 end
 
 enum Flow
@@ -1600,12 +1712,14 @@ enum Flow
   FlowError(Text)
 end
 
-fn make_ctx(
+fn make_ctx_with_fetch(
   doc: Dom.Document,
   url: Text,
   state: JsState,
   form_values: Map(Text, Text),
   checked_boxes: List(Int),
+  enable_fetch?: Bool,
+  fetch_count0: Int,
   cfg: JsConfig
 ) : ExecCtx
   ExecCtx(
@@ -1624,8 +1738,22 @@ fn make_ctx(
     default_prevented?: false,
     stop_prop?: false,
     navigate_to: None,
-    fn_asts: empty_ast_map()
+    fn_asts: empty_ast_map(),
+    enable_fetch?: enable_fetch?,
+    pending_fetches: [],
+    fetch_count: fetch_count0
   )
+end
+
+fn make_ctx(
+  doc: Dom.Document,
+  url: Text,
+  state: JsState,
+  form_values: Map(Text, Text),
+  checked_boxes: List(Int),
+  cfg: JsConfig
+) : ExecCtx
+  make_ctx_with_fetch(doc, url, state, form_values, checked_boxes, false, 0, cfg)
 end
 
 fn mk_mb(kind: Text, nid: Int) : JsVal
@@ -1688,6 +1816,17 @@ fn builtin_global_val(name: Text) : Option(JsVal)
     "localStorage": Some(JsObject(fields: {"__mb": JsStr(val: "storage")}))
     "Array": Some(JsObject(fields: {"__mb": JsStr(val: "array_cls")}))
     "Object": Some(JsObject(fields: {"__mb": JsStr(val: "object_cls")}))
+    "Promise": Some(JsObject(fields: {"__mb": JsStr(val: "promise_cls")}))
+    "URLSearchParams": Some(JsFuncRef(name: "__builtin_URLSearchParams"))
+    "FormData": Some(JsFuncRef(name: "__builtin_FormData"))
+    "fetch": Some(JsFuncRef(name: "__builtin_fetch"))
+    "queueMicrotask": Some(JsFuncRef(name: "__builtin_queueMicrotask"))
+    "setTimeout": Some(JsFuncRef(name: "__builtin_setTimeout"))
+    "clearTimeout": Some(JsFuncRef(name: "__builtin_clearTimeout"))
+    "requestAnimationFrame": Some(JsFuncRef(name: "__builtin_requestAnimationFrame"))
+    "cancelAnimationFrame": Some(JsFuncRef(name: "__builtin_cancelAnimationFrame"))
+    "encodeURIComponent": Some(JsFuncRef(name: "__builtin_encodeURIComponent"))
+    "decodeURIComponent": Some(JsFuncRef(name: "__builtin_decodeURIComponent"))
     "String": Some(JsFuncRef(name: "__builtin_String"))
     "Number": Some(JsFuncRef(name: "__builtin_Number"))
     "Boolean": Some(JsFuncRef(name: "__builtin_Boolean"))
@@ -1958,6 +2097,42 @@ fn dom_get_prop(ctx: ExecCtx, nid: Int, prop: Text) : JsVal
           end
         None: JsNull
       end
+    "form":
+      var cur_f = case ctx.doc.nodes.get(nid)
+        Some(n): n.parent
+        None: None
+      end
+      var res_f = JsNull
+      var gf = 0
+      while cur_f is Some(pid) and gf <= ctx.doc.nodes.size
+        if Dom.tag_of(ctx.doc, pid) == Some("form")
+          res_f = JsDomNode(node_id: pid)
+          break
+        end
+        cur_f = case ctx.doc.nodes.get(pid)
+          Some(n): n.parent
+          None: None
+        end
+        gf += 1
+      end
+      res_f
+    "tabIndex":
+      case Dom.attr(ctx.doc, nid, "tabindex")
+        Some(tv):
+          case tv.trim.to_int
+            Some(ti): JsNum(val: ti.to_float)
+            None: JsNum(val: -1.0)
+          end
+        None:
+          tag_ti = Dom.tag_of(ctx.doc, nid) or ""
+          focusable? = tag_ti == "input" or
+            tag_ti == "button" or
+            tag_ti == "select" or
+            tag_ti == "textarea" or
+            tag_ti == "a" or
+            tag_ti == "summary"
+          JsNum(val: if focusable?: 0.0 else: -1.0)
+      end
     _: JsUndefined
   end
 end
@@ -2050,6 +2225,15 @@ fn get_document_prop(ctx: ExecCtx, prop: Text) : JsVal
         Some(hid): JsDomNode(node_id: hid)
         None: JsNull
       end
+    "activeElement":
+      case ctx.state.focused_node_id
+        Some(fid) if dom_attached?(ctx.doc, fid): JsDomNode(node_id: fid)
+        Some(_) | None:
+          case Dom.find_by_tag(ctx.doc, "body").first
+            Some(bid): JsDomNode(node_id: bid)
+            None: JsNull
+          end
+      end
     _: JsUndefined
   end
 end
@@ -2120,6 +2304,20 @@ fn get_prop(ctx: ExecCtx, obj: JsVal, prop: Text) : JsVal
           case prop
             "defaultPrevented": JsBool(val: ctx.default_prevented?)
             _: fields.get(prop) or JsUndefined
+          end
+        Some(JsStr(val: "response")):
+          rid = (fields.get("__nid").map(to_int_js)) or 0
+          case ctx.state.responses.get("#{rid}")
+            Some(r):
+              case prop
+                "ok": JsBool(val: r.status >= 200 and r.status < 300)
+                "status": JsNum(val: r.status.to_float)
+                "statusText": JsStr(val: r.status_text)
+                "url": JsStr(val: r.url)
+                "headers": mk_mb("headers", rid)
+                _: JsUndefined
+              end
+            None: JsUndefined
           end
         Some(_) | None: fields.get(prop) or JsUndefined
       end
@@ -2203,6 +2401,614 @@ fn bind_fn_scopes(ctx0: ExecCtx, fdef: JsFuncDef, args: List(JsVal)) : (ExecCtx,
   (c, saved_scopes)
 end
 
+# ---------------------------------------------------------------------------
+# v0.7 Async Queue, Promise, URLSearchParams, FormData, and Fetch Helpers
+# ---------------------------------------------------------------------------
+fn hex_digit_val(b: Int) : Option(Int)
+  if b >= 48 and b <= 57
+    Some(b - 48)
+  else if b >= 65 and b <= 70
+    Some(b - 55)
+  else if b >= 97 and b <= 102
+    Some(b - 87)
+  else
+    None
+  end
+end
+
+fn js_percent_decode(raw: Text, plus_space?: Bool) : Text
+  bs = raw.bytes
+  var out = []
+  var i = 0
+  while i < bs.size
+    b = (bs.get(i) or 0).to_int
+    if plus_space? and b == 43
+      if 32.to_byte is Some(sb)
+        out = out.append(sb)
+      end
+      i += 1
+    else if b == 37 and i + 2 < bs.size
+      hi_o = hex_digit_val((bs.get(i + 1) or 0).to_int)
+      lo_o = hex_digit_val((bs.get(i + 2) or 0).to_int)
+      if hi_o is Some(hi) and lo_o is Some(lo)
+        if (hi * 16 + lo).to_byte is Some(db)
+          out = out.append(db)
+          i += 3
+          continue
+        end
+      end
+      if b.to_byte is Some(rb)
+        out = out.append(rb)
+      end
+      i += 1
+    else
+      if b.to_byte is Some(rb)
+        out = out.append(rb)
+      end
+      i += 1
+    end
+  end
+  Url.lossy_utf8(Bytes.from_list(out))
+end
+
+fn parse_query_pairs(raw0: Text) : List((Text, Text))
+  trimmed = raw0.trim
+  s = if trimmed.starts_with?("?"): trimmed.drop_prefix("?") or trimmed else: trimmed
+  return [] if s.empty?
+  var out = []
+  for seg in s.split("&")
+    continue if seg.empty?
+    parts = seg.split("=")
+    k = js_percent_decode(parts.first or "", true)
+    v = if parts.size > 1: js_percent_decode(parts.drop(1).join("="), true) else: ""
+    out = out.append((k, v))
+  end
+  out
+end
+
+fn bag_init_pairs(ctx: ExecCtx, arg_opt: Option(JsVal), form_mode?: Bool) : List((Text, Text))
+  case arg_opt
+    None: []
+    Some(JsUndefined) | Some(JsNull): []
+    Some(JsStr(val: s)): parse_query_pairs(s)
+    Some(JsArray(items: rows)):
+      var out = []
+      for item in rows
+        if item is JsArray(items: kv) and kv.size >= 2
+          out = out.append((
+            val_to_text(kv.get(0) or JsUndefined),
+            val_to_text(kv.get(1) or JsUndefined)
+          ))
+        end
+      end
+      out
+    Some(JsObject(fields: fields)):
+      if fields.get("__mb") is Some(JsStr(val: k)) and (k == "urlsearchparams" or k == "formdata")
+        bid = (fields.get("__nid").map(to_int_js)) or 0
+        ctx.state.param_bags.get("#{bid}") or []
+      else
+        var out = []
+        for (fk, fv) in fields
+          continue if fk == "__mb" or fk == "__nid"
+          out = out.append((fk, val_to_text(fv)))
+        end
+        out
+      end
+    Some(JsDomNode(node_id: fid)):
+      return [] if not form_mode?
+      var out = []
+      for fspec in Dom.forms(ctx.doc)
+        continue if fspec.form_id != fid
+        for ctl in fspec.controls
+          continue if ctl.name.empty? or ctl.disabled?
+          if ctl.input_type == "submit" or
+            ctl.input_type == "button" or
+            ctl.input_type == "reset" or
+            ctl.input_type == "image" or
+            ctl.input_type == "file"
+            continue
+          end
+          if ctl.input_type == "checkbox" or ctl.input_type == "radio"
+            if ctx.checked_boxes.contains?(ctl.node_id)
+              cv = if ctl.value.empty?: "on" else: ctl.value
+              out = out.append((ctl.name, cv))
+            end
+          else
+            out = out.append((ctl.name, dom_get_value(ctx, ctl.node_id)))
+          end
+        end
+      end
+      out
+    Some(_): []
+  end
+end
+
+fn alloc_param_bag(ctx0: ExecCtx, kind: Text, pairs: List((Text, Text))) : (ExecCtx, JsVal)
+  var c = ctx0
+  var st = c.state
+  bid = st.next_bag_id
+  st.next_bag_id += 1
+  st.param_bags = st.param_bags.set("#{bid}", pairs)
+  c.state = st
+  (c, mk_mb(kind, bid))
+end
+
+fn bag_method_call(ctx0: ExecCtx, kind: Text, bid: Int, meth: Text, args: List(JsVal)) : (
+  ExecCtx,
+  Flow
+)
+  var c = ctx0
+  pairs = c.state.param_bags.get("#{bid}") or []
+  key = val_to_text(args.first or JsUndefined)
+  case meth
+    "get":
+      found = pairs.find(fn(kv) kv.0 == key end)
+      res = case found
+        Some((_, v)): JsStr(val: v)
+        None: JsNull
+      end
+      (c, FlowNormal(res))
+    "getAll":
+      vals = pairs.filter(fn(kv) kv.0 == key end).map(fn(kv) JsStr(val: kv.1) end)
+      (c, FlowNormal(JsArray(items: vals)))
+    "has": (c, FlowNormal(JsBool(val: pairs.any?(fn(kv) kv.0 == key end))))
+    "append":
+      v = val_to_text(args.get(1) or JsUndefined)
+      var st = c.state
+      st.param_bags = st.param_bags.set("#{bid}", pairs.append((key, v)))
+      c.state = st
+      (c, FlowNormal(JsUndefined))
+    "set":
+      v = val_to_text(args.get(1) or JsUndefined)
+      var next = []
+      var replaced? = false
+      for (pk, pv) in pairs
+        if pk == key
+          if not replaced?
+            next = next.append((key, v))
+            replaced? = true
+          end
+        else
+          next = next.append((pk, pv))
+        end
+      end
+      if not replaced?
+        next = next.append((key, v))
+      end
+      var st = c.state
+      st.param_bags = st.param_bags.set("#{bid}", next)
+      c.state = st
+      (c, FlowNormal(JsUndefined))
+    "delete":
+      next = pairs.filter(fn(kv) kv.0 != key end)
+      var st = c.state
+      st.param_bags = st.param_bags.set("#{bid}", next)
+      c.state = st
+      (c, FlowNormal(JsUndefined))
+    "keys": (c, FlowNormal(JsArray(items: pairs.map(fn(kv) JsStr(val: kv.0) end))))
+    "values": (c, FlowNormal(JsArray(items: pairs.map(fn(kv) JsStr(val: kv.1) end))))
+    "entries": (
+      c,
+      FlowNormal(
+        JsArray(items: pairs.map(fn(kv) JsArray(items: [JsStr(val: kv.0), JsStr(val: kv.1)]) end))
+      )
+    )
+    "toString":
+      if kind == "urlsearchparams"
+        encoded = pairs.map(fn(kv) "#{Url.percent_encode(kv.0)}=#{Url.percent_encode(kv.1)}" end)
+          .join("&")
+        (c, FlowNormal(JsStr(val: encoded)))
+      else
+        (c, FlowError("FormData.toString is not supported"))
+      end
+    _: (c, FlowError("#{kind}.#{meth} is not supported"))
+  end
+end
+
+fn alloc_promise(ctx0: ExecCtx) : (ExecCtx, Int)
+  var c = ctx0
+  var st = c.state
+  pid = st.next_promise_id
+  st.next_promise_id += 1
+  st.promises = st.promises.set(
+    "#{pid}",
+    JsPromiseRec(status: PromisePending, value: JsUndefined, reactions: [])
+  )
+  c.state = st
+  (c, pid)
+end
+
+fn promise_val_id(v: JsVal) : Option(Int)
+  case v
+    JsObject(fields: fields) if fields.get("__mb") == Some(JsStr(val: "promise")): Some(
+      (fields.get("__nid").map(to_int_js)) or 0
+    )
+    JsObject(fields: _) | JsUndefined | JsNull | JsBool(val: _) | JsNum(val: _) | JsStr(val: _) | JsArray(
+      items: _
+    ) | JsDomNode(node_id: _) | JsFuncRef(name: _): None
+  end
+end
+
+fn promise_settle(ctx0: ExecCtx, pid: Int, reject?: Bool, val: JsVal) : ExecCtx
+  var c = ctx0
+  prec = case c.state.promises.get("#{pid}")
+    Some(r): r
+    None: return c
+  end
+  return c if not (prec.status is PromisePending)
+  if not reject?
+    if promise_val_id(val) is Some(other_id) and other_id != pid
+      case c.state.promises.get("#{other_id}")
+        Some(oprec):
+          case oprec.status
+            PromisePending:
+              rx = JsPromiseReaction(
+                fulfill_fn: Some(JsFuncRef(name: "__pr_resolve_#{pid}")),
+                reject_fn: Some(JsFuncRef(name: "__pr_reject_#{pid}")),
+                child_promise_id: -1,
+                finally_cb: None
+              )
+              var st_o = c.state
+              st_o.promises = st_o.promises.set(
+                "#{other_id}",
+                JsPromiseRec(
+                  status: oprec.status,
+                  value: oprec.value,
+                  reactions: oprec.reactions.append(rx)
+                )
+              )
+              c.state = st_o
+              return c
+            PromiseFulfilled: return promise_settle(c, pid, false, oprec.value)
+            PromiseRejected: return promise_settle(c, pid, true, oprec.value)
+          end
+        None: Unit
+      end
+    end
+  end
+  new_status = if reject?: PromiseRejected else: PromiseFulfilled
+  var st = c.state
+  st.promises = st.promises.set(
+    "#{pid}",
+    JsPromiseRec(status: new_status, value: val, reactions: [])
+  )
+  for rx in prec.reactions
+    cb_opt = if reject?: rx.reject_fn else: rx.fulfill_fn
+    if rx.finally_cb is Some(fcb)
+      mt = JsMicrotask(
+        kind: "finally",
+        fn_val: fcb,
+        arg: val,
+        target_promise_id: rx.child_promise_id,
+        reject_mode?: reject?
+      )
+      st.microtasks = st.microtasks.append(mt)
+    else
+      mt = JsMicrotask(
+        kind: "reaction",
+        fn_val: cb_opt or JsUndefined,
+        arg: val,
+        target_promise_id: rx.child_promise_id,
+        reject_mode?: reject?
+      )
+      st.microtasks = st.microtasks.append(mt)
+    end
+  end
+  c.state = st
+  c
+end
+
+fn attach_promise_reaction(
+  ctx0: ExecCtx,
+  pid: Int,
+  fulfill_opt: Option(JsVal),
+  reject_opt: Option(JsVal),
+  finally_opt: Option(JsVal)
+) : (ExecCtx, JsVal)
+  (c1, cid) = alloc_promise(ctx0)
+  var c = c1
+  case c.state.promises.get("#{pid}")
+    None: Unit
+    Some(prec):
+      rx = JsPromiseReaction(
+        fulfill_fn: fulfill_opt,
+        reject_fn: reject_opt,
+        child_promise_id: cid,
+        finally_cb: finally_opt
+      )
+      var st = c.state
+      case prec.status
+        PromisePending: st.promises = st.promises.set(
+          "#{pid}",
+          JsPromiseRec(status: prec.status, value: prec.value, reactions: prec.reactions.append(rx))
+        )
+        PromiseFulfilled:
+          mt = if finally_opt is Some(fcb)
+            JsMicrotask(
+              kind: "finally",
+              fn_val: fcb,
+              arg: prec.value,
+              target_promise_id: cid,
+              reject_mode?: false
+            )
+          else
+            JsMicrotask(
+              kind: "reaction",
+              fn_val: fulfill_opt or JsUndefined,
+              arg: prec.value,
+              target_promise_id: cid,
+              reject_mode?: false
+            )
+          end
+          st.microtasks = st.microtasks.append(mt)
+        PromiseRejected:
+          mt = if finally_opt is Some(fcb)
+            JsMicrotask(
+              kind: "finally",
+              fn_val: fcb,
+              arg: prec.value,
+              target_promise_id: cid,
+              reject_mode?: true
+            )
+          else
+            JsMicrotask(
+              kind: "reaction",
+              fn_val: reject_opt or JsUndefined,
+              arg: prec.value,
+              target_promise_id: cid,
+              reject_mode?: true
+            )
+          end
+          st.microtasks = st.microtasks.append(mt)
+      end
+      c.state = st
+  end
+  (c, mk_mb("promise", cid))
+end
+
+fn run_one_microtask(ctx0: ExecCtx, mt: JsMicrotask) : ExecCtx
+  var c = ctx0
+  if mt.kind == "fn"
+    case mt.fn_val
+      JsFuncRef(name: _):
+        (c1, fl) = invoke_val(c, mt.fn_val, [], c.this_val)
+        c = c1
+        if fl is FlowError(_msg) or fl is FlowThrow(_)
+          err_s = case fl
+            FlowError(m): m
+            FlowThrow(v): "Uncaught #{val_to_text(v)}"
+            FlowNormal(_) | FlowReturn(_) | FlowBreak | FlowContinue: ""
+          end
+          var st = c.state
+          if not err_s.empty? and st.errors.size < 50
+            st.errors = st.errors.append(err_s)
+          end
+          c.state = st
+        end
+      JsUndefined | JsNull | JsBool(val: _) | JsNum(val: _) | JsStr(val: _) | JsArray(items: _) | JsObject(
+        fields: _
+      ) | JsDomNode(node_id: _): Unit
+    end
+    return c
+  end
+  if mt.kind == "finally"
+    (c1, fl) = case mt.fn_val
+      JsFuncRef(name: _): invoke_val(c, mt.fn_val, [], c.this_val)
+      JsUndefined | JsNull | JsBool(val: _) | JsNum(val: _) | JsStr(val: _) | JsArray(items: _) | JsObject(
+        fields: _
+      ) | JsDomNode(node_id: _): (c, FlowNormal(JsUndefined))
+    end
+    c = c1
+    if mt.target_promise_id >= 0
+      case fl
+        FlowThrow(ev): c = promise_settle(c, mt.target_promise_id, true, ev)
+        FlowError(msg): c = promise_settle(c, mt.target_promise_id, true, JsStr(val: msg))
+        FlowNormal(_) | FlowReturn(_) | FlowBreak | FlowContinue: c = promise_settle(
+          c,
+          mt.target_promise_id,
+          mt.reject_mode?,
+          mt.arg
+        )
+      end
+    end
+    return c
+  end
+  case mt.fn_val
+    JsFuncRef(name: _):
+      (c1, fl) = invoke_val(c, mt.fn_val, [mt.arg], c.this_val)
+      c = c1
+      if mt.target_promise_id >= 0
+        case fl
+          FlowNormal(res_v) | FlowReturn(res_v): c = promise_settle(
+            c,
+            mt.target_promise_id,
+            false,
+            res_v
+          )
+          FlowThrow(ev): c = promise_settle(c, mt.target_promise_id, true, ev)
+          FlowError(msg): c = promise_settle(c, mt.target_promise_id, true, JsStr(val: msg))
+          FlowBreak | FlowContinue: c = promise_settle(c, mt.target_promise_id, false, JsUndefined)
+        end
+      end
+    JsUndefined | JsNull | JsBool(val: _) | JsNum(val: _) | JsStr(val: _) | JsArray(items: _) | JsObject(
+      fields: _
+    ) | JsDomNode(node_id: _):
+      if mt.target_promise_id >= 0
+        c = promise_settle(c, mt.target_promise_id, mt.reject_mode?, mt.arg)
+      end
+  end
+  c
+end
+
+fn drain_microtasks(ctx0: ExecCtx) : ExecCtx
+  var c = ctx0
+  var turns = 0
+  while turns < 64 and not c.state.microtasks.empty? and c.navigate_to is None
+    mt = case c.state.microtasks.first
+      Some(item): item
+      None: break
+    end
+    var st = c.state
+    st.microtasks = st.microtasks.drop(1)
+    c.state = st
+    c = run_one_microtask(c, mt)
+    turns += 1
+  end
+  c
+end
+
+fn pick_next_timer(timers: List(JsTimer)) : Option((JsTimer, List(JsTimer)))
+  return None if timers.empty?
+  var best = case timers.first
+    Some(t): t
+    None: return None
+  end
+  for tm in timers.drop(1)
+    if tm.delay_ms < best.delay_ms or (tm.delay_ms == best.delay_ms and tm.id < best.id)
+      best = tm
+    end
+  end
+  rest = timers.filter(fn(t) t.id != best.id end)
+  Some((best, rest))
+end
+
+fn drain_async_queues(ctx0: ExecCtx) : ExecCtx
+  var c = drain_microtasks(ctx0)
+  var timer_turns = 0
+  while timer_turns < 32 and not c.state.timers.empty? and c.navigate_to is None
+    case pick_next_timer(c.state.timers)
+      None: break
+      Some((tm, rest)):
+        var st = c.state
+        st.timers = rest
+        c.state = st
+        (c1, fl) = invoke_val(c, tm.fn_val, [JsNum(val: tm.delay_ms.to_float)], c.this_val)
+        c = c1
+        if fl is FlowError(_msg) or fl is FlowThrow(_)
+          err_s = case fl
+            FlowError(m): m
+            FlowThrow(v): "Uncaught #{val_to_text(v)}"
+            FlowNormal(_) | FlowReturn(_) | FlowBreak | FlowContinue: ""
+          end
+          var st_e = c.state
+          if not err_s.empty? and st_e.errors.size < 50
+            st_e.errors = st_e.errors.append(err_s)
+          end
+          c.state = st_e
+        end
+        c = drain_microtasks(c)
+        timer_turns += 1
+    end
+  end
+  c
+end
+
+fn handle_promise_all(ctx0: ExecCtx, agg_id: Int, idx: Int, val: JsVal, reject?: Bool) : ExecCtx
+  var c = ctx0
+  rec = case c.state.promise_alls.get("#{agg_id}")
+    Some(r): r
+    None: return c
+  end
+  return c if rec.settled?
+  if reject?
+    var st = c.state
+    st.promise_alls = st.promise_alls.set(
+      "#{agg_id}",
+      JsPromiseAllRec(
+        target_promise_id: rec.target_promise_id,
+        total: rec.total,
+        remaining: 0,
+        settled?: true,
+        results: rec.results
+      )
+    )
+    c.state = st
+    return promise_settle(c, rec.target_promise_id, true, val)
+  end
+  var new_res = rec.results
+  var rem = rec.remaining
+  if idx >= 0 and idx < new_res.size and (new_res.get(idx) or None) is None
+    new_res = new_res.set(idx, Some(val)) or new_res
+    rem -= 1
+  end
+  done? = rem <= 0
+  var st = c.state
+  st.promise_alls = st.promise_alls.set(
+    "#{agg_id}",
+    JsPromiseAllRec(
+      target_promise_id: rec.target_promise_id,
+      total: rec.total,
+      remaining: rem,
+      settled?: done?,
+      results: new_res
+    )
+  )
+  c.state = st
+  if done?
+    arr = JsArray(items: new_res.map(fn(o) o or JsUndefined end))
+    return promise_settle(c, rec.target_promise_id, false, arr)
+  end
+  c
+end
+
+fn invoke_builtin_fetch(ctx0: ExecCtx, args: List(JsVal)) : (ExecCtx, Flow)
+  var c = ctx0
+  (c1, pid) = alloc_promise(c)
+  c = c1
+  if c.fetch_count >= 4
+    c = promise_settle(c, pid, true, JsStr(val: "fetch limit (4 per turn) exceeded"))
+    return (c, FlowNormal(mk_mb("promise", pid)))
+  end
+  c.fetch_count += 1
+  raw_u = val_to_text(args.first or JsUndefined).trim
+  target_u = case Url.parse(c.url)
+    Ok(base):
+      case Url.resolve(base, raw_u)
+        Ok(res_u): Url.to_request_url(res_u)
+        Error(_): raw_u
+      end
+    Error(_): raw_u
+  end
+  var method = "GET"
+  var hdrs = []
+  var body_opt = None
+  if args.get(1) is Some(JsObject(fields: opts))
+    if opts.get("method") is Some(mv)
+      m_str = val_to_text(mv).trim.ascii_uppercase
+      if not m_str.empty?
+        method = m_str
+      end
+    end
+    if opts.get("headers") is Some(JsObject(fields: hf))
+      for (hk, hv) in hf
+        continue if hk == "__mb" or hk == "__nid"
+        hdrs = hdrs.append((hk, val_to_text(hv)))
+      end
+    end
+    if opts.get("body") is Some(bv) and not (bv is JsUndefined) and not (bv is JsNull)
+      case bv
+        JsObject(fields: bfields) if bfields.get("__mb") == Some(JsStr(val: "urlsearchparams")):
+          bid = (bfields.get("__nid").map(to_int_js)) or 0
+          pairs = c.state.param_bags.get("#{bid}") or []
+          enc = pairs.map(fn(kv) "#{Url.percent_encode(kv.0)}=#{Url.percent_encode(kv.1)}" end).join(
+            "&"
+          )
+          body_opt = Some(enc)
+        JsObject(fields: _) | JsUndefined | JsNull | JsBool(val: _) | JsNum(val: _) | JsStr(val: _) | JsArray(
+          items: _
+        ) | JsDomNode(node_id: _) | JsFuncRef(name: _): body_opt = Some(val_to_text(bv))
+      end
+    end
+  end
+  if not c.enable_fetch?
+    c = promise_settle(c, pid, true, JsStr(val: "fetch is not available without host network"))
+  else
+    req = JsFetchReq(method: method, url: target_u, headers: hdrs, body: body_opt)
+    c.pending_fetches = c.pending_fetches.append(JsPendingFetch(promise_id: pid, req: req))
+  end
+  (c, FlowNormal(mk_mb("promise", pid)))
+end
+
 fn invoke_func(ctx0: ExecCtx, fn_name: Text, args: List(JsVal), this_val: JsVal) : (ExecCtx, Flow)
   case fn_name
     "__builtin_String": return (
@@ -2236,7 +3042,107 @@ fn invoke_func(ctx0: ExecCtx, fn_name: Text, args: List(JsVal), this_val: JsVal)
       ctx0,
       FlowNormal(JsBool(val: to_num(args.first or JsUndefined).nan?))
     )
+    "__builtin_encodeURIComponent": return (
+      ctx0,
+      FlowNormal(JsStr(val: Url.percent_encode(val_to_text(args.first or JsUndefined))))
+    )
+    "__builtin_decodeURIComponent": return (
+      ctx0,
+      FlowNormal(JsStr(val: js_percent_decode(val_to_text(args.first or JsUndefined), false)))
+    )
+    "__builtin_URLSearchParams":
+      pairs = bag_init_pairs(ctx0, args.first, false)
+      (c1, bag_v) = alloc_param_bag(ctx0, "urlsearchparams", pairs)
+      return (c1, FlowNormal(bag_v))
+    "__builtin_FormData":
+      pairs = bag_init_pairs(ctx0, args.first, true)
+      (c1, bag_v) = alloc_param_bag(ctx0, "formdata", pairs)
+      return (c1, FlowNormal(bag_v))
+    "__builtin_Promise":
+      (c1, pid) = alloc_promise(ctx0)
+      res_fn = JsFuncRef(name: "__pr_resolve_#{pid}")
+      rej_fn = JsFuncRef(name: "__pr_reject_#{pid}")
+      var c = c1
+      case args.first
+        Some(exec_fn):
+          (c2, fl) = invoke_val(c, exec_fn, [res_fn, rej_fn], c.this_val)
+          c = c2
+          case fl
+            FlowThrow(ev): c = promise_settle(c, pid, true, ev)
+            FlowError(msg): c = promise_settle(c, pid, true, JsStr(val: msg))
+            FlowNormal(_) | FlowReturn(_) | FlowBreak | FlowContinue: Unit
+          end
+        None: c = promise_settle(c, pid, true, JsStr(val: "Promise resolver undefined"))
+      end
+      return (c, FlowNormal(mk_mb("promise", pid)))
+    "__builtin_fetch": return invoke_builtin_fetch(ctx0, args)
+    "__builtin_queueMicrotask":
+      if args.first is Some(cb)
+        var c = ctx0
+        var st = c.state
+        if st.microtasks.size < 128
+          st.microtasks = st.microtasks.append(
+            JsMicrotask(
+              kind: "fn",
+              fn_val: cb,
+              arg: JsUndefined,
+              target_promise_id: -1,
+              reject_mode?: false
+            )
+          )
+        end
+        c.state = st
+        return (c, FlowNormal(JsUndefined))
+      end
+      return (ctx0, FlowNormal(JsUndefined))
+    "__builtin_setTimeout" | "__builtin_requestAnimationFrame":
+      delay = if fn_name == "__builtin_requestAnimationFrame"
+        16
+      else
+        d0 = to_int_js(args.get(1) or JsNum(val: 0.0))
+        if d0 < 0: 0 else: d0
+      end
+      var c = ctx0
+      var st = c.state
+      tid = st.next_timer_id
+      st.next_timer_id += 1
+      if args.first is Some(cb) and st.timers.size < 64
+        st.timers = st.timers.append(JsTimer(id: tid, fn_val: cb, delay_ms: delay))
+      end
+      c.state = st
+      return (c, FlowNormal(JsNum(val: tid.to_float)))
+    "__builtin_clearTimeout" | "__builtin_cancelAnimationFrame":
+      tid = to_int_js(args.first or JsNum(val: 0.0))
+      var c = ctx0
+      var st = c.state
+      st.timers = st.timers.filter(fn(t) t.id != tid end)
+      c.state = st
+      return (c, FlowNormal(JsUndefined))
     _: Unit
+  end
+  if fn_name.drop_prefix("__pr_resolve_") is Some(id_s)
+    if id_s.to_int is Some(pid)
+      return (promise_settle(ctx0, pid, false, args.first or JsUndefined), FlowNormal(JsUndefined))
+    end
+  else if fn_name.drop_prefix("__pr_reject_") is Some(id_s)
+    if id_s.to_int is Some(pid)
+      return (promise_settle(ctx0, pid, true, args.first or JsUndefined), FlowNormal(JsUndefined))
+    end
+  else if fn_name.drop_prefix("__pall_res_") is Some(rest)
+    parts = rest.split("_")
+    if (parts.get(0) or "").to_int is Some(aid) and (parts.get(1) or "").to_int is Some(idx)
+      return (
+        handle_promise_all(ctx0, aid, idx, args.first or JsUndefined, false),
+        FlowNormal(JsUndefined)
+      )
+    end
+  else if fn_name.drop_prefix("__pall_rej_") is Some(id_s)
+    if id_s.to_int is Some(aid)
+      return (
+        handle_promise_all(ctx0, aid, 0, args.first or JsUndefined, true),
+        FlowNormal(JsUndefined)
+      )
+    end
   end
 
   fdef = case ctx0.state.functions.get(fn_name)
@@ -2295,6 +3201,12 @@ end
 fn invoke_val(ctx0: ExecCtx, callee: JsVal, args: List(JsVal), this_val: JsVal) : (ExecCtx, Flow)
   case callee
     JsFuncRef(name: name): invoke_func(ctx0, name, args, this_val)
+    JsObject(fields: fields) if fields.get("__mb") == Some(JsStr(val: "promise_cls")): invoke_func(
+      ctx0,
+      "__builtin_Promise",
+      args,
+      this_val
+    )
     JsUndefined | JsNull | JsBool(val: _) | JsNum(val: _) | JsStr(val: _) | JsArray(items: _) | JsObject(
       fields: _
     ) | JsDomNode(node_id: _): (ctx0, FlowError("#{val_to_text(callee)} is not a function"))
@@ -2591,6 +3503,35 @@ fn call_dom_node_method(ctx0: ExecCtx, nid: Int, meth: Text, args: List(JsVal)) 
           (c, FlowNormal(JsUndefined))
         Some(_) | None: (c, FlowNormal(JsUndefined))
       end
+    "focus":
+      var st = c.state
+      st.focused_node_id = Some(nid)
+      c.state = st
+      (c1, _) = fire_dom_event_in_ctx(c, nid, "focus", {})
+      (c1, FlowNormal(JsUndefined))
+    "blur":
+      var st = c.state
+      if st.focused_node_id == Some(nid)
+        st.focused_node_id = None
+      end
+      c.state = st
+      (c1, _) = fire_dom_event_in_ctx(c, nid, "blur", {})
+      (c1, FlowNormal(JsUndefined))
+    "click":
+      return (c, FlowError("JS call stack depth exceeded")) if c.depth >= c.max_depth
+      c.depth += 1
+      saved_dp = c.default_prevented?
+      c.default_prevented? = false
+      (c1, _) = fire_dom_event_in_ctx(c, nid, "click", {})
+      var c2 = c1
+      if not c2.default_prevented? and Dom.tag_of(c2.doc, nid) == Some("a")
+        if Dom.attr(c2.doc, nid, "href") is Some(href) and not href.trim.empty?
+          c2.navigate_to = Some(href.trim)
+        end
+      end
+      c2.default_prevented? = saved_dp or c2.default_prevented?
+      c2.depth -= 1
+      (c2, FlowNormal(JsUndefined))
     _: (c, FlowError("DOM element has no method '#{meth}'"))
   end
 end
@@ -2860,6 +3801,128 @@ fn call_builtin_mb_method(ctx0: ExecCtx, kind: Text, nid: Int, meth: Text, args:
         (c, FlowNormal(JsUndefined))
       else
         (c, FlowError("location.#{meth} is not supported"))
+      end
+    "urlsearchparams" | "formdata": bag_method_call(c, kind, nid, meth, args)
+    "promise_cls":
+      if meth == "resolve"
+        v = args.first or JsUndefined
+        if promise_val_id(v) is Some(_)
+          return (c, FlowNormal(v))
+        end
+        (c1, pid) = alloc_promise(c)
+        c2 = promise_settle(c1, pid, false, v)
+        (c2, FlowNormal(mk_mb("promise", pid)))
+      else if meth == "reject"
+        (c1, pid) = alloc_promise(c)
+        c2 = promise_settle(c1, pid, true, args.first or JsUndefined)
+        (c2, FlowNormal(mk_mb("promise", pid)))
+      else if meth == "all"
+        items = case args.first
+          Some(JsArray(items: xs)): xs
+          Some(_) | None: []
+        end
+        (c1, pid) = alloc_promise(c)
+        if items.empty?
+          return (
+            promise_settle(c1, pid, false, JsArray(items: [])),
+            FlowNormal(mk_mb("promise", pid))
+          )
+        end
+        var c_all = c1
+        var st_a = c_all.state
+        aid = st_a.next_all_id
+        st_a.next_all_id += 1
+        var slots = []
+        var si = 0
+        while si < items.size
+          slots = slots.append(None)
+          si += 1
+        end
+        st_a.promise_alls = st_a.promise_alls.set(
+          "#{aid}",
+          JsPromiseAllRec(
+            target_promise_id: pid,
+            total: items.size,
+            remaining: items.size,
+            settled?: false,
+            results: slots
+          )
+        )
+        c_all.state = st_a
+        var idx = 0
+        for it in items
+          case promise_val_id(it)
+            Some(item_pid):
+              (c_nx, _) = attach_promise_reaction(
+                c_all,
+                item_pid,
+                Some(JsFuncRef(name: "__pall_res_#{aid}_#{idx}")),
+                Some(JsFuncRef(name: "__pall_rej_#{aid}")),
+                None
+              )
+              c_all = c_nx
+            None: c_all = handle_promise_all(c_all, aid, idx, it, false)
+          end
+          idx += 1
+        end
+        (c_all, FlowNormal(mk_mb("promise", pid)))
+      else
+        (c, FlowError("Promise.#{meth} is not supported"))
+      end
+    "promise":
+      case meth
+        "then":
+          (c1, pval) = attach_promise_reaction(c, nid, args.get(0), args.get(1), None)
+          (c1, FlowNormal(pval))
+        "catch":
+          (c1, pval) = attach_promise_reaction(c, nid, None, args.get(0), None)
+          (c1, FlowNormal(pval))
+        "finally":
+          (c1, pval) = attach_promise_reaction(c, nid, None, None, args.get(0))
+          (c1, FlowNormal(pval))
+        _: (c, FlowError("Promise.prototype.#{meth} is not supported"))
+      end
+    "response":
+      resp = case c.state.responses.get("#{nid}")
+        Some(r): r
+        None: return (c, FlowError("invalid Response handle"))
+      end
+      (c1, pid) = alloc_promise(c)
+      c = c1
+      if meth == "text"
+        c = promise_settle(c, pid, false, JsStr(val: resp.body))
+        (c, FlowNormal(mk_mb("promise", pid)))
+      else if meth == "json"
+        case Json.parse(resp.body)
+          Ok(j): c = promise_settle(c, pid, false, json_to_val(j))
+          Error(je): c = promise_settle(
+            c,
+            pid,
+            true,
+            JsStr(val: "Response.json error: #{je.problem}")
+          )
+        end
+        (c, FlowNormal(mk_mb("promise", pid)))
+      else
+        (c, FlowError("Response.#{meth} is not supported"))
+      end
+    "headers":
+      resp = case c.state.responses.get("#{nid}")
+        Some(r): r
+        None: return (c, FlowNormal(JsNull))
+      end
+      want = val_to_text(args.first or JsUndefined).trim.ascii_lowercase
+      found = resp.headers.find(fn(hk) hk.0.trim.ascii_lowercase == want end)
+      if meth == "get"
+        res = case found
+          Some((_, v)): JsStr(val: v)
+          None: JsNull
+        end
+        (c, FlowNormal(res))
+      else if meth == "has"
+        (c, FlowNormal(JsBool(val: found is Some(_))))
+      else
+        (c, FlowError("Headers.#{meth} is not supported"))
       end
     _: (c, FlowError("unknown host method '#{kind}.#{meth}'"))
   end
@@ -3542,6 +4605,7 @@ fn ctx_to_result(ctx0: ExecCtx, val: JsVal, err_opt: Option(Text)) : JsResult
     checked_boxes: ctx0.checked_boxes,
     default_prevented?: ctx0.default_prevented?,
     navigate_to: ctx0.navigate_to,
+    pending_fetches: ctx0.pending_fetches,
     error: err_opt
   )
 end
@@ -3549,6 +4613,126 @@ end
 # ---------------------------------------------------------------------------
 # Public Entrypoints
 # ---------------------------------------------------------------------------
+fn fire_dom_event_in_ctx(ctx0: ExecCtx, node_id: Int, event_name: Text, detail: Map(Text, JsVal)) : (
+  ExecCtx,
+  Option(Text)
+)
+  evt_low = event_name.trim.ascii_lowercase
+  attr_name = "on#{evt_low}"
+  var chain = []
+  var cur = Some(node_id)
+  var guard = 0
+  while cur is Some(cid) and guard <= ctx0.doc.nodes.size
+    chain = chain.append(cid)
+    cur = case ctx0.doc.nodes.get(cid)
+      Some(n): n.parent
+      None: None
+    end
+    guard += 1
+  end
+  chain = chain.append(-1).append(-2)
+
+  var c = ctx0
+  c.stop_prop? = false
+  snapshot_listeners = c.state.listeners
+  var last_err = None
+  for cur_id in chain
+    break if c.stop_prop?
+    cur_target = if cur_id >= 0
+      JsDomNode(node_id: cur_id)
+    else if cur_id == -1
+      JsObject(fields: {"__mb": JsStr(val: "document")})
+    else
+      JsObject(fields: {"__mb": JsStr(val: "window")})
+    end
+    var ev_fields = {
+      "__mb": JsStr(val: "event"),
+      "type": JsStr(val: evt_low),
+      "target": JsDomNode(node_id: node_id),
+      "currentTarget": cur_target
+    }
+    for (dk, dv) in detail
+      ev_fields = ev_fields.set(dk, dv)
+    end
+    ev_obj = JsObject(fields: ev_fields)
+    if cur_id >= 0
+      if Dom.attr(c.doc, cur_id, attr_name) is Some(attr_code)
+        saved_sc = c.scopes
+        saved_this = c.this_val
+        c.this_val = JsDomNode(node_id: cur_id)
+        (c_att, _) = alloc_env(c, true)
+        c = declare_var(c_att, "event", ev_obj, false)
+        (c1, v_att, err_opt) = run_code_on_ctx(c, attr_code)
+        c = c1
+        c.scopes = saved_sc
+        c.this_val = saved_this
+        if v_att is JsBool(val: false)
+          c.default_prevented? = true
+        end
+        if err_opt is Some(msg)
+          var st = c.state
+          if st.errors.size < 50
+            st.errors = st.errors.append(msg)
+          end
+          c.state = st
+          last_err = Some(msg)
+        end
+      end
+    end
+    for l in snapshot_listeners
+      break if c.stop_prop?
+      continue if l.node_id != cur_id or l.event != evt_low
+      (c1, fl) = invoke_func(c, l.handler_fn, [ev_obj], cur_target)
+      c = c1
+      case fl
+        FlowThrow(v):
+          msg = "Uncaught #{val_to_text(v)}"
+          var st = c.state
+          if st.errors.size < 50
+            st.errors = st.errors.append(msg)
+          end
+          c.state = st
+          last_err = Some(msg)
+        FlowError(msg):
+          var st = c.state
+          if st.errors.size < 50
+            st.errors = st.errors.append(msg)
+          end
+          c.state = st
+          last_err = Some(msg)
+        FlowNormal(_) | FlowReturn(_) | FlowBreak | FlowContinue: Unit
+      end
+    end
+  end
+  (c, last_err)
+end
+
+## Evaluates `code` against the existing DOM and `JsState`, queuing any `fetch()` calls when `enable_fetch?` is true.
+fn eval_with_fetch(
+  doc: Dom.Document,
+  url: Text,
+  state: JsState,
+  form_values: Map(Text, Text),
+  checked_boxes: List(Int),
+  code: Text,
+  enable_fetch?: Bool,
+  cfg: JsConfig
+) : JsResult
+  ctx = make_ctx_with_fetch(doc, url, state, form_values, checked_boxes, enable_fetch?, 0, cfg)
+  (c1, v, err) = run_code_on_ctx(ctx, code)
+  c2 = if c1.navigate_to is None
+    cm = drain_microtasks(c1)
+    if cm.pending_fetches.empty? and cm.navigate_to is None
+      drain_async_queues(cm)
+    else
+      cm
+    end
+  else
+    c1
+  end
+  ctx_to_result(c2, v, err)
+end
+
 ## Evaluates `code` against the existing DOM and `JsState`.
 fn eval(
   doc: Dom.Document,
@@ -3559,9 +4743,7 @@ fn eval(
   code: Text,
   cfg: JsConfig
 ) : JsResult
-  ctx = make_ctx(doc, url, state, form_values, checked_boxes, cfg)
-  (c1, v, err) = run_code_on_ctx(ctx, code)
-  ctx_to_result(c1, v, err)
+  eval_with_fetch(doc, url, state, form_values, checked_boxes, code, false, cfg)
 end
 
 ## Returns `true` when `node_id` (or an ancestor) carries an `on<event>` attribute or JS listener.
@@ -3636,15 +4818,16 @@ fn invoke_dcl_listeners(ctx0: ExecCtx) : ExecCtx
   c
 end
 
-## Runs all inline JavaScript `<script>` elements in `doc` (isolating errors per tag) + `DOMContentLoaded`.
-fn run_page_scripts(
+## Executes ordered script sources (`inline` + fetched external `<script src>`) + `DOMContentLoaded` + async queues.
+fn run_scripts_with_fetch(
   doc: Dom.Document,
   url: Text,
+  scripts: List(Text),
   form_values: Map(Text, Text),
   checked_boxes: List(Int),
+  enable_fetch?: Bool,
   cfg: JsConfig
 ) : JsResult
-  scripts = Dom.script_texts(doc)
   if scripts.empty?
     return JsResult(
       value: JsUndefined,
@@ -3655,14 +4838,24 @@ fn run_page_scripts(
       checked_boxes: checked_boxes,
       default_prevented?: false,
       navigate_to: None,
+      pending_fetches: [],
       error: None
     )
   end
-  var c = make_ctx(doc, url, empty_state(), form_values, checked_boxes, cfg)
+  var c = make_ctx_with_fetch(
+    doc,
+    url,
+    empty_state(),
+    form_values,
+    checked_boxes,
+    enable_fetch?,
+    0,
+    cfg
+  )
   var total_bytes = 0
   var last_v = JsUndefined
   var first_err = None
-  for (_, code) in scripts
+  for code in scripts
     bsize = code.byte_count
     continue if bsize > cfg.max_script_bytes
     break if total_bytes + bsize > cfg.max_total_script_bytes
@@ -3685,6 +4878,12 @@ fn run_page_scripts(
   if c.navigate_to is None
     c = invoke_dcl_listeners(c)
   end
+  if c.navigate_to is None
+    c = drain_microtasks(c)
+    if c.pending_fetches.empty? and c.navigate_to is None
+      c = drain_async_queues(c)
+    end
+  end
   st_fin = gc_unused_envs(c.state)
   JsResult(
     value: last_v,
@@ -3695,8 +4894,49 @@ fn run_page_scripts(
     checked_boxes: c.checked_boxes,
     default_prevented?: c.default_prevented?,
     navigate_to: c.navigate_to,
+    pending_fetches: c.pending_fetches,
     error: first_err
   )
+end
+
+## Runs all inline JavaScript `<script>` elements in `doc` (isolating errors per tag) + `DOMContentLoaded`.
+fn run_page_scripts(
+  doc: Dom.Document,
+  url: Text,
+  form_values: Map(Text, Text),
+  checked_boxes: List(Int),
+  cfg: JsConfig
+) : JsResult
+  scripts = Dom.script_texts(doc).map(fn(p) p.1 end)
+  run_scripts_with_fetch(doc, url, scripts, form_values, checked_boxes, false, cfg)
+end
+
+## Dispatches DOM event `event_name` with custom event fields (`detail`), bubbling, queued `fetch()`, and async queues.
+fn dispatch_event_with_detail(
+  doc: Dom.Document,
+  url: Text,
+  state: JsState,
+  form_values: Map(Text, Text),
+  checked_boxes: List(Int),
+  node_id: Int,
+  event_name: Text,
+  detail: Map(Text, JsVal),
+  enable_fetch?: Bool,
+  cfg: JsConfig
+) : JsResult
+  c0 = make_ctx_with_fetch(doc, url, state, form_values, checked_boxes, enable_fetch?, 0, cfg)
+  (c1, last_err) = fire_dom_event_in_ctx(c0, node_id, event_name, detail)
+  c2 = if c1.navigate_to is None
+    cm = drain_microtasks(c1)
+    if cm.pending_fetches.empty? and cm.navigate_to is None
+      drain_async_queues(cm)
+    else
+      cm
+    end
+  else
+    c1
+  end
+  ctx_to_result(c2, JsUndefined, last_err)
 end
 
 ## Dispatches DOM event `event_name` with parent bubbling on `node_id` (and inline `on*` attributes).
@@ -3710,89 +4950,65 @@ fn dispatch_event(
   event_name: Text,
   cfg: JsConfig
 ) : JsResult
-  evt_low = event_name.trim.ascii_lowercase
-  attr_name = "on#{evt_low}"
-  var chain = []
-  var cur = Some(node_id)
-  var guard = 0
-  while cur is Some(cid) and guard <= doc.nodes.size
-    chain = chain.append(cid)
-    cur = case doc.nodes.get(cid)
-      Some(n): n.parent
-      None: None
-    end
-    guard += 1
-  end
-  chain = chain.append(-1).append(-2)
+  dispatch_event_with_detail(
+    doc,
+    url,
+    state,
+    form_values,
+    checked_boxes,
+    node_id,
+    event_name,
+    {},
+    false,
+    cfg
+  )
+end
 
-  var c = make_ctx(doc, url, state, form_values, checked_boxes, cfg)
-  snapshot_listeners = state.listeners
-  var last_err = None
-  for cur_id in chain
-    break if c.stop_prop?
-    cur_target = if cur_id >= 0
-      JsDomNode(node_id: cur_id)
-    else if cur_id == -1
-      JsObject(fields: {"__mb": JsStr(val: "document")})
-    else
-      JsObject(fields: {"__mb": JsStr(val: "window")})
-    end
-    ev_obj = JsObject(
-      fields: {
-        "__mb": JsStr(val: "event"),
-        "type": JsStr(val: evt_low),
-        "target": JsDomNode(node_id: node_id),
-        "currentTarget": cur_target
-      }
-    )
-    if cur_id >= 0
-      if Dom.attr(c.doc, cur_id, attr_name) is Some(attr_code)
-        saved_sc = c.scopes
-        c.this_val = JsDomNode(node_id: cur_id)
-        (c_att, _) = alloc_env(c, true)
-        c = declare_var(c_att, "event", ev_obj, false)
-        (c1, v_att, err_opt) = run_code_on_ctx(c, attr_code)
-        c = c1
-        c.scopes = saved_sc
-        if v_att is JsBool(val: false)
-          c.default_prevented? = true
-        end
-        if err_opt is Some(msg)
-          var st = c.state
-          if st.errors.size < 50
-            st.errors = st.errors.append(msg)
-          end
-          c.state = st
-          last_err = Some(msg)
-        end
-      end
-    end
-    for l in snapshot_listeners
-      break if c.stop_prop?
-      continue if l.node_id != cur_id or l.event != evt_low
-      (c1, fl) = invoke_func(c, l.handler_fn, [ev_obj], cur_target)
-      c = c1
-      case fl
-        FlowThrow(v):
-          msg = "Uncaught #{val_to_text(v)}"
-          var st = c.state
-          if st.errors.size < 50
-            st.errors = st.errors.append(msg)
-          end
-          c.state = st
-          last_err = Some(msg)
-        FlowError(msg):
-          var st = c.state
-          if st.errors.size < 50
-            st.errors = st.errors.append(msg)
-          end
-          c.state = st
-          last_err = Some(msg)
-        FlowNormal(_) | FlowReturn(_) | FlowBreak | FlowContinue: Unit
-      end
+## Settles pending host `fetch()` promises and resumes JS microtasks and timers.
+fn resume_fetches(
+  doc: Dom.Document,
+  url: Text,
+  state: JsState,
+  form_values: Map(Text, Text),
+  checked_boxes: List(Int),
+  settled: List((Int, Result(JsFetchResp, Text))),
+  fetch_count_so_far: Int,
+  cfg: JsConfig
+) : JsResult
+  var c = make_ctx_with_fetch(
+    doc,
+    url,
+    state,
+    form_values,
+    checked_boxes,
+    true,
+    fetch_count_so_far,
+    cfg
+  )
+  for (pid, outcome) in settled
+    break if c.navigate_to is Some(_)
+    case outcome
+      Ok(resp):
+        var st = c.state
+        rid = st.next_resp_id
+        st.next_resp_id += 1
+        st.responses = st.responses.set("#{rid}", resp)
+        c.state = st
+        c = promise_settle(c, pid, false, mk_mb("response", rid))
+      Error(emsg): c = promise_settle(c, pid, true, JsStr(val: emsg))
     end
   end
-  ctx_to_result(c, JsUndefined, last_err)
+  c2 = if c.navigate_to is None
+    cm = drain_microtasks(c)
+    if cm.pending_fetches.empty? and cm.navigate_to is None
+      drain_async_queues(cm)
+    else
+      cm
+    end
+  else
+    c
+  end
+  ctx_to_result(c2, JsUndefined, None)
 end
 
 # ---------------------------------------------------------------------------
@@ -3944,4 +5160,152 @@ test "JS DOM engine persists closures across JSON round-trips, mutates DOM, and 
   chk_id = (Selector.query_selector(r_dom.doc, "#chk")) or stop "chk"
   assert r_dom.form_values.get("#{inp_id}") == Some("typed")
   assert r_dom.checked_boxes.contains?(chk_id)
+end
+
+fn test_v07_host_fetch(req: JsFetchReq) : Result(JsFetchResp, Text)
+  if req.url == "https://example.org/api/items"
+    Ok(
+      JsFetchResp(
+        status: 200,
+        status_text: "OK",
+        url: req.url,
+        headers: [("Content-Type", "application/json"), ("X-Custom", "yes")],
+        body: "{\"ok\":true,\"count\":7}"
+      )
+    )
+  else
+    Error("blocked #{req.url}")
+  end
+end
+
+test "JS v0.7 supports Promise, queueMicrotask, setTimeout, rAF, URLSearchParams, FormData, click/focus/keydown, and sandboxed fetch"
+  doc = Html.parse(
+    """
+    <html><body>
+      <form id="f" action="/submit">
+        <input id="q" name="q" value="initial"/>
+        <input id="agree" name="agree" type="checkbox" value="yes" checked/>
+        <button id="go" type="button">Go</button>
+      </form>
+      <div id="out"></div>
+      <script>
+        var log = [];
+        document.getElementById("go").addEventListener("click", () => {
+          document.getElementById("out").textContent = "clicked-ok";
+        });
+        document.getElementById("q").addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            document.getElementById("out").textContent = "enter:" + e.code;
+          }
+        });
+        setTimeout(() => { log.push("t10"); }, 10);
+        var cancelId = setTimeout(() => { log.push("canceled"); }, 1);
+        clearTimeout(cancelId);
+        requestAnimationFrame(() => { log.push("raf16"); });
+        queueMicrotask(() => { log.push("micro1"); });
+        Promise.resolve(21)
+          .then((x) => x * 2)
+          .finally(() => { log.push("fin"); })
+          .then((v) => { log.push("p:" + v); });
+        new Promise((_, reject) => reject("boom"))
+          .catch((e) => { log.push("caught:" + e); });
+        Promise.all([Promise.resolve("a"), Promise.resolve("b")])
+          .then((xs) => { log.push("all:" + xs.join("+")); });
+      </script>
+    </body></html>
+    """
+  )
+  inp_id = Selector.query_selector(doc, "#q") or stop "inp_id"
+  chk_id = Selector.query_selector(doc, "#agree") or stop "chk_id"
+
+  r0 = run_scripts_with_fetch(
+    doc,
+    "https://example.org/app",
+    Dom.script_entries(doc).filter_map(fn(e) e.inline_code end),
+    {"#{inp_id}": "mo browse"},
+    [chk_id],
+    true,
+    default_config()
+  )
+  assert r0.error is None
+  r1 = eval_with_fetch(
+    r0.doc,
+    "https://example.org/app",
+    r0.state,
+    r0.form_values,
+    r0.checked_boxes,
+    """
+      const sp = new URLSearchParams("a=1&b=two%20words&a=3");
+      sp.set("b", "fixed");
+      const fd = new FormData(document.getElementById("f"));
+      document.getElementById("q").focus();
+      const activeId = document.activeElement.id;
+      document.getElementById("go").click();
+      var fetchResult = "";
+      fetch("/api/items")
+        .then((res) => {
+          if (res.ok && res.headers.get("x-custom") === "yes") return res.json();
+          throw "bad";
+        })
+        .then((d) => { fetchResult = d.count + ":" + log.join(","); });
+      sp.getAll("a").join("|") + "::" + sp.toString() + "::" + fd.get("q") + "::" + fd.get("agree") + "::" + activeId;
+    """,
+    true,
+    default_config()
+  )
+  assert r1.error is None
+  assert r1.value == JsStr(val: "1|3::a=1&b=fixed&a=3::mo browse::yes::q")
+  assert r1.state.focused_node_id == Some(inp_id)
+  out_id = Selector.query_selector(r1.doc, "#out") or stop "out_id"
+  assert Dom.inner_text(r1.doc, out_id) == "clicked-ok"
+  assert r1.pending_fetches.size == 1
+  settled1 = r1.pending_fetches.map(fn(pf) (pf.promise_id, test_v07_host_fetch(pf.req)) end)
+  r1_resumed = resume_fetches(
+    r1.doc,
+    "https://example.org/app",
+    r1.state,
+    r1.form_values,
+    r1.checked_boxes,
+    settled1,
+    r1.pending_fetches.size,
+    default_config()
+  )
+  assert r1_resumed.pending_fetches.empty?
+
+  r2 = eval_with_fetch(
+    r1_resumed.doc,
+    "https://example.org/app",
+    r1_resumed.state,
+    r1_resumed.form_values,
+    r1_resumed.checked_boxes,
+    "fetchResult",
+    true,
+    default_config()
+  )
+  assert r2.error is None
+  assert r2.value is JsStr(val: fv) and
+    fv.starts_with?("7:micro1,") and
+    fv.contains?("caught:boom") and
+    fv.contains?("all:a+b") and
+    fv.contains?("t10,raf16") and
+    not fv.contains?("canceled")
+
+  # Verify keydown detail + preventDefault + JsState JSON serialization round-trip
+  enc = Json.encode[JsState](r2.state)
+  assert Json.decode[JsState](enc) is Ok(restored)
+  rk = dispatch_event_with_detail(
+    r2.doc,
+    "https://example.org/app",
+    restored,
+    r2.form_values,
+    r2.checked_boxes,
+    inp_id,
+    "keydown",
+    {"key": JsStr(val: "Enter"), "code": JsStr(val: "Enter")},
+    false,
+    default_config()
+  )
+  assert rk.default_prevented?
+  assert Dom.inner_text(rk.doc, out_id) == "enter:Enter"
 end

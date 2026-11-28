@@ -8,6 +8,8 @@ use Mobrowse.Layout
 use Mobrowse.Mcp
 use Mobrowse.Net
 use Mobrowse.Paint
+use Mobrowse.Png
+use Mobrowse.Raster
 use Mobrowse.Selector
 use Mobrowse.Session
 use Mobrowse.Url
@@ -41,6 +43,7 @@ struct CliOptions
   width: Float
   height: Float
   json?: Bool
+  full_page?: Bool
   pos: List(Text)
 end
 
@@ -49,6 +52,7 @@ fn parse_cli(raw_args: List(Text)) : Result(CliOptions, Text)
   var width = 1100.0
   var height = 800.0
   var json? = false
+  var full_page? = false
   var pos = []
   var i = 0
   while i < raw_args.size
@@ -71,12 +75,24 @@ fn parse_cli(raw_args: List(Text)) : Result(CliOptions, Text)
     else if a == "--json"
       json? = true
       i += 1
+    else if a == "--full-page"
+      full_page? = true
+      i += 1
     else
       pos = pos.append(a)
       i += 1
     end
   end
-  Ok(CliOptions(allow_hosts: allow_hosts, width: width, height: height, json?: json?, pos: pos))
+  Ok(
+    CliOptions(
+      allow_hosts: allow_hosts,
+      width: width,
+      height: height,
+      json?: json?,
+      full_page?: full_page?,
+      pos: pos
+    )
+  )
 end
 
 fn resolved_links(view: Session.PageView) : List(InspectLink)
@@ -124,23 +140,24 @@ end
 
 fn usage_text() : Text
   """
-    MoBrowse v0.6 — Pure-Mo Web Browser Engine
+    MoBrowse v0.7 — Pure-Mo Web Browser Engine
 
     Usage:
-      mo run cmd/mobrowse.mo [--allow-hosts h1,h2] [--width N] [--height N] <command> ...
+      mo run cmd/mobrowse.mo [--allow-hosts h1,h2] [--width N] [--height N] [--full-page] <command> ...
 
     Commands:
-      fetch <url>              Fetch URL and print page & layout metrics
-      text <url>               Render clean plain text (respecting display: none)
-      snapshot <url> [--json]  Emit numbered interactive [ref] snapshot for agents/CLI
-      links <url>              List all resolved links on the page
-      query <url> <selector>   Query elements using CSS selectors
-      eval <url> <code>        Fetch URL, run page scripts + eval JS <code>, print result
-      layout <url>             Print laid-out box tree & horizontal overflow report
-      svg <url> <out-file>     Export computed display list as standalone SVG
-      inspect <url> [--json]   Emit full structured DOM/links/forms/display-list snapshot
-      repl [url]               Start interactive terminal browser
-      mcp                      Start MCP JSON-RPC 2.0 server over stdin/stdout
+      fetch <url>                   Fetch URL and print page & layout metrics
+      text <url>                    Render clean plain text (respecting display: none)
+      snapshot <url> [--json]       Emit numbered interactive [ref] snapshot for agents/CLI
+      links <url>                   List all resolved links on the page
+      query <url> <selector>        Query elements using CSS selectors
+      eval <url> <code>             Fetch URL, run page scripts + eval JS <code>, print result
+      layout <url>                  Print laid-out box tree & horizontal overflow report
+      svg <url> <out-file>          Export computed display list as standalone SVG
+      screenshot <url> <out.png>    Rasterize page to pure-Mo PNG screenshot
+      inspect <url> [--json]        Emit full structured DOM/links/forms/display-list snapshot
+      repl [url]                    Start interactive terminal browser
+      mcp                           Start MCP JSON-RPC 2.0 server over stdin/stdout (14 tools)
     """
 end
 
@@ -169,6 +186,13 @@ fn repl_eval(console: Console, net: Network, view: Session.PageView, code: Text)
   end
 end
 
+fn round_i(v: Float) : Int
+  case v.round.to_decimal
+    Some(d): d.to_int or 0
+    None: 0
+  end
+end
+
 fn run_repl(
   console: Console,
   net: Network,
@@ -183,7 +207,7 @@ fn run_repl(
   end
   console.print("MoBrowse REPL — #{view.state.url} (#{view.doc.title})")
   console.print(
-    "Commands: open <url>, snapshot, text, links, click <ref|text>, type <ref> <val>, fill <field> <val>, submit, eval <js>, console, back, forward, query <sel>, svg <file>, quit"
+    "Commands: open <url>, snapshot, text, links, click <ref|text>, type <ref> <val>, fill <field> <val>, press <key>, submit, eval <js>, console, back, forward, query <sel>, svg <file>, screenshot <file>, quit"
   )
   while true
     line_opt = console.read_line
@@ -196,7 +220,7 @@ fn run_repl(
       break
     else if cmd == "help"
       console.print(
-        "open <url> | snapshot | text | links | click <ref|text> | type <ref> <val> | fill <field> <val> | submit | eval <js> | console | back | forward | query <sel> | svg <file> | quit"
+        "open <url> | snapshot | text | links | click <ref|text> | type <ref> <val> | fill <field> <val> | press <key> | submit | eval <js> | console | back | forward | query <sel> | svg <file> | screenshot <file> | quit"
       )
     else if cmd == "snapshot" or cmd == "snap"
       console.print(Session.format_agent_snapshot(Session.agent_snapshot(view)))
@@ -318,6 +342,28 @@ fn run_repl(
         Ok(_): console.print("wrote #{out_path}")
         Error(e): console.print("write failed: #{e.to_text}")
       end
+    else if cmd == "screenshot" or cmd == "png"
+      out_path = parts.get(1) or "page.png"
+      rcfg = Raster.RasterConfig(
+        max_width: round_i(view.layout.viewport_w),
+        max_height: round_i(view.layout.viewport_h),
+        scale: 1.0,
+        full_page?: false,
+        background_rgba: 4294967295
+      )
+      png_bs = Session.to_png(view, rcfg)
+      case files.write_bytes(out_path, png_bs)
+        Ok(_): console.print("wrote #{out_path} (#{png_bs.size} bytes)")
+        Error(e): console.print("write failed: #{e.to_text}")
+      end
+    else if cmd == "press"
+      key = parts.get(1) or "Enter"
+      case Session.press_key(net, view, key)
+        Ok((nv, act)):
+          view = nv
+          console.print("[press #{key} -> #{act}] #{view.state.url} — #{view.doc.title}")
+        Error(e): console.print("error: #{e}")
+      end
     else
       console.print("unknown command '#{cmd}' (type 'help')")
     end
@@ -398,6 +444,22 @@ fn main(args: Args, console: Console, network: Network, files: Files) : Result(U
     out_path = try opts.pos.get(2).or_fail("expected <out-file> after <url>")
     try files.write_text(out_path, Paint.to_svg(view.display_list)).map_error(fn(e) e.to_text end)
     console.print("Wrote SVG (#{view.display_list.commands.size} paint commands) to #{out_path}")
+  else if sub == "screenshot" or sub == "png"
+    out_path = try opts.pos.get(2).or_fail("expected <out-file> after <url>")
+    mw_i = round_i(opts.width)
+    mh_i = round_i(opts.height)
+    mw = if mw_i > 1280: 1280 else: mw_i
+    mh = if mh_i > 1200: 1200 else: mh_i
+    rcfg = Raster.RasterConfig(
+      max_width: mw,
+      max_height: mh,
+      scale: 1.0,
+      full_page?: opts.full_page?,
+      background_rgba: 4294967295
+    )
+    png_bs = Session.to_png(view, rcfg)
+    try files.write_bytes(out_path, png_bs).map_error(fn(e) e.to_text end)
+    console.print("Wrote PNG (#{png_bs.size} bytes) to #{out_path}")
   else if sub == "inspect"
     rep = build_report(view)
     if opts.json?
@@ -498,6 +560,35 @@ test "CLI renders text, queries selectors, writes SVG, emits JSON inspect, and r
   assert main(Args.of(["mcp"]), c8, net, f1) == Ok(Unit)
   assert c8.printed.size == 4
   assert (c8.printed.get(1) or "").contains?("mobrowse_eval_js")
+  assert (c8.printed.get(1) or "").contains?("mobrowse_screenshot")
+  assert (c8.printed.get(1) or "").contains?("mobrowse_press_key")
   assert (c8.printed.get(2) or "").contains?("CLI Test")
   assert (c8.printed.get(3) or "").contains?("Next Page")
+
+  c9 = Console.fake()
+  f9 = Files.in_memory({})
+  assert main(
+    Args.of([
+      "--width",
+      "320",
+      "--height",
+      "200",
+      "screenshot",
+      "http://example.org/start",
+      "page.png"
+    ]),
+    c9,
+    net,
+    f9
+  ) ==
+    Ok(Unit)
+  assert f9.read_bytes("page.png") is Ok(png_bytes)
+  assert Png.decode_png(png_bytes, 2000000, 1280) is Ok(dec_png)
+  assert dec_png.width == 320 and dec_png.height == 200
+
+  c10 = Console.fake_input(["open http://example.org/start", "press a", "screenshot r.png", "quit"])
+  f10 = Files.in_memory({})
+  assert main(Args.of(["--width", "320", "--height", "200", "repl"]), c10, net, f10) == Ok(Unit)
+  assert f10.read_bytes("r.png") is Ok(repl_png)
+  assert Png.decode_png(repl_png, 2000000, 1280) is Ok(_)
 end

@@ -7,6 +7,7 @@ use Json
 use Mobrowse.Cookie
 use Mobrowse.Css
 use Mobrowse.Dom
+use Mobrowse.Gzip
 use Mobrowse.Html
 use Mobrowse.Js
 use Mobrowse.Layout
@@ -14,6 +15,7 @@ use Mobrowse.Mcp
 use Mobrowse.Net
 use Mobrowse.Paint
 use Mobrowse.Png
+use Mobrowse.Raster
 use Mobrowse.Session
 use Mobrowse.Style
 use Mobrowse.Url
@@ -52,6 +54,11 @@ end
 
 struct EvalInput
   code: Text
+end
+
+struct PressKeyInput
+  key: Text
+  ref_id: Option(Int)
 end
 
 struct ActInput
@@ -162,9 +169,11 @@ api
   get "/api/snapshot" get_snapshot
   post "/api/act" post_act
   post "/api/eval" post_eval
+  post "/api/press-key" post_press_key
   get "/api/inspect" get_inspect
   post "/api/inspect_at" post_inspect_at
   get "/api/svg" get_svg
+  get "/api/screenshot" get_screenshot
   post "/mcp" post_mcp
 
   status BadAction(_) = 400
@@ -176,7 +185,7 @@ fn viewer_fetch_config() : Net.FetchConfig
     max_redirects: 5,
     timeout: 15.seconds,
     max_body_bytes: 2097152,
-    max_decompressed_bytes: 262144,
+    max_decompressed_bytes: 1048576,
     max_stylesheet_bytes: 65536,
     max_total_stylesheet_bytes: 98304,
     max_stylesheets: 6,
@@ -185,7 +194,7 @@ fn viewer_fetch_config() : Net.FetchConfig
     max_total_image_bytes: 131072,
     max_image_pixels: 32768,
     max_image_out_dim: 128,
-    user_agent: "MoBrowse/0.6 (Pure-Mo Browser Engine)"
+    user_agent: "MoBrowse/0.7 (Pure-Mo Browser Engine)"
   )
 end
 
@@ -211,17 +220,13 @@ fn viewer_image_config() : Net.FetchConfig
     max_total_image_bytes: 262144,
     max_image_pixels: 65536,
     max_image_out_dim: 96,
-    user_agent: "MoBrowse/0.6 (Pure-Mo Browser Engine)"
+    user_agent: "MoBrowse/0.7 (Pure-Mo Browser Engine)"
   )
 end
 
 fn unsupported_ext?(path: Text) : Bool
   low = path.ascii_lowercase
-  low.ends_with?(".webp") or
-    low.ends_with?(".gif") or
-    low.ends_with?(".avif") or
-    low.ends_with?(".ico") or
-    low.ends_with?(".bmp")
+  low.ends_with?(".avif") or low.ends_with?(".ico") or low.ends_with?(".bmp")
 end
 
 fn ensure_schema(db: Sqlite.Database) : Result(Unit, ViewerError)
@@ -933,11 +938,141 @@ struct JsInitState
   html: Text
 end
 
-fn init_page_scripts(is_html: Bool, page_html: Text, doc: Dom.Document, final_url_s: Text) : JsInitState
-  if is_html and page_html.byte_count <= 65536 and Js.has_page_scripts?(page_html)
-    jres = Js.run_page_scripts(doc, final_url_s, {}, [], Js.default_config())
-    mut_opt = if jres.doc_mutated?: Some(jres.doc) else: None
-    h_out = if jres.doc_mutated?: Dom.to_html(jres.doc) else: page_html
+fn init_page_scripts(
+  db: Sqlite.Database,
+  network: Network,
+  jar0: Cookie.CookieJar,
+  final_u: Url.Url,
+  is_html: Bool,
+  page_html: Text,
+  doc: Dom.Document,
+  final_url_s: Text,
+  revalidate?: Bool,
+  cfg: Net.FetchConfig,
+  crc_tbl0: Option(Gzip.CrcTables)
+) : Result((JsInitState, Cookie.CookieJar, Int), ViewerError)
+  if not is_html or page_html.byte_count > 65536
+    return Ok((
+      JsInitState(
+        doc: doc,
+        mutated_doc: None,
+        js_state: Js.empty_state(),
+        form_values: {},
+        checked_boxes: [],
+        html: page_html
+      ),
+      jar0,
+      0
+    ))
+  end
+  entries = Dom.script_entries(doc)
+  has_src? = entries.any?(fn(e) e.src is Some(_) end)
+  if not has_src? and not Js.has_page_scripts?(page_html)
+    return Ok((
+      JsInitState(
+        doc: doc,
+        mutated_doc: None,
+        js_state: Js.empty_state(),
+        form_values: {},
+        checked_boxes: [],
+        html: page_html
+      ),
+      jar0,
+      0
+    ))
+  end
+  var cur_jar = jar0
+  var cur_tbl = crc_tbl0
+  var ext_map = {}
+  var js_cache_hits = 0
+  var js_count = 0
+  var total_js_bytes = 0
+  for entry in entries
+    if entry.src is Some(raw_src)
+      src = raw_src.trim
+      continue if src.empty? or ext_map.get(src) is Some(_)
+      break if js_count >= 6
+      rem = 98304 - total_js_bytes
+      break if rem <= 0
+      case Url.resolve(final_u, src)
+        Error(_): js_count += 1
+        Ok(js_u):
+          continue if js_u.scheme != "http" and js_u.scheme != "https"
+          js_count += 1
+          abs_js = Url.to_text(js_u)
+          cached_opt = try cache_get(db, abs_js, "js")
+          served_direct? = case cached_opt
+            Some(_) if not revalidate?: true
+            Some(_) | None: false
+          end
+          if served_direct?
+            ce = cached_opt or Net.CachedHttpAsset(etag: "", last_modified: "", body: "")
+            total_js_bytes += ce.body.byte_count
+            ext_map = ext_map.set(src, ce.body)
+            js_cache_hits += 1
+          else
+            cap = if 32768 < rem: 32768 else: rem
+            (f_res, nj, ntbl) = Net.fetch_one_script_conditional(
+              network,
+              cur_jar,
+              final_u,
+              src,
+              cached_opt,
+              cap,
+              cfg,
+              cur_tbl
+            )
+            cur_jar = nj
+            cur_tbl = ntbl
+            if f_res is Ok(fs)
+              total_js_bytes += fs.bytes
+              ext_map = ext_map.set(src, fs.code)
+              if fs.from_cache?
+                js_cache_hits += 1
+              end
+              _ = try cache_put(db, abs_js, "js", fs.etag, fs.last_modified, fs.code)
+            end
+          end
+      end
+    end
+  end
+  var ordered_scripts = []
+  for entry in entries
+    if entry.inline_code is Some(code)
+      ordered_scripts = ordered_scripts.append(code)
+    else if entry.src is Some(raw_src)
+      if ext_map.get(raw_src.trim) is Some(code)
+        ordered_scripts = ordered_scripts.append(code)
+      end
+    end
+  end
+  if ordered_scripts.empty? and not Js.has_page_scripts?(page_html)
+    return Ok((
+      JsInitState(
+        doc: doc,
+        mutated_doc: None,
+        js_state: Js.empty_state(),
+        form_values: {},
+        checked_boxes: [],
+        html: page_html
+      ),
+      cur_jar,
+      js_cache_hits
+    ))
+  end
+  r0 = Js.run_scripts_with_fetch(
+    doc,
+    final_url_s,
+    ordered_scripts,
+    {},
+    [],
+    true,
+    Js.viewer_config()
+  )
+  jres = Session.drain_session_fetches(network, final_url_s, cur_jar, cfg, Js.viewer_config(), r0)
+  mut_opt = if jres.doc_mutated?: Some(jres.doc) else: None
+  h_out = if jres.doc_mutated?: Dom.to_html(jres.doc) else: page_html
+  Ok((
     JsInitState(
       doc: jres.doc,
       mutated_doc: mut_opt,
@@ -945,17 +1080,10 @@ fn init_page_scripts(is_html: Bool, page_html: Text, doc: Dom.Document, final_ur
       form_values: jres.form_values,
       checked_boxes: jres.checked_boxes,
       html: h_out
-    )
-  else
-    JsInitState(
-      doc: doc,
-      mutated_doc: None,
-      js_state: Js.empty_state(),
-      form_values: {},
-      checked_boxes: [],
-      html: page_html
-    )
-  end
+    ),
+    cur_jar,
+    js_cache_hits
+  ))
 end
 
 fn viewer_navigate(
@@ -988,7 +1116,7 @@ fn viewer_navigate(
   end
 
   ref_opt = if base_state.url.starts_with?("http"): Some(base_state.url) else: None
-  (resp, jar1, crc_tbl) = try Net.fetch_with_crc_table(
+  (raw_resp, jar1) = try Net.fetch_raw(
     network,
     base_state.cookies,
     "GET",
@@ -997,24 +1125,54 @@ fn viewer_navigate(
     ref_opt,
     [],
     cfg,
-    None
+    "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8"
   ).map_error(fn(e) BadAction(reason: e) end)
-  var final_u = resp.final_url
+  raw_ce_hdr = Session.header_value(raw_resp.headers, "Content-Encoding")
+  low_ce = (raw_ce_hdr or "").trim.ascii_lowercase
+  ce_label = if low_ce.empty?: "identity" else: low_ce
+  wire_len = raw_resp.body.size
+  req_u = Url.to_request_url(raw_resp.final_url)
+  ct = (Session.header_value(raw_resp.headers, "Content-Type") or "text/html").ascii_lowercase
+  html_hint? = ct.contains?("html") or ct.contains?("xhtml") or ct.contains?("xml")
+  use_gzip_prefix? = if html_hint? and (low_ce == "gzip" or low_ce == "x-gzip")
+    case Gzip.gzip_isize_hint(raw_resp.body)
+      Some(hint): hint > 163840 and hint <= cfg.max_decompressed_bytes
+      None: false
+    end
+  else
+    false
+  end
+  (decoded_body, full_decoded_bytes, crc_tbl) = if use_gzip_prefix?
+    (pref, full_n) = try Gzip.decompress_gzip_prefix(raw_resp.body, 131072).map_error(
+      fn(e) BadAction(reason: "decompression failed for #{req_u}: #{e}") end
+    )
+    (pref, full_n, None)
+  else
+    (dec_all, next_tbl) = try Net.decompress_http_all(
+      raw_ce_hdr,
+      raw_resp.body,
+      cfg.max_decompressed_bytes,
+      None
+    ).map_error(fn(e) BadAction(reason: "decompression failed for #{req_u}: #{e}") end)
+    (dec_all, dec_all.size, next_tbl)
+  end
+  var final_u = raw_resp.final_url
   if final_u.fragment.empty? and not target.fragment.empty?
     final_u.fragment = target.fragment
   end
-  ct = (Session.header_value(resp.headers, "Content-Type") or "text/html").ascii_lowercase
-  raw_text = Url.lossy_utf8(resp.body)
+  raw_text = Url.lossy_utf8(decoded_body)
   is_html = ct.contains?("html") or
     ct.contains?("xhtml") or
     ct.contains?("xml") or
     raw_text.trim_start.starts_with?("<")
+  large_page? = is_html and full_decoded_bytes > 131072
   page_html = if is_html
-    raw_text
+    limit_b = if large_page?: 131072 else: 131072
+    Html.trim_to_parse_window(raw_text, limit_b)
   else
     "<html><head><title>#{Url.to_text(final_u)}</title></head><body><pre>#{raw_text}</pre></body></html>"
   end
-  doc = Html.parse(page_html)
+  doc = if large_page?: Html.parse_with_limits(page_html, 131072, 1600) else: Html.parse(page_html)
 
   var sheets = []
   var broken_css = []
@@ -1106,18 +1264,30 @@ fn viewer_navigate(
     end
   end
 
+  (jinit, cur_jar2, js_hits) = try init_page_scripts(
+    db,
+    network,
+    cur_jar,
+    final_u,
+    is_html,
+    page_html,
+    doc,
+    Url.to_text(final_u),
+    revalidate?,
+    cfg,
+    cur_tbl
+  )
   stats = Session.NetworkStats(
-    wire_bytes: resp.wire_bytes,
-    decoded_bytes: resp.body.size,
-    content_encoding: resp.content_encoding,
+    wire_bytes: wire_len,
+    decoded_bytes: full_decoded_bytes,
+    content_encoding: ce_label,
     stylesheet_count: sheets.size,
     image_count: cached_imgs.size,
-    cache_hits: cache_hits
+    cache_hits: cache_hits + js_hits
   )
-  jinit = init_page_scripts(is_html, page_html, doc, Url.to_text(final_u))
   next_st = Session.TabState(
     url: Url.to_text(final_u),
-    status: resp.status,
+    status: raw_resp.status,
     content_type: ct,
     html: jinit.html,
     mutated_doc: jinit.mutated_doc,
@@ -1126,7 +1296,7 @@ fn viewer_navigate(
     images: cached_imgs,
     broken_assets: broken_css,
     network_stats: stats,
-    cookies: cur_jar,
+    cookies: cur_jar2,
     back_stack: next_back,
     forward_stack: next_fwd,
     form_values: jinit.form_values,
@@ -1918,6 +2088,65 @@ fn get_svg(db: Sqlite.Database) : Result(Api.Response, ViewerError)
   Ok(Api.response(200, [("Content-Type", "image/svg+xml; charset=utf-8")], svg.bytes))
 end
 
+fn clamp_raster_dim(raw_opt: Option(Text), def_val: Int, lo: Int, hi: Int) : Int
+  case raw_opt
+    None: def_val
+    Some(s):
+      case s.trim.to_int
+        None: def_val
+        Some(v): if v < lo: lo else if v > hi: hi else: v
+      end
+  end
+end
+
+## Rasterizes the active tab's display list into a pure-Mo `image/png` response.
+fn get_screenshot(req: Api.Request, db: Sqlite.Database) : Result(Api.Response, ViewerError)
+  active_id = try ensure_active_tab(db)
+  dl = case try load_cached_frame(db, active_id)
+    Some(cached): cached.display_list
+    None:
+      st = try load_tab_state_for(db, active_id)
+      view = Session.render_state(st)
+      _ = try save_tab_view_for(db, active_id, view, false)
+      view.display_list
+  end
+  mw = clamp_raster_dim(req.query_param("max_width"), 800, 64, 1280)
+  mh = clamp_raster_dim(req.query_param("max_height"), 600, 64, 1200)
+  fp_s = (req.query_param("full_page") or "").trim.ascii_lowercase
+  fp? = fp_s == "1" or fp_s == "true"
+  rcfg = Raster.RasterConfig(
+    max_width: mw,
+    max_height: mh,
+    scale: 1.0,
+    full_page?: fp?,
+    background_rgba: 4294967295
+  )
+  png_bs = Raster.to_png(dl, rcfg)
+  Ok(
+    Api.response(
+      200,
+      [("Content-Type", "image/png"), ("Content-Disposition", "inline; filename=\"mobrowse.png\"")],
+      png_bs
+    )
+  )
+end
+
+## Dispatches a `keydown` event on the active tab (optionally focusing `input.ref_id` first).
+fn post_press_key(db: Sqlite.Database, network: Network, input: PressKeyInput) : Result(
+  Api.Response,
+  ViewerError
+)
+  active_id = try ensure_active_tab(db)
+  st = try load_tab_state_for(db, active_id)
+  var view = Session.render_state(st)
+  if input.ref_id is Some(rid)
+    view = try Mcp.apply_focus_ref(view, rid).map_error(fn(e) BadAction(reason: e) end)
+  end
+  (nv, _) = try Session.press_key_with_config(network, view, input.key, viewer_fetch_config())
+    .map_error(fn(e) BadAction(reason: e) end)
+  save_tab_view_for(db, active_id, nv, true)
+end
+
 fn verr_text(e: ViewerError) : Text
   case e
     BadAction(reason: r) | ServerError(reason: r): r
@@ -2100,12 +2329,46 @@ fn mcp_v_tab_close(db: Sqlite.Database, args: Map(Text, Json)) : Result(Text, Te
   Ok(Mcp.format_page_summary(view, Some("Closed '#{tid}'; active tab is '#{aid}'")))
 end
 
+fn mcp_v_screenshot(db: Sqlite.Database, args: Map(Text, Json)) : Result(Text, Text)
+  active_id = try ensure_active_tab(db).map_error(verr_text)
+  (dl, page_url) = case try load_cached_frame(db, active_id).map_error(verr_text)
+    Some(cached): (cached.display_list, cached.url)
+    None:
+      st = try load_tab_state_for(db, active_id).map_error(verr_text)
+      view = Session.render_state(st)
+      _ = try save_tab_view_for(db, active_id, view, false).map_error(verr_text)
+      (view.display_list, view.state.url)
+  end
+  Mcp.tool_screenshot_from_dl(dl, page_url, args)
+end
+
+fn mcp_v_press_key(db: Sqlite.Database, network: Network, args: Map(Text, Json)) : Result(
+  Text,
+  Text
+)
+  key = try Mcp.arg_text(args, "key")
+  (active_id, _, cur_view) = try mcp_load_active(db)
+  var v0 = cur_view
+  if try Mcp.opt_int(args, "ref") is Some(rid)
+    v0 = try Mcp.apply_focus_ref(v0, rid)
+  end
+  (nv, act) = try Session.press_key_with_config(network, v0, key, viewer_fetch_config())
+  _ = try save_tab_frame_json(db, active_id, nv, true).map_error(verr_text)
+  Ok(Mcp.format_page_summary(nv, Some("Key '#{key}' outcome: #{act}")))
+end
+
 fn dispatch_viewer_mcp_tool(
   db: Sqlite.Database,
   network: Network,
   name: Text,
   args: Map(Text, Json)
 ) : Text
+  if name == "mobrowse_screenshot"
+    return case mcp_v_screenshot(db, args)
+      Ok(res_j): res_j
+      Error(msg): Mcp.tool_result_text(msg, true)
+    end
+  end
   res = if name == "mobrowse_navigate"
     mcp_v_navigate(db, network, args)
   else if name == "mobrowse_snapshot"
@@ -2130,6 +2393,8 @@ fn dispatch_viewer_mcp_tool(
     mcp_v_tab_switch(db, args)
   else if name == "mobrowse_tab_close"
     mcp_v_tab_close(db, args)
+  else if name == "mobrowse_press_key"
+    mcp_v_press_key(db, network, args)
   else
     Error("unknown tool '#{name}'")
   end
@@ -2149,18 +2414,7 @@ fn post_mcp(req: Api.Request, db: Sqlite.Database, network: Network) : Result(
     Mcp.Notification: Ok(Api.response(202, [], "".bytes))
     Mcp.Handled(json: j): json_ok(j)
     Mcp.ToolCall(id_json: id_j, name: name, args: args):
-      if name == "mobrowse_navigate" or
-        name == "mobrowse_snapshot" or
-        name == "mobrowse_click" or
-        name == "mobrowse_type" or
-        name == "mobrowse_submit" or
-        name == "mobrowse_eval_js" or
-        name == "mobrowse_back" or
-        name == "mobrowse_forward" or
-        name == "mobrowse_tabs_list" or
-        name == "mobrowse_tab_new" or
-        name == "mobrowse_tab_switch" or
-        name == "mobrowse_tab_close"
+      if Mcp.is_known_tool?(name)
         result_json = dispatch_viewer_mcp_tool(db, network, name, args)
         json_ok(Mcp.encode_result(id_j, result_json))
       else
@@ -2732,4 +2986,114 @@ test "canvas viewer v0.6: /api/eval, about:showcase JS click, and Streamable HTT
     )
   )
   assert tlast_r.status == 200 and tlast_r.text.contains?("\"isError\":true")
+end
+
+test "canvas viewer v0.7: /api/screenshot PNG, /api/press-key, cached external <script src>, and MCP 14 tools"
+  ext_js = "document.getElementById('ext-js').textContent = 'cached-js-ok';"
+  page = """
+    <html>
+      <head><title>v0.7 Viewer</title><script src="/app.js"></script></head>
+      <body>
+        <h1 id="ext-js">pending</h1>
+        <form id="f" action="/submit">
+          <input id="q" name="q" value="abc"/>
+        </form>
+        <p id="kout"></p>
+        <script>
+          document.getElementById('q').addEventListener('keydown', function(e) {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              document.getElementById('kout').textContent = 'k:' + e.key;
+            }
+          });
+        </script>
+      </body>
+    </html>
+    """
+  net = Network.fake_scripted([
+    ("GET", "/v07", [Network.Respond(response: Http.reply(200, page))]),
+    (
+      "GET",
+      "/app.js",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "application/javascript"), ("ETag", "\"js-1\"")],
+            body: ext_js.bytes
+          )
+        )
+      ]
+    )
+  ])
+  app = ApiTest.start(Main, Sqlite.in_memory(), net)
+
+  nav = app.send(Api.post("/api/navigate").with_json(NavInput(url: "http://v07.local/v07")))
+  assert nav.status == 200
+  assert Json.decode[ViewerFrame](nav.text) is Ok(f0)
+  assert f0.display_list.commands.any?(fn(c)
+    c is
+      Paint.DrawText(
+        x: _,
+        y: _,
+        text: t,
+        color: _,
+        font_size: _,
+        bold?: _,
+        italic?: _,
+        monospace?: _,
+        underline?: _
+      ) and
+      t.contains?("cached-js-ok")
+  end)
+
+  # PNG raster screenshot endpoint
+  png_res = app.send(Api.get("/api/screenshot?max_width=320&max_height=200"))
+  assert png_res.status == 200
+  assert Session.header_value(png_res.headers, "Content-Type") == Some("image/png")
+  assert Png.decode_png(png_res.body, 2000000, 1280) is Ok(dec_png)
+  assert dec_png.width == 320 and dec_png.height == 200
+
+  # Keydown dispatch with ref focus via /api/press-key
+  pk_res = app.send(
+    Api.post("/api/press-key").with_json(PressKeyInput(key: "Enter", ref_id: Some(1)))
+  )
+  assert pk_res.status == 200
+  assert Json.decode[ViewerFrame](pk_res.text) is Ok(f_pk)
+  assert f_pk.display_list.commands.any?(fn(c)
+    c is
+      Paint.DrawText(
+        x: _,
+        y: _,
+        text: t,
+        color: _,
+        font_size: _,
+        bold?: _,
+        italic?: _,
+        monospace?: _,
+        underline?: _
+      ) and
+      t.contains?("k:Enter")
+  end)
+
+  # HTTP MCP tools/list == 14 and mobrowse_screenshot returns ImageContent
+  l_r = app.send(
+    Api.post("/mcp").with_bytes(
+      "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"tools/list\"}".bytes,
+      "application/json"
+    )
+  )
+  assert l_r.status == 200 and
+    l_r.text.contains?("mobrowse_screenshot") and
+    l_r.text.contains?("mobrowse_press_key")
+  shot_r = app.send(
+    Api.post("/mcp").with_bytes(
+      "{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_screenshot\",\"arguments\":{\"max_width\":240,\"max_height\":160}}}"
+        .bytes,
+      "application/json"
+    )
+  )
+  assert shot_r.status == 200 and
+    shot_r.text.contains?("\"type\":\"image\"") and
+    shot_r.text.contains?("\"mimeType\":\"image/png\"")
 end

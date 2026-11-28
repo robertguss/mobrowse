@@ -55,6 +55,7 @@ api
   get "/broken-mobile" broken_mobile
   get "/controls" show_controls
   get "/js-demo" show_js_demo
+  get "/api/tasks-count" api_tasks_count
 
   status Unauthenticated = 401
   status BadInput(_) = 422
@@ -509,6 +510,19 @@ fn show_js_demo() : Api.Response
   )
 end
 
+fn api_tasks_count(member: Member, db: Sqlite.Database) : Result(Api.Response, AppError)
+  rows = try db.query("SELECT id, title, status FROM tasks ORDER BY id ASC", []).map_error(
+    fn(e) ServerFailed(reason: "#{e}") end
+  )
+  tasks = try Sqlite.decode[TaskRow](rows).map_error(fn(e) ServerFailed(reason: e.to_text) end)
+  Ok(
+    Api.json_response(
+      200,
+      Json.Object({"count": Json.int(tasks.size), "member": Json.String(member.email)})
+    )
+  )
+end
+
 fn app_css_text() : Text
   """
     body { margin: 0; padding: 16px; background: #f8fafc; color: #0f172a; }
@@ -783,4 +797,43 @@ test "Arvo v0.6 JS runtime: inline scripts, persistent button click listeners, s
   assert Arvo.eval_js(j1, "document.getElementById('arvo-msg').textContent = 'Evaluated!';") is
     Ok((j2, _))
   assert Arvo.visible?(j2, "Evaluated!")
+end
+
+test "Arvo v0.7: in-memory JS fetch() with auth cookies + screenshot PNG + assert_matches_screenshot"
+  files = Files.in_memory({"public/assets/app.css": app_css_text()}).read_only
+  sql = Sqlite.in_memory()
+  rng = SecureRandom.seeded(2040)
+  t0 = Time.parse("2026-11-28T01:00:00Z") or stop "t0"
+  clock = Clock.fixed(t0)
+  env = Env.of(test_env())
+  app = ApiTest.start(ArvoE2eDemo, sql, rng, clock, env, files)
+
+  assert Arvo.visit(Arvo.new(), app, "/login") is Ok(b0)
+  assert Arvo.fill(b0, "Email", "ada@household.local") is Ok(b1)
+  assert Arvo.fill(b1, "Password", "secret-password") is Ok(b2)
+  assert Arvo.submit(b2, app, None) is Ok(b3)
+
+  assert Arvo.visit(Arvo.with_viewport(b3, 400.0, 260.0), app, "/js-demo") is Ok(j0)
+  base_img = Arvo.screenshot_image(j0)
+  assert base_img.width == 400 and base_img.height == 260
+  png_bs = Arvo.screenshot_png(j0)
+  assert png_bs.slice(0, 4).to_hex == "89504e47"
+  assert Arvo.assert_matches_screenshot(j0, base_img, 0.0, 0) is Ok(_)
+
+  assert Arvo.eval_js_with_app(
+    j0,
+    app,
+    """
+      fetch('/api/tasks-count')
+        .then(function(r) { return r.json(); })
+        .then(function(d) {
+          var m = document.getElementById('arvo-msg');
+          m.textContent = 'api:' + d.count + ':' + d.member;
+          m.style.display = 'block';
+        });
+    """
+  ) is
+    Ok((j_api, _))
+  assert Arvo.visible?(j_api, "api:1:ada@household.local")
+  assert Arvo.assert_matches_screenshot(j_api, base_img, 0.0, 0) is Error(_)
 end

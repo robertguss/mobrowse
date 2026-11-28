@@ -7,6 +7,7 @@ crc32,
 adler32,
 inflate_raw,
 decompress_gzip,
+decompress_gzip_prefix,
 decompress_zlib,
 decompress_deflate,
 decompress_http,
@@ -1851,10 +1852,38 @@ fn read_dynamic_huff_tables(
   Ok((to_litlen_table(ll_raw), to_dist_table(d_raw), pos, bit_buf, bit_cnt))
 end
 
-fn inflate_raw_from(data: Bytes, start_pos: Int, end_pos: Int, max_output_bytes: Int) : Result(
-  (Bytes, Int),
-  Text
-)
+fn finalize_inflate_prefix(
+  done_chunks0: List(Bytes),
+  hot_win: Bytes,
+  pending0: List(Bytes),
+  pend_len0: Int,
+  lit_buf: List(Byte),
+  max_output_bytes: Int
+) : Bytes
+  var chunks = done_chunks0
+  var pending = pending0
+  var pend_len = pend_len0
+  if not lit_buf.empty?
+    pending = pending.append(Bytes.from_list(lit_buf))
+    pend_len += lit_buf.size
+  end
+  if not hot_win.empty?
+    chunks = chunks.append(hot_win)
+  end
+  if pend_len > 0
+    chunks = chunks.append(Bytes.join(pending))
+  end
+  joined = Bytes.join(chunks)
+  if joined.size > max_output_bytes: joined.slice(0, max_output_bytes) else: joined
+end
+
+fn inflate_raw_from_mode(
+  data: Bytes,
+  start_pos: Int,
+  end_pos: Int,
+  max_output_bytes: Int,
+  stop_at_limit?: Bool
+) : Result((Bytes, Int), Text)
   return Error("invalid max_output_bytes") if max_output_bytes < 0
   if start_pos < 0 or end_pos < start_pos or end_pos > data.size
     return Error("invalid deflate bounds")
@@ -1916,7 +1945,27 @@ fn inflate_raw_from(data: Bytes, start_pos: Int, end_pos: Int, max_output_bytes:
         lit_buf = []
       end
       if out_len + len > max_output_bytes
-        return Error("decompressed output exceeds max_output_bytes (#{max_output_bytes})")
+        if not stop_at_limit?
+          return Error("decompressed output exceeds max_output_bytes (#{max_output_bytes})")
+        end
+        keep = max_output_bytes - out_len
+        if keep > 0
+          pending = pending.append(data.slice(pos, pos + keep))
+          pend_len += keep
+          out_len += keep
+          pos += keep
+        end
+        return Ok((
+          finalize_inflate_prefix(
+            done_chunks,
+            hot_win,
+            pending,
+            pend_len,
+            lit_buf,
+            max_output_bytes
+          ),
+          pos
+        ))
       end
       if len > 0
         pending = pending.append(data.slice(pos, pos + len))
@@ -2018,6 +2067,20 @@ fn inflate_raw_from(data: Bytes, start_pos: Int, end_pos: Int, max_output_bytes:
           lit_buf = lit_buf.append(b3)
         end
 
+        if stop_at_limit? and out_len + lit_buf.size >= max_output_bytes
+          return Ok((
+            finalize_inflate_prefix(
+              done_chunks,
+              hot_win,
+              pending,
+              pend_len,
+              lit_buf,
+              max_output_bytes
+            ),
+            pos
+          ))
+        end
+
         if not got_nonlit?
           if bit_cnt <= 28 and pos < end_pos
             if pos + 4 <= end_pos
@@ -2048,6 +2111,19 @@ fn inflate_raw_from(data: Bytes, start_pos: Int, end_pos: Int, max_output_bytes:
           if n0 > 0
             return Error("unexpected end of deflate stream") if n0 > bit_cnt
             if out_len + lit_buf.size + 1 > max_output_bytes
+              if stop_at_limit?
+                return Ok((
+                  finalize_inflate_prefix(
+                    done_chunks,
+                    hot_win,
+                    pending,
+                    pend_len,
+                    lit_buf,
+                    max_output_bytes
+                  ),
+                  pos
+                ))
+              end
               return Error("decompressed output exceeds max_output_bytes (#{max_output_bytes})")
             end
             bit_buf = bit_buf / st0
@@ -2109,6 +2185,19 @@ fn inflate_raw_from(data: Bytes, start_pos: Int, end_pos: Int, max_output_bytes:
 
         if code_val < 256
           if out_len + lit_buf.size + 1 > max_output_bytes
+            if stop_at_limit?
+              return Ok((
+                finalize_inflate_prefix(
+                  done_chunks,
+                  hot_win,
+                  pending,
+                  pend_len,
+                  lit_buf,
+                  max_output_bytes
+                ),
+                pos
+              ))
+            end
             return Error("decompressed output exceeds max_output_bytes (#{max_output_bytes})")
           end
           lit_buf = lit_buf.append(bt.get(code_val) or zb)
@@ -2222,8 +2311,26 @@ fn inflate_raw_from(data: Bytes, start_pos: Int, end_pos: Int, max_output_bytes:
           if dist <= 0 or dist > out_len
             return Error("deflate distance #{dist} exceeds output size #{out_len}")
           end
+          var trunc_stop? = false
           if out_len + copy_len > max_output_bytes
-            return Error("decompressed output exceeds max_output_bytes (#{max_output_bytes})")
+            if not stop_at_limit?
+              return Error("decompressed output exceeds max_output_bytes (#{max_output_bytes})")
+            end
+            copy_len = max_output_bytes - out_len
+            trunc_stop? = true
+            if copy_len <= 0
+              return Ok((
+                finalize_inflate_prefix(
+                  done_chunks,
+                  hot_win,
+                  pending,
+                  pend_len,
+                  lit_buf,
+                  max_output_bytes
+                ),
+                pos
+              ))
+            end
           end
           src = out_len - dist
           if src + copy_len <= old_end
@@ -2275,6 +2382,19 @@ fn inflate_raw_from(data: Bytes, start_pos: Int, end_pos: Int, max_output_bytes:
             end
           end
           out_len += copy_len
+          if trunc_stop?
+            return Ok((
+              finalize_inflate_prefix(
+                done_chunks,
+                hot_win,
+                pending,
+                pend_len,
+                lit_buf,
+                max_output_bytes
+              ),
+              pos
+            ))
+          end
           if hot_win.size + pend_len >= 4096
             if pend_len > 0
               blk = if pending.size == 1: (pending.first or Bytes.empty) else: Bytes.join(pending)
@@ -2309,6 +2429,13 @@ fn inflate_raw_from(data: Bytes, start_pos: Int, end_pos: Int, max_output_bytes:
   end
   consumed_end = pos - (bit_cnt / 8)
   Ok((Bytes.join(done_chunks), consumed_end))
+end
+
+fn inflate_raw_from(data: Bytes, start_pos: Int, end_pos: Int, max_output_bytes: Int) : Result(
+  (Bytes, Int),
+  Text
+)
+  inflate_raw_from_mode(data, start_pos, end_pos, max_output_bytes, false)
 end
 
 ## Decompresses a raw RFC 1951 DEFLATE stream enforcing `max_output_bytes`.
@@ -2349,6 +2476,64 @@ fn crc32_with_table(data: Bytes, crc_tbl: Option(CrcTables)) : (Int, Option(CrcT
   end
 end
 
+fn parse_gzip_member_header(data: Bytes, m_start: Int, deflate_limit: Int) : Result(Int, Text)
+  return Error("truncated gzip member") if m_start + 18 > data.size
+  id1 = (data.get(m_start) or zero_byte).to_int
+  id2 = (data.get(m_start + 1) or zero_byte).to_int
+  cm = (data.get(m_start + 2) or zero_byte).to_int
+  flg = (data.get(m_start + 3) or zero_byte).to_int
+  if id1 != 31 or id2 != 139
+    return Error("invalid gzip magic bytes")
+  end
+  if cm != 8
+    return Error("unsupported gzip compression method: #{cm}")
+  end
+  if flg >= 32
+    return Error("unsupported reserved gzip header flags")
+  end
+
+  fhcrc? = (flg / 2) % 2 == 1
+  fextra? = (flg / 4) % 2 == 1
+  fname? = (flg / 8) % 2 == 1
+  fcomment? = (flg / 16) % 2 == 1
+
+  var hdr_pos = m_start + 10
+
+  if fextra?
+    xlen = try read_u16_le(data, hdr_pos).or_fail("truncated gzip FEXTRA length")
+    hdr_pos += 2 + xlen
+    return Error("truncated gzip FEXTRA payload") if hdr_pos > deflate_limit
+  end
+
+  if fname?
+    while hdr_pos < deflate_limit and (data.get(hdr_pos) or zero_byte).to_int != 0
+      hdr_pos += 1
+    end
+    return Error("unterminated gzip FNAME") if hdr_pos >= deflate_limit
+    hdr_pos += 1
+  end
+
+  if fcomment?
+    while hdr_pos < deflate_limit and (data.get(hdr_pos) or zero_byte).to_int != 0
+      hdr_pos += 1
+    end
+    return Error("unterminated gzip FCOMMENT") if hdr_pos >= deflate_limit
+    hdr_pos += 1
+  end
+
+  if fhcrc?
+    expected_hcrc = try read_u16_le(data, hdr_pos).or_fail("truncated gzip FHCRC")
+    actual_hcrc = crc32(data.slice(m_start, hdr_pos)) % 65536
+    if actual_hcrc != expected_hcrc
+      return Error("gzip header CRC-16 mismatch")
+    end
+    hdr_pos += 2
+    return Error("truncated gzip header") if hdr_pos > deflate_limit
+  end
+
+  Ok(hdr_pos)
+end
+
 ## Decompresses an RFC 1952 `gzip` stream (including header flags, concatenated members, CRC-32 & ISIZE).
 fn decompress_gzip_with_crc_table(data: Bytes, max_output_bytes: Int, crc_tbl: Option(CrcTables)) : Result(
   (Bytes, Option(CrcTables)),
@@ -2363,60 +2548,8 @@ fn decompress_gzip_with_crc_table(data: Bytes, max_output_bytes: Int, crc_tbl: O
   var cur_tbl = crc_tbl
 
   while m_start < data.size
-    return Error("truncated gzip member") if m_start + 18 > data.size
-    id1 = (data.get(m_start) or zero_byte).to_int
-    id2 = (data.get(m_start + 1) or zero_byte).to_int
-    cm = (data.get(m_start + 2) or zero_byte).to_int
-    flg = (data.get(m_start + 3) or zero_byte).to_int
-    if id1 != 31 or id2 != 139
-      return Error("invalid gzip magic bytes")
-    end
-    if cm != 8
-      return Error("unsupported gzip compression method: #{cm}")
-    end
-    if flg >= 32
-      return Error("unsupported reserved gzip header flags")
-    end
-
-    fhcrc? = (flg / 2) % 2 == 1
-    fextra? = (flg / 4) % 2 == 1
-    fname? = (flg / 8) % 2 == 1
-    fcomment? = (flg / 16) % 2 == 1
-
-    var hdr_pos = m_start + 10
     deflate_limit = data.size - 8
-
-    if fextra?
-      xlen = try read_u16_le(data, hdr_pos).or_fail("truncated gzip FEXTRA length")
-      hdr_pos += 2 + xlen
-      return Error("truncated gzip FEXTRA payload") if hdr_pos > deflate_limit
-    end
-
-    if fname?
-      while hdr_pos < deflate_limit and (data.get(hdr_pos) or zero_byte).to_int != 0
-        hdr_pos += 1
-      end
-      return Error("unterminated gzip FNAME") if hdr_pos >= deflate_limit
-      hdr_pos += 1
-    end
-
-    if fcomment?
-      while hdr_pos < deflate_limit and (data.get(hdr_pos) or zero_byte).to_int != 0
-        hdr_pos += 1
-      end
-      return Error("unterminated gzip FCOMMENT") if hdr_pos >= deflate_limit
-      hdr_pos += 1
-    end
-
-    if fhcrc?
-      expected_hcrc = try read_u16_le(data, hdr_pos).or_fail("truncated gzip FHCRC")
-      actual_hcrc = crc32(data.slice(m_start, hdr_pos)) % 65536
-      if actual_hcrc != expected_hcrc
-        return Error("gzip header CRC-16 mismatch")
-      end
-      hdr_pos += 2
-      return Error("truncated gzip header") if hdr_pos > deflate_limit
-    end
+    hdr_pos = try parse_gzip_member_header(data, m_start, deflate_limit)
 
     budget = max_output_bytes - total_out
     (member_bytes, consumed_end) = try inflate_raw_from(data, hdr_pos, deflate_limit, budget)
@@ -2440,6 +2573,18 @@ fn decompress_gzip_with_crc_table(data: Bytes, max_output_bytes: Int, crc_tbl: O
   end
 
   Ok((Bytes.join(members), cur_tbl))
+end
+
+## Decompresses at most `prefix_bytes` from a gzip stream and reports `(prefix_bytes_out, full_isize)`.
+fn decompress_gzip_prefix(data: Bytes, prefix_bytes: Int) : Result((Bytes, Int), Text)
+  return Error("invalid prefix_bytes") if prefix_bytes < 0
+  return Error("gzip input too short") if data.size < 18
+  deflate_limit = data.size - 8
+  hdr_pos = try parse_gzip_member_header(data, 0, deflate_limit)
+  isize = read_u32_le(data, data.size - 4) or 0
+  (out, _) = try inflate_raw_from_mode(data, hdr_pos, deflate_limit, prefix_bytes, true)
+  full_len = if isize > out.size: isize else: out.size
+  Ok((out, full_len))
 end
 
 ## Decompresses an RFC 1952 `gzip` stream (including header flags, concatenated members, CRC-32 & ISIZE).
@@ -2636,6 +2781,8 @@ test "gzip header flags, concatenated members, zlib, raw deflate fallback, CRC/I
   assert bomb_err.contains?("max_output_bytes")
   assert decompress_gzip(gz_bomb, 32768) is Ok(bomb_ok)
   assert bomb_ok.size == 20000
+  assert decompress_gzip_prefix(gz_bomb, 4096) is Ok((pref_out, pref_total))
+  assert pref_out == bomb_ok.slice(0, 4096) and pref_total == 20000
 
   # Verify Slice-by-24 SWAR CRC-32 across boundary sizes (0..24KiB+) matches nibble path
   tbl = build_crc_tables()

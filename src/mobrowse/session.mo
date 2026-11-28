@@ -26,6 +26,8 @@ submit_form,
 submit_form_with_config,
 click_at,
 click_at_with_config,
+press_key,
+press_key_with_config,
 set_input_value,
 toggle_checkbox,
 toggle_details,
@@ -36,12 +38,16 @@ forward_with_config,
 reload,
 reload_with_config,
 resize,
-header_value
+header_value,
+drain_session_fetches,
+to_png,
+to_png_default
 use Api
 use Http
 use Mobrowse.Cookie
 use Mobrowse.Css
 use Mobrowse.Dom
+use Mobrowse.Gif
 use Mobrowse.Html
 use Mobrowse.Jpeg
 use Mobrowse.Js
@@ -49,9 +55,11 @@ use Mobrowse.Layout
 use Mobrowse.Net
 use Mobrowse.Paint
 use Mobrowse.Png
+use Mobrowse.Raster
 use Mobrowse.Style
 use Mobrowse.Svg
 use Mobrowse.Url
+use Mobrowse.Webp
 
 ## Back/forward history record.
 struct HistoryEntry
@@ -196,18 +204,18 @@ fn about_mobrowse_html() : Text
                 <circle cx="18" cy="18" r="9" fill="#f8fafc"/>
                 <circle cx="18" cy="18" r="4" fill="#0f172a"/>
               </svg>
-               <h1>MoBrowse v0.6</h1>
+               <h1>MoBrowse v0.7</h1>
              </div>
              <p>A web browser engine built from scratch in pure Mo — zero Chromium, zero FFI, capability-sandboxed.</p>
              <div class="badge-row">
                <img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAHElEQVR4nGOw2PvjP9/Sl/9x0Qz4JEE0w7AwAQDfXrDhGVYEAwAAAABJRU5ErkJggg==" width="16" height="16" alt="PNG"/>
-               <span>Sandboxed JS + DOM + MCP Server + Progressive JPEG + Live Agent API</span>
+               <span>Pure-Mo Raster PNG Screenshots + Brotli + GIF/WebP + Async JS + 14 MCP Tools</span>
              </div>
            </div>
            <div class="grid">
              <div class="card">
                <h2>Pure-Mo Stack</h2>
-               <p>HTTP/1.1 + TLS + gzip + SQLite cache, pure-Mo JS/DOM, stdio &amp; HTTP MCP, baseline/progressive JPEG, PNG/SVG, and <code>/api/snapshot</code>.</p>
+               <p>HTTP/1.1 + TLS + Brotli/gzip + SQLite cache, pure-Mo async JS/DOM, 14-tool stdio/HTTP MCP, PNG/JPEG/GIF/WebP/SVG, and pure-Mo 2D rasterizer.</p>
                <a href="about:showcase">Open Layout, JS &amp; Form Showcase</a>
              </div>
              <div class="card">
@@ -220,15 +228,16 @@ fn about_mobrowse_html() : Text
              <h2>Quick Destinations</h2>
              <ul>
                <li><a href="about:showcase">about:showcase</a> — Interactive Flexbox, Select, Details, JS Widget &amp; Form Demo</li>
-               <li><a href="https://example.com">https://example.com</a> — Classic IANA Example Domain over TLS</li>
+               <li><a href="https://example.com">https://example.com</a> — Classic IANA Example Domain over TLS (Brotli)</li>
+               <li><a href="https://en.wikipedia.org/wiki/Web_browser">https://en.wikipedia.org/wiki/Web_browser</a> — Full Wikipedia Article + CSS/Image Engine</li>
                <li><a href="https://simple.wikipedia.org/wiki/Web_browser">https://simple.wikipedia.org/wiki/Web_browser</a> — Real-Web Vector-2022 CSS &amp; Multi-Batch Images</li>
                <li><a href="https://news.ycombinator.com">https://news.ycombinator.com</a> — Live Hacker News front page</li>
                <li><a href="https://info.cern.ch">https://info.cern.ch</a> — The first website in the world</li>
              </ul>
            </div>
            <details>
-             <summary>Engine Capabilities &amp; Release v0.6.0 Details</summary>
-             <p>MoBrowse v0.6 adds a pure-Mo sandboxed JavaScript + DOM engine, standards-compliant MCP tools over stdio and HTTP POST /mcp, multi-layer CSS background-image url() parsing, and live DevTools Console inspection.</p>
+             <summary>Engine Capabilities &amp; Release v0.7.0 Details</summary>
+             <p>MoBrowse v0.7 introduces a pure-Mo software rasterizer and multimodal PNG screenshots across MCP, CLI/REPL, Arvo, and Canvas Viewer, plus RFC 7932 Brotli, GIF/WebP decoding, proportional ASCII text metrics, external &lt;script src&gt;, Promises, timers, URLSearchParams/FormData, and sandboxed fetch().</p>
            </details>
         </div>
       </body>
@@ -398,6 +407,14 @@ fn decode_data_uri_image(raw_src: Text) : Option(Paint.LoadedImage)
     end
   else if low.starts_with?("data:image/jpeg") or low.starts_with?("data:image/jpg")
     if Jpeg.decode_data_uri_jpeg(raw_src, 131072, 160) is Ok(dec)
+      return Some(Paint.ImgRaster(width: dec.width, height: dec.height, rgba_b64: dec.rgba_b64))
+    end
+  else if low.starts_with?("data:image/gif")
+    if Gif.decode_data_uri_gif(raw_src, 131072, 160) is Ok(dec)
+      return Some(Paint.ImgRaster(width: dec.width, height: dec.height, rgba_b64: dec.rgba_b64))
+    end
+  else if low.starts_with?("data:image/webp")
+    if Webp.decode_data_uri_webp(raw_src, 131072, 160) is Ok(dec)
       return Some(Paint.ImgRaster(width: dec.width, height: dec.height, rgba_b64: dec.rgba_b64))
     end
   else if low.starts_with?("data:image/svg+xml")
@@ -690,6 +707,171 @@ fn apply_js_result(st0: TabState, res: Js.JsResult) : TabState
   st
 end
 
+fn http_status_text(code: Int) : Text
+  case code
+    200: "OK"
+    201: "Created"
+    202: "Accepted"
+    204: "No Content"
+    301: "Moved Permanently"
+    302: "Found"
+    303: "See Other"
+    304: "Not Modified"
+    400: "Bad Request"
+    401: "Unauthorized"
+    403: "Forbidden"
+    404: "Not Found"
+    422: "Unprocessable Entity"
+    500: "Internal Server Error"
+    _: ""
+  end
+end
+
+fn execute_session_fetch(
+  network: Network,
+  base_url_str: Text,
+  jar: Cookie.CookieJar,
+  cfg: Net.FetchConfig,
+  req: Js.JsFetchReq
+) : Result(Js.JsFetchResp, Text)
+  target = case Url.parse(base_url_str)
+    Ok(base): try Url.resolve(base, req.url)
+    Error(_): try Url.parse(req.url)
+  end
+  if target.scheme != "http" and target.scheme != "https"
+    return Error("fetch blocked non-HTTP scheme: #{target.scheme}")
+  end
+  var body_opt = None
+  var extra_hdrs = []
+  var req_ct = "text/plain; charset=utf-8"
+  for (k, v) in req.headers
+    if k.trim.ascii_lowercase == "content-type"
+      req_ct = v
+    else
+      extra_hdrs = extra_hdrs.append((k, v))
+    end
+  end
+  if req.body is Some(btxt)
+    body_opt = Some((btxt.bytes, req_ct))
+  end
+  var fcfg = cfg
+  fcfg.max_decompressed_bytes = 65536
+  ref_opt = if base_url_str.starts_with?("http"): Some(base_url_str) else: None
+  (resp, _, _) = try Net.fetch_with_crc_table(
+    network,
+    jar,
+    req.method,
+    target,
+    body_opt,
+    ref_opt,
+    extra_hdrs,
+    fcfg,
+    None
+  )
+  Ok(
+    Js.JsFetchResp(
+      status: resp.status,
+      status_text: http_status_text(resp.status),
+      url: Url.to_text(resp.final_url),
+      headers: resp.headers,
+      body: Url.lossy_utf8(resp.body)
+    )
+  )
+end
+
+## Resolves any queued JS `fetch()` calls over `network` and resumes microtasks and timers.
+fn drain_session_fetches(
+  network: Network,
+  base_url_str: Text,
+  jar: Cookie.CookieJar,
+  cfg: Net.FetchConfig,
+  js_cfg: Js.JsConfig,
+  r0: Js.JsResult
+) : Js.JsResult
+  return r0 if r0.pending_fetches.empty? or r0.navigate_to is Some(_)
+  var cur = r0
+  var mutated? = r0.doc_mutated?
+  var prevented? = r0.default_prevented?
+  var err_acc = r0.error
+  var fetch_cnt = r0.pending_fetches.size
+  var round = 0
+  while round < 4 and not cur.pending_fetches.empty? and cur.navigate_to is None
+    var settled = []
+    for pf in cur.pending_fetches
+      outcome = execute_session_fetch(network, base_url_str, jar, cfg, pf.req)
+      settled = settled.append((pf.promise_id, outcome))
+    end
+    nxt = Js.resume_fetches(
+      cur.doc,
+      base_url_str,
+      cur.state,
+      cur.form_values,
+      cur.checked_boxes,
+      settled,
+      fetch_cnt,
+      js_cfg
+    )
+    fetch_cnt += nxt.pending_fetches.size
+    mutated? = mutated? or nxt.doc_mutated?
+    prevented? = prevented? or nxt.default_prevented?
+    if err_acc is None
+      err_acc = nxt.error
+    end
+    cur = nxt
+    round += 1
+  end
+  Js.JsResult(
+    value: r0.value,
+    doc: cur.doc,
+    doc_mutated?: mutated?,
+    state: cur.state,
+    form_values: cur.form_values,
+    checked_boxes: cur.checked_boxes,
+    default_prevented?: prevented?,
+    navigate_to: cur.navigate_to,
+    pending_fetches: cur.pending_fetches,
+    error: err_acc
+  )
+end
+
+fn assemble_doc_scripts(doc: Dom.Document, ext_map: Map(Text, Text)) : List(Text)
+  var out = []
+  for entry in Dom.script_entries(doc)
+    if entry.inline_code is Some(code)
+      out = out.append(code)
+    else if entry.src is Some(raw_src)
+      if ext_map.get(raw_src.trim) is Some(code)
+        out = out.append(code)
+      end
+    end
+  end
+  out
+end
+
+fn run_initial_js_live(
+  network: Network,
+  doc: Dom.Document,
+  page_html: Text,
+  url_str: Text,
+  jar: Cookie.CookieJar,
+  init_chk: List(Int),
+  ext_scripts: Map(Text, Text),
+  cfg: Net.FetchConfig
+) : (Dom.Document, Text, Option(Dom.Document), Js.JsState, Map(Text, Text), List(Int))
+  scripts = assemble_doc_scripts(doc, ext_scripts)
+  if scripts.empty? and not Js.has_page_scripts?(page_html)
+    return (doc, page_html, None, Js.empty_state(), {}, init_chk)
+  end
+  js_cfg = if page_html.byte_count > 49152: Js.viewer_config() else: Js.default_config()
+  r0 = Js.run_scripts_with_fetch(doc, url_str, scripts, {}, init_chk, true, js_cfg)
+  res = drain_session_fetches(network, url_str, jar, cfg, js_cfg, r0)
+  if res.doc_mutated?
+    (res.doc, Dom.to_html(res.doc), Some(res.doc), res.state, res.form_values, res.checked_boxes)
+  else
+    (doc, page_html, None, res.state, res.form_values, res.checked_boxes)
+  end
+end
+
 fn run_initial_js_for_doc(doc: Dom.Document, page_html: Text, url_str: Text, init_chk: List(Int)) : (
   Dom.Document,
   Text,
@@ -701,8 +883,8 @@ fn run_initial_js_for_doc(doc: Dom.Document, page_html: Text, url_str: Text, ini
   if not Js.has_page_scripts?(page_html)
     return (doc, page_html, None, Js.empty_state(), {}, init_chk)
   end
-  cfg = if page_html.byte_count > 49152: Js.viewer_config() else: Js.default_config()
-  res = Js.run_page_scripts(doc, url_str, {}, init_chk, cfg)
+  js_cfg = if page_html.byte_count > 49152: Js.viewer_config() else: Js.default_config()
+  res = Js.run_page_scripts(doc, url_str, {}, init_chk, js_cfg)
   if res.doc_mutated?
     (res.doc, Dom.to_html(res.doc), Some(res.doc), res.state, res.form_values, res.checked_boxes)
   else
@@ -792,7 +974,11 @@ fn load_url(
     ct.contains?("xhtml") or
     ct.contains?("xml") or
     raw_text.trim_start.starts_with?("<")
-  page_html = if is_html: raw_text else: render_non_html(resp.final_url, ct, raw_text)
+  page_html = if is_html
+    Html.trim_to_parse_window(raw_text, 262144)
+  else
+    render_non_html(resp.final_url, ct, raw_text)
+  end
   doc = Html.parse(page_html)
   hrefs = Dom.stylesheet_hrefs(doc)
   (sheets, broken_css, jar2, crc_tbl2) = Net.fetch_stylesheets_with_crc_table(
@@ -803,7 +989,7 @@ fn load_url(
     cfg,
     crc_tbl
   )
-  (img_pairs, broken_imgs, jar3, _) = if is_html and cfg.max_images > 0
+  (img_pairs, broken_imgs, jar3, crc_tbl3) = if is_html and cfg.max_images > 0
     var all_img_srcs = Dom.image_srcs(doc)
     has_css_url? = page_html.contains?("url(") or sheets.any?(fn(p) p.1.contains?("url(") end)
     if has_css_url?
@@ -844,6 +1030,12 @@ fn load_url(
   else
     ([], [], jar2, crc_tbl2)
   end
+  ext_srcs = if is_html: Dom.script_entries(doc).filter_map(fn(e) e.src end) else: []
+  (ext_scripts, jar4, _) = if is_html and not ext_srcs.empty?
+    Net.fetch_scripts_with_crc_table(network, jar3, resp.final_url, ext_srcs, cfg, crc_tbl3)
+  else
+    ({}, jar3, crc_tbl3)
+  end
   cached_imgs = img_pairs.map(fn(kv) CachedImage(src: kv.0, asset: kv.1) end)
   all_broken = broken_css.concat(broken_imgs)
   stats = NetworkStats(
@@ -861,7 +1053,7 @@ fn load_url(
   final_url_txt = Url.to_text(final_u)
   init_chk = initial_checked_boxes(doc)
   (doc_js, page_html_js, mut_doc, js_st, fv, chk) = if is_html
-    run_initial_js_for_doc(doc, page_html, final_url_txt, init_chk)
+    run_initial_js_live(network, doc, page_html, final_url_txt, jar4, init_chk, ext_scripts, cfg)
   else
     (doc, page_html, None, Js.empty_state(), {}, init_chk)
   end
@@ -874,7 +1066,7 @@ fn load_url(
     images: cached_imgs,
     broken_assets: all_broken,
     network_stats: stats,
-    cookies: jar3,
+    cookies: jar4,
     back_stack: next_back,
     forward_stack: next_fwd,
     form_values: fv,
@@ -1086,12 +1278,32 @@ fn eval_js(view: PageView, code: Text) : (PageView, Js.JsResult)
   (render_with_doc(next_st, next_doc), res)
 end
 
-## Evaluates JavaScript `code` and follows `window.location` navigation if triggered.
+## Evaluates JavaScript `code` and follows `window.location` navigation if triggered, with capability-sandboxed `fetch()`.
 fn eval_js_with_nav(network: Network, view: PageView, code: Text, cfg: Net.FetchConfig) : Result(
   (PageView, Js.JsResult),
   Text
 )
-  (next_view, res) = eval_js(view, code)
+  r0 = Js.eval_with_fetch(
+    view.doc,
+    view.state.url,
+    view.state.js_state,
+    view.state.form_values,
+    view.state.checked_boxes,
+    code,
+    true,
+    Js.default_config()
+  )
+  res = drain_session_fetches(
+    network,
+    view.state.url,
+    view.state.cookies,
+    cfg,
+    Js.default_config(),
+    r0
+  )
+  next_st = apply_js_result(view.state, res)
+  next_doc = if res.doc_mutated?: res.doc else: view.doc
+  next_view = render_with_doc(next_st, next_doc)
   case res.navigate_to
     Some(nav_u):
       nv = try navigate_with_config(network, next_view.state, nav_u, cfg)
@@ -1162,7 +1374,21 @@ fn toggle_details(view: PageView, details_node_id: Int) : PageView
   render_with_doc(st, view.doc)
 end
 
-## Collects fields for `form_node_id` and submits over `network` using `cfg`.
+fn enclosing_form_node(doc: Dom.Document, start_id: Int) : Option(Int)
+  var cur = Some(start_id)
+  var guard = 0
+  while cur is Some(cid) and guard <= doc.nodes.size
+    return Some(cid) if Dom.tag_of(doc, cid) == Some("form")
+    cur = case doc.nodes.get(cid)
+      Some(n): n.parent
+      None: None
+    end
+    guard += 1
+  end
+  None
+end
+
+## Collects fields for `form_node_id` and submits over `network` using `cfg` (dispatching JS `"submit"` first).
 fn submit_form_with_config(
   network: Network,
   view: PageView,
@@ -1171,11 +1397,43 @@ fn submit_form_with_config(
   submit_value: Option(Text),
   cfg: Net.FetchConfig
 ) : Result(PageView, Text)
-  form = try Dom.forms(view.doc).find(fn(f) f.form_id == form_node_id end).or_fail(
+  var cur_view = view
+  if Js.has_event_handler?(cur_view.doc, cur_view.state.js_state, form_node_id, "submit")
+    r0 = Js.dispatch_event_with_detail(
+      cur_view.doc,
+      cur_view.state.url,
+      cur_view.state.js_state,
+      cur_view.state.form_values,
+      cur_view.state.checked_boxes,
+      form_node_id,
+      "submit",
+      {},
+      true,
+      Js.default_config()
+    )
+    jres = drain_session_fetches(
+      network,
+      cur_view.state.url,
+      cur_view.state.cookies,
+      cfg,
+      Js.default_config(),
+      r0
+    )
+    st_js = apply_js_result(cur_view.state, jres)
+    if jres.navigate_to is Some(nav_u)
+      return navigate_with_config(network, st_js, nav_u, cfg)
+    end
+    next_doc = if jres.doc_mutated?: jres.doc else: cur_view.doc
+    cur_view = render_with_doc(st_js, next_doc)
+    if jres.default_prevented?
+      return Ok(cur_view)
+    end
+  end
+  form = try Dom.forms(cur_view.doc).find(fn(f) f.form_id == form_node_id end).or_fail(
     "form node #{form_node_id} not found"
   )
   var pairs = []
-  checked_set = view.state.checked_boxes.to_set
+  checked_set = cur_view.state.checked_boxes.to_set
   for ctrl in form.controls
     continue if ctrl.disabled? or ctrl.name.empty?
     if ctrl.input_type == "submit" or ctrl.input_type == "button" or ctrl.input_type == "reset"
@@ -1185,7 +1443,7 @@ fn submit_form_with_config(
         pairs = pairs.append((ctrl.name, ctrl.value))
       end
     else
-      val = view.state.form_values.get("#{ctrl.node_id}") or ctrl.value
+      val = cur_view.state.form_values.get("#{ctrl.node_id}") or ctrl.value
       pairs = pairs.append((ctrl.name, val))
     end
   end
@@ -1195,14 +1453,14 @@ fn submit_form_with_config(
     end
   end
 
-  base = try Url.parse(view.state.url)
-  action_href = if form.action.empty?: view.state.url else: form.action
+  base = try Url.parse(cur_view.state.url)
+  action_href = if form.action.empty?: cur_view.state.url else: form.action
   target0 = try Url.resolve(base, action_href)
   encoded = Url.encode_form(pairs)
   if form.method == "POST"
     load_url(
       network,
-      view.state,
+      cur_view.state,
       target0,
       "POST",
       Some((encoded.bytes, "application/x-www-form-urlencoded")),
@@ -1218,7 +1476,7 @@ fn submit_form_with_config(
     else
       "#{target0.query}&#{encoded}"
     end
-    load_url(network, view.state, target, "GET", None, true, cfg)
+    load_url(network, cur_view.state, target, "GET", None, true, cfg)
   end
 end
 
@@ -1253,7 +1511,7 @@ fn click_at_with_config(network: Network, view: PageView, x: Float, y: Float, cf
       has_js? = hr.kind is Paint.HitButton(name: _, value: _) or
         Js.has_click_handler?(view.doc, view.state.js_state, hr.node_id)
       if has_js?
-        jres = Js.dispatch_event(
+        r0 = Js.dispatch_event_with_detail(
           cur_view.doc,
           cur_view.state.url,
           cur_view.state.js_state,
@@ -1261,7 +1519,17 @@ fn click_at_with_config(network: Network, view: PageView, x: Float, y: Float, cf
           cur_view.state.checked_boxes,
           hr.node_id,
           "click",
+          {},
+          true,
           Js.default_config()
+        )
+        jres = drain_session_fetches(
+          network,
+          cur_view.state.url,
+          cur_view.state.cookies,
+          cfg,
+          Js.default_config(),
+          r0
         )
         st_js = apply_js_result(cur_view.state, jres)
         if jres.navigate_to is Some(nav_u)
@@ -1288,10 +1556,14 @@ fn click_at_with_config(network: Network, view: PageView, x: Float, y: Float, cf
         Paint.HitToggleDetails(details_node_id: det_id, open?: _):
           next_view = toggle_details(cur_view, det_id)
           Ok((next_view, "toggled_details"))
-        Paint.HitInput(name: _, input_type: _, value: _, placeholder: _): Ok((
-          cur_view,
-          "focus_input:#{hr.node_id}"
-        ))
+        Paint.HitInput(name: _, input_type: _, value: _, placeholder: _):
+          var st_f = cur_view.state
+          var js_f = st_f.js_state
+          js_f.focused_node_id = Some(hr.node_id)
+          st_f.js_state = js_f
+          var v_f = cur_view
+          v_f.state = st_f
+          Ok((v_f, "focus_input:#{hr.node_id}"))
         Paint.HitButton(name: _, value: _): Ok((cur_view, "clicked"))
         Paint.HitSubmit(form_node_id: fid, name: sname, value: sval):
           sn = if sname.empty?: None else: Some(sname)
@@ -1487,6 +1759,67 @@ fn click_at(network: Network, view: PageView, x: Float, y: Float) : Result((Page
   click_at_with_config(network, view, x, y, Net.default_config())
 end
 
+## Dispatches a `keydown` event on the currently focused node (or `<body>`), submitting an enclosing form on unprevented `Enter`.
+fn press_key_with_config(network: Network, view: PageView, key: Text, cfg: Net.FetchConfig) : Result(
+  (PageView, Text),
+  Text
+)
+  target_nid = case view.state.js_state.focused_node_id
+    Some(nid): nid
+    None: (Dom.find_by_tag(view.doc, "body").first) or view.doc.root
+  end
+  r0 = Js.dispatch_event_with_detail(
+    view.doc,
+    view.state.url,
+    view.state.js_state,
+    view.state.form_values,
+    view.state.checked_boxes,
+    target_nid,
+    "keydown",
+    {"key": Js.JsStr(val: key), "code": Js.JsStr(val: key)},
+    true,
+    Js.default_config()
+  )
+  jres = drain_session_fetches(
+    network,
+    view.state.url,
+    view.state.cookies,
+    cfg,
+    Js.default_config(),
+    r0
+  )
+  st_js = apply_js_result(view.state, jres)
+  if jres.navigate_to is Some(nav_u)
+    nv = try navigate_with_config(network, st_js, nav_u, cfg)
+    return Ok((nv, "navigated"))
+  end
+  next_doc = if jres.doc_mutated?: jres.doc else: view.doc
+  cur_view = render_with_doc(st_js, next_doc)
+  return Ok((cur_view, "script_handled")) if jres.default_prevented?
+  if key == "Enter"
+    if enclosing_form_node(cur_view.doc, target_nid) is Some(fid)
+      nv = try submit_form_with_config(network, cur_view, fid, None, None, cfg)
+      return Ok((nv, "submitted"))
+    end
+  end
+  Ok((cur_view, "key_pressed"))
+end
+
+## Dispatches `keydown` using `Net.default_config()`.
+fn press_key(network: Network, view: PageView, key: Text) : Result((PageView, Text), Text)
+  press_key_with_config(network, view, key, Net.default_config())
+end
+
+## Rasterizes `view.display_list` to an encoded PNG byte buffer using `cfg`.
+fn to_png(view: PageView, cfg: Raster.RasterConfig) : Bytes
+  Raster.to_png(view.display_list, cfg)
+end
+
+## Rasterizes `view.display_list` to PNG bytes using `Raster.default_config()`.
+fn to_png_default(view: PageView) : Bytes
+  Raster.to_png(view.display_list, Raster.default_config())
+end
+
 test "session renders about:mobrowse, submits showcase form, and supports back/forward/resize"
   net = Network.fake({})
   v0 = default_tab(1100.0, 800.0)
@@ -1606,4 +1939,67 @@ test "session supports details toggle, summary snapshot refs, select options, an
   (sc3, eval_res) = eval_js(sc2, "document.getElementById('js-count').textContent;")
   assert eval_res.error is None and eval_res.value == Js.JsStr(val: "1")
   _ = sc3
+end
+
+test "session v0.7: external script src, fetch(), submit preventDefault, press_key, and to_png"
+  ext_js = "window.__extLoaded = true; document.getElementById('ext-out').textContent = 'ext-ok';"
+  page_html = """
+    <html><head><title>v0.7 Session</title><script src="/app.js"></script></head><body>
+      <p id="ext-out">init</p>
+      <p id="api-out"></p>
+      <form id="f" action="/after" method="GET">
+        <input id="q" name="q" value="alpha"/>
+        <button id="sub" type="submit">Go</button>
+      </form>
+      <script>
+        document.getElementById('f').addEventListener('submit', function(e) {
+          e.preventDefault();
+          fetch('/data.json').then(function(r) { return r.json(); }).then(function(d) {
+            document.getElementById('api-out').textContent = 'fetched:' + d.ok;
+          });
+        });
+      </script>
+    </body></html>
+    """
+  net = Network.fake_scripted([
+    ("GET", "/v07", [Network.Respond(response: Http.reply(200, page_html))]),
+    (
+      "GET",
+      "/app.js",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "application/javascript")],
+            body: ext_js.bytes
+          )
+        )
+      ]
+    ),
+    (
+      "GET",
+      "/data.json",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "application/json")],
+            body: "{\"ok\":\"yes\"}".bytes
+          )
+        )
+      ]
+    )
+  ])
+  assert navigate(net, default_tab(800.0, 600.0).state, "http://example.org/v07") is Ok(v1)
+  assert Paint.to_plain_text(v1.doc, v1.styles).contains?("ext-ok")
+  snap = agent_snapshot(v1)
+  q_ref = snap.refs.find(fn(r) r.role == "input" end) or stop "q_ref"
+  assert click_at(net, v1, q_ref.x + 4.0, q_ref.y + 4.0) is Ok((v2, _))
+  assert press_key(net, v2, "Enter") is Ok((v3, "submitted"))
+  assert Paint.to_plain_text(v3.doc, v3.styles).contains?("fetched:yes")
+  assert v3.state.url == "http://example.org/v07"
+
+  png_bs = to_png_default(v3)
+  assert Png.decode_png(png_bs, 2000000, 1280) is Ok(dec)
+  assert dec.width == 800
 end

@@ -17,11 +17,13 @@ to_plain_text,
 to_plain_text_with_details
 use Mobrowse.Css
 use Mobrowse.Dom
+use Mobrowse.Gif
 use Mobrowse.Jpeg
 use Mobrowse.Layout
 use Mobrowse.Png
 use Mobrowse.Style
 use Mobrowse.Svg
+use Mobrowse.Webp
 
 ## Decoded raster or vector image cached per-tab to avoid re-decoding on viewport resize.
 enum LoadedImage
@@ -303,6 +305,14 @@ fn resolve_inline_image(src: Text, images: Map(Text, LoadedImage)) : Option(Load
     end
   else if low.starts_with?("data:image/jpeg") or low.starts_with?("data:image/jpg")
     if Jpeg.decode_data_uri_jpeg(src, 131072, 160) is Ok(dec)
+      return Some(ImgRaster(width: dec.width, height: dec.height, rgba_b64: dec.rgba_b64))
+    end
+  else if low.starts_with?("data:image/gif")
+    if Gif.decode_data_uri_gif(src, 131072, 160) is Ok(dec)
+      return Some(ImgRaster(width: dec.width, height: dec.height, rgba_b64: dec.rgba_b64))
+    end
+  else if low.starts_with?("data:image/webp")
+    if Webp.decode_data_uri_webp(src, 131072, 160) is Ok(dec)
       return Some(ImgRaster(width: dec.width, height: dec.height, rgba_b64: dec.rgba_b64))
     end
   else if low.starts_with?("data:image/svg+xml")

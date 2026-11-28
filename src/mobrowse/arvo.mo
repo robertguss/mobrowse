@@ -53,9 +53,15 @@ assert_matches_snapshot,
 assert_matches_display_list,
 assert_responsive_layout,
 eval_js,
+eval_js_with_app,
+press_key,
 console_logs,
 script_errors,
-to_svg
+to_svg,
+screenshot_image,
+screenshot_png,
+diff_screenshots,
+assert_matches_screenshot
 use Api
 use Json
 use Mobrowse.Cookie
@@ -64,6 +70,8 @@ use Mobrowse.Html
 use Mobrowse.Js
 use Mobrowse.Layout
 use Mobrowse.Paint
+use Mobrowse.Png
+use Mobrowse.Raster
 use Mobrowse.Selector
 use Mobrowse.Session
 use Mobrowse.Url
@@ -222,6 +230,189 @@ fn initial_checked_boxes(doc: Dom.Document) : List(Int)
   out
 end
 
+fn arvo_status_text(code: Int) : Text
+  case code
+    200: "OK"
+    201: "Created"
+    202: "Accepted"
+    204: "No Content"
+    301: "Moved Permanently"
+    302: "Found"
+    303: "See Other"
+    400: "Bad Request"
+    401: "Unauthorized"
+    403: "Forbidden"
+    404: "Not Found"
+    422: "Unprocessable Entity"
+    500: "Internal Server Error"
+    _: ""
+  end
+end
+
+fn same_origin?(a: Url.Url, b: Url.Url) : Bool
+  a.scheme == b.scheme and a.host == b.host and a.port == b.port
+end
+
+fn arvo_base_url(b: ArvoBrowser) : Result(Url.Url, Text)
+  case Url.parse(b.view.state.url)
+    Ok(u) if u.scheme != "about": Ok(u)
+    Ok(_): Url.parse(b.origin)
+    Error(_): Url.parse(b.origin)
+  end
+end
+
+fn execute_arvo_fetch(
+  b: ArvoBrowser,
+  app: ApiTest.App,
+  jar: Cookie.CookieJar,
+  base_url: Url.Url,
+  req: Js.JsFetchReq
+) : Result(Js.JsFetchResp, Text)
+  target = try Url.resolve(base_url, req.url)
+  if not same_origin?(base_url, target)
+    return Error("fetch blocked cross-origin URL: #{Url.to_text(target)}")
+  end
+  var body_opt = None
+  var req_ct = "text/plain; charset=utf-8"
+  var extra_hdrs = []
+  for (k, v) in req.headers
+    if k.trim.ascii_lowercase == "content-type"
+      req_ct = v
+    else
+      extra_hdrs = extra_hdrs.append((k, v))
+    end
+  end
+  if req.body is Some(btxt)
+    body_opt = Some((btxt.bytes, req_ct))
+  end
+  var api_req = build_api_request(b, jar, req.method, target, body_opt, false, b.csrf_enabled?)
+  for (ek, ev) in extra_hdrs
+    api_req = api_req.with_header(ek, ev)
+  end
+  res = app.send(api_req)
+  body_bs = if res.body.size > 65536: res.body.slice(0, 65536) else: res.body
+  Ok(
+    Js.JsFetchResp(
+      status: res.status,
+      status_text: arvo_status_text(res.status),
+      url: Url.to_text(target),
+      headers: res.headers,
+      body: Url.lossy_utf8(body_bs)
+    )
+  )
+end
+
+fn drain_arvo_fetches(
+  b: ArvoBrowser,
+  app: ApiTest.App,
+  jar: Cookie.CookieJar,
+  base_url: Url.Url,
+  url_str: Text,
+  js_cfg: Js.JsConfig,
+  r0: Js.JsResult
+) : Js.JsResult
+  return r0 if r0.pending_fetches.empty? or r0.navigate_to is Some(_)
+  var cur = r0
+  var mutated? = r0.doc_mutated?
+  var prevented? = r0.default_prevented?
+  var err_acc = r0.error
+  var fetch_cnt = r0.pending_fetches.size
+  var round = 0
+  while round < 4 and not cur.pending_fetches.empty? and cur.navigate_to is None
+    var settled = []
+    for pf in cur.pending_fetches
+      outcome = execute_arvo_fetch(b, app, jar, base_url, pf.req)
+      settled = settled.append((pf.promise_id, outcome))
+    end
+    nxt = Js.resume_fetches(
+      cur.doc,
+      url_str,
+      cur.state,
+      cur.form_values,
+      cur.checked_boxes,
+      settled,
+      fetch_cnt,
+      js_cfg
+    )
+    fetch_cnt += nxt.pending_fetches.size
+    mutated? = mutated? or nxt.doc_mutated?
+    prevented? = prevented? or nxt.default_prevented?
+    if err_acc is None
+      err_acc = nxt.error
+    end
+    cur = nxt
+    round += 1
+  end
+  Js.JsResult(
+    value: r0.value,
+    doc: cur.doc,
+    doc_mutated?: mutated?,
+    state: cur.state,
+    form_values: cur.form_values,
+    checked_boxes: cur.checked_boxes,
+    default_prevented?: prevented?,
+    navigate_to: cur.navigate_to,
+    pending_fetches: cur.pending_fetches,
+    error: err_acc
+  )
+end
+
+fn fetch_app_scripts(
+  b: ArvoBrowser,
+  app: ApiTest.App,
+  jar: Cookie.CookieJar,
+  base_url: Url.Url,
+  srcs: List(Text)
+) : (Map(Text, Text), Cookie.CookieJar)
+  var loaded = {}
+  var cur_jar = jar
+  var count = 0
+  var total_bytes = 0
+  for raw_src in srcs
+    src = raw_src.trim
+    continue if src.empty? or loaded.get(src) is Some(_)
+    break if count >= 6
+    rem = 98304 - total_bytes
+    break if rem <= 0
+    cap = if 32768 < rem: 32768 else: rem
+    case Url.resolve(base_url, src)
+      Error(_): count += 1
+      Ok(target):
+        continue if not same_origin?(base_url, target)
+        count += 1
+        req = build_api_request(b, cur_jar, "GET", target, None, false, false)
+        res = app.send(req)
+        cur_jar = Cookie.absorb_headers(cur_jar, target, res.headers)
+        if res.status >= 200 and res.status < 300 and res.body.size <= cap
+          ct = (Session.header_value(res.headers, "Content-Type") or "").ascii_lowercase
+          lim = if res.body.size < 64: res.body.size else: 64
+          head = Url.lossy_utf8(res.body.slice(0, lim)).trim_start
+          if not ct.contains?("text/html") and
+            not ct.contains?("application/xhtml") and
+            not head.starts_with?("<")
+            total_bytes += res.body.size
+            loaded = loaded.set(src, Url.lossy_utf8(res.body))
+          end
+        end
+    end
+  end
+  (loaded, cur_jar)
+end
+
+fn assemble_arvo_scripts(doc: Dom.Document, ext_map: Map(Text, Text)) : List(Text)
+  var out = []
+  for entry in Dom.script_entries(doc)
+    if entry.inline_code is Some(code)
+      out = out.append(code)
+    else if entry.src is Some(raw_src)
+      if ext_map.get(raw_src.trim) is Some(code)
+        out = out.append(code)
+      end
+    end
+  end
+  out
+end
+
 fn send_request(
   b: ArvoBrowser,
   app: ApiTest.App,
@@ -262,7 +453,7 @@ fn send_request(
     raw_text = Url.lossy_utf8(res.body)
     is_html = ct.contains?("html") or ct.contains?("xhtml") or raw_text.trim_start.starts_with?("<")
     page_html = if is_html
-      raw_text
+      Html.trim_to_parse_window(raw_text, 262144)
     else
       "<html><head><title>#{Url.path_and_query(cur_url)}</title></head><body><pre>#{raw_text}</pre></body></html>"
     end
@@ -272,10 +463,28 @@ fn send_request(
     else
       ([], [], cur_jar)
     end
+    ext_srcs = if is_html: Dom.script_entries(doc0).filter_map(fn(e) e.src end) else: []
+    (ext_scripts, next_jar2) = if is_html and not ext_srcs.empty?
+      fetch_app_scripts(b, app, next_jar, cur_url, ext_srcs)
+    else
+      ({}, next_jar)
+    end
     cur_url_txt = Url.to_text(cur_url)
     init_chk0 = initial_checked_boxes(doc0)
-    (doc, final_html, mut_doc, js_st, fv, chk) = if is_html and Js.has_page_scripts?(page_html)
-      jres = Js.run_page_scripts(doc0, cur_url_txt, {}, init_chk0, Js.default_config())
+    ordered_scripts = if is_html: assemble_arvo_scripts(doc0, ext_scripts) else: []
+    (doc, final_html, mut_doc, js_st, fv, chk) = if is_html and (
+      not ordered_scripts.empty? or Js.has_page_scripts?(page_html)
+    )
+      r0 = Js.run_scripts_with_fetch(
+        doc0,
+        cur_url_txt,
+        ordered_scripts,
+        {},
+        init_chk0,
+        true,
+        Js.default_config()
+      )
+      jres = drain_arvo_fetches(b, app, next_jar2, cur_url, cur_url_txt, Js.default_config(), r0)
       if jres.doc_mutated?
         (
           jres.doc,
@@ -307,7 +516,7 @@ fn send_request(
         image_count: 0,
         cache_hits: 0
       ),
-      cookies: next_jar,
+      cookies: next_jar2,
       back_stack: b.view.state.back_stack,
       forward_stack: [],
       form_values: fv,
@@ -474,7 +683,14 @@ end
 fn fill(b: ArvoBrowser, target: Text, value: Text) : Result(ArvoBrowser, Text)
   nid = try resolve_input_id(b.view.doc, target).or_fail("no input matching '#{target}'")
   var out = b
-  out.view = Session.set_input_value(b.view, nid, value)
+  vw = Session.set_input_value(b.view, nid, value)
+  var st = vw.state
+  var jst = st.js_state
+  jst.focused_node_id = Some(nid)
+  st.js_state = jst
+  var vw2 = vw
+  vw2.state = st
+  out.view = vw2
   Ok(out)
 end
 
@@ -498,9 +714,44 @@ fn submit_form_node(
   submit_name: Option(Text),
   submit_value: Option(Text)
 ) : Result(ArvoBrowser, Text)
-  form = try Dom.forms(b.view.doc).find(fn(f) f.form_id == form_id end).or_fail("form not found")
+  var cur_b = b
+  if Js.has_event_handler?(cur_b.view.doc, cur_b.view.state.js_state, form_id, "submit")
+    base_u = try arvo_base_url(cur_b)
+    r0 = Js.dispatch_event_with_detail(
+      cur_b.view.doc,
+      cur_b.view.state.url,
+      cur_b.view.state.js_state,
+      cur_b.view.state.form_values,
+      cur_b.view.state.checked_boxes,
+      form_id,
+      "submit",
+      {},
+      true,
+      Js.default_config()
+    )
+    jres = drain_arvo_fetches(
+      cur_b,
+      app,
+      cur_b.view.state.cookies,
+      base_u,
+      cur_b.view.state.url,
+      Js.default_config(),
+      r0
+    )
+    updated = apply_arvo_js(cur_b, jres)
+    if jres.navigate_to is Some(nav_u)
+      return visit(updated, app, nav_u)
+    end
+    cur_b = updated
+    if jres.default_prevented?
+      return Ok(cur_b)
+    end
+  end
+  form = try Dom.forms(cur_b.view.doc).find(fn(f) f.form_id == form_id end).or_fail(
+    "form not found"
+  )
   var pairs = []
-  checked_set = b.view.state.checked_boxes.to_set
+  checked_set = cur_b.view.state.checked_boxes.to_set
   for ctrl in form.controls
     continue if ctrl.disabled? or ctrl.name.empty?
     if ctrl.input_type == "submit" or ctrl.input_type == "button" or ctrl.input_type == "reset"
@@ -510,7 +761,7 @@ fn submit_form_node(
         pairs = pairs.append((ctrl.name, ctrl.value))
       end
     else
-      val = b.view.state.form_values.get("#{ctrl.node_id}") or ctrl.value
+      val = cur_b.view.state.form_values.get("#{ctrl.node_id}") or ctrl.value
       pairs = pairs.append((ctrl.name, val))
     end
   end
@@ -519,15 +770,21 @@ fn submit_form_node(
       pairs = pairs.append((sn, submit_value or ""))
     end
   end
-  action = if form.action.empty?: Url.path_and_query(try Url.parse(b.view.state.url)) else: form
+  action = if form.action.empty?: Url.path_and_query(try Url.parse(cur_b.view.state.url)) else: form
     .action
   encoded = Url.encode_form(pairs)
   if form.method == "POST"
-    send_request(b, app, "POST", action, Some((encoded.bytes, "application/x-www-form-urlencoded")))
+    send_request(
+      cur_b,
+      app,
+      "POST",
+      action,
+      Some((encoded.bytes, "application/x-www-form-urlencoded"))
+    )
   else
     sep = if action.contains?("?"): "&" else: "?"
     full_target = if encoded.empty?: action else: "#{action}#{sep}#{encoded}"
-    send_request(b, app, "GET", full_target, None)
+    send_request(cur_b, app, "GET", full_target, None)
   end
 end
 
@@ -613,6 +870,42 @@ fn eval_js(b: ArvoBrowser, code: Text) : Result((ArvoBrowser, Text), Text)
   end
 end
 
+## Evaluates JavaScript `code` with in-memory `fetch()` backed by `app`, following `window.location` navigation if triggered.
+fn eval_js_with_app(b: ArvoBrowser, app: ApiTest.App, code: Text) : Result(
+  (ArvoBrowser, Text),
+  Text
+)
+  base_u = try arvo_base_url(b)
+  r0 = Js.eval_with_fetch(
+    b.view.doc,
+    b.view.state.url,
+    b.view.state.js_state,
+    b.view.state.form_values,
+    b.view.state.checked_boxes,
+    code,
+    true,
+    Js.default_config()
+  )
+  res = drain_arvo_fetches(
+    b,
+    app,
+    b.view.state.cookies,
+    base_u,
+    b.view.state.url,
+    Js.default_config(),
+    r0
+  )
+  updated = apply_arvo_js(b, res)
+  if res.error is Some(msg)
+    return Error(msg)
+  end
+  if res.navigate_to is Some(nav_u)
+    nv = try visit(updated, app, nav_u)
+    return Ok((nv, Js.val_to_text(res.value)))
+  end
+  Ok((updated, Js.val_to_text(res.value)))
+end
+
 ## Returns accumulated `console.log` / `warn` / `error` output lines on the current page.
 fn console_logs(b: ArvoBrowser) : List(Text)
   b.view.state.js_state.console_logs
@@ -627,7 +920,8 @@ fn dispatch_arvo_click(b: ArvoBrowser, app: ApiTest.App, node_id: Int) : Result(
   (ArvoBrowser, Bool),
   Text
 )
-  jres = Js.dispatch_event(
+  base_u = try arvo_base_url(b)
+  r0 = Js.dispatch_event_with_detail(
     b.view.doc,
     b.view.state.url,
     b.view.state.js_state,
@@ -635,7 +929,18 @@ fn dispatch_arvo_click(b: ArvoBrowser, app: ApiTest.App, node_id: Int) : Result(
     b.view.state.checked_boxes,
     node_id,
     "click",
+    {},
+    true,
     Js.default_config()
+  )
+  jres = drain_arvo_fetches(
+    b,
+    app,
+    b.view.state.cookies,
+    base_u,
+    b.view.state.url,
+    Js.default_config(),
+    r0
   )
   updated = apply_arvo_js(b, jres)
   if jres.navigate_to is Some(nav_u)
@@ -643,6 +948,52 @@ fn dispatch_arvo_click(b: ArvoBrowser, app: ApiTest.App, node_id: Int) : Result(
     return Ok((nv, true))
   end
   Ok((updated, jres.default_prevented?))
+end
+
+## Dispatches a `keydown` event on the focused element (or `<body>`), submitting an enclosing form on unprevented `Enter`.
+fn press_key(b: ArvoBrowser, app: ApiTest.App, key: Text) : Result(ArvoBrowser, Text)
+  target_nid = case b.view.state.js_state.focused_node_id
+    Some(nid): nid
+    None: (Dom.find_by_tag(b.view.doc, "body").first) or b.view.doc.root
+  end
+  base_u = try arvo_base_url(b)
+  r0 = Js.dispatch_event_with_detail(
+    b.view.doc,
+    b.view.state.url,
+    b.view.state.js_state,
+    b.view.state.form_values,
+    b.view.state.checked_boxes,
+    target_nid,
+    "keydown",
+    {"key": Js.JsStr(val: key), "code": Js.JsStr(val: key)},
+    true,
+    Js.default_config()
+  )
+  jres = drain_arvo_fetches(
+    b,
+    app,
+    b.view.state.cookies,
+    base_u,
+    b.view.state.url,
+    Js.default_config(),
+    r0
+  )
+  updated = apply_arvo_js(b, jres)
+  if jres.navigate_to is Some(nav_u)
+    return visit(updated, app, nav_u)
+  end
+  return Ok(updated) if jres.default_prevented?
+  if key == "Enter"
+    fid_opt = if Dom.tag_of(updated.view.doc, target_nid) == Some("form")
+      Some(target_nid)
+    else
+      enclosing_form(updated.view.doc, target_nid)
+    end
+    if fid_opt is Some(fid)
+      return submit_form_node(updated, app, fid, None, None)
+    end
+  end
+  Ok(updated)
 end
 
 ## Clicks a `<button>` or `<input type="submit|button">` matched by label text or CSS selector.
@@ -741,7 +1092,16 @@ fn click_at(b: ArvoBrowser, app: ApiTest.App, x: Float, y: Float) : Result(ArvoB
       var out = cur
       out.view = Session.toggle_details(cur.view, det_id)
       Ok(out)
-    Paint.HitInput(name: _, input_type: _, value: _, placeholder: _): Ok(cur)
+    Paint.HitInput(name: _, input_type: _, value: _, placeholder: _):
+      var st_f = cur.view.state
+      var js_f = st_f.js_state
+      js_f.focused_node_id = Some(hr.node_id)
+      st_f.js_state = js_f
+      var v_f = cur.view
+      v_f.state = st_f
+      var out = cur
+      out.view = v_f
+      Ok(out)
     Paint.HitButton(name: _, value: _): Ok(cur)
     Paint.HitSubmit(form_node_id: fid, name: sname, value: sval):
       sn = if sname.empty?: None else: Some(sname)
@@ -856,6 +1216,65 @@ end
 ## Exports the current browser frame as an SVG string.
 fn to_svg(b: ArvoBrowser) : Text
   Paint.to_svg(b.view.display_list)
+end
+
+fn round_i_clamped(v: Float, lo: Int, hi: Int) : Int
+  raw = case v.round.to_decimal
+    Some(d): d.to_int or lo
+    None: lo
+  end
+  if raw < lo: lo else if raw > hi: hi else: raw
+end
+
+fn arvo_raster_cfg(b: ArvoBrowser) : Raster.RasterConfig
+  Raster.RasterConfig(
+    max_width: round_i_clamped(b.view.state.viewport_w, 1, 1280),
+    max_height: round_i_clamped(b.view.state.viewport_h, 1, 900),
+    scale: 1.0,
+    full_page?: false,
+    background_rgba: 4294967295
+  )
+end
+
+## Rasterizes the current browser frame to an in-memory RGBA `Raster.RasterImage`.
+fn screenshot_image(b: ArvoBrowser) : Raster.RasterImage
+  Raster.rasterize(b.view.display_list, arvo_raster_cfg(b))
+end
+
+## Rasterizes the current browser frame to encoded PNG bytes.
+fn screenshot_png(b: ArvoBrowser) : Bytes
+  Raster.to_png(b.view.display_list, arvo_raster_cfg(b))
+end
+
+## Compares two `Raster.RasterImage` frames using per-channel threshold `tolerance`.
+fn diff_screenshots(a: Raster.RasterImage, b_img: Raster.RasterImage, tolerance: Int) : Raster
+  .PixelDiff
+  Raster.diff_images(a, b_img, tolerance)
+end
+
+## Asserts that `b`'s rasterized screenshot matches `baseline` within `max_diff_ratio` (`0.0..1.0`) and channel `tolerance`.
+fn assert_matches_screenshot(
+  b: ArvoBrowser,
+  baseline: Raster.RasterImage,
+  max_diff_ratio: Float,
+  tolerance: Int
+) : Result(Raster.PixelDiff, Text)
+  actual = screenshot_image(b)
+  if actual.width != baseline.width or actual.height != baseline.height
+    return Error(
+      "screenshot size mismatch: expected #{baseline.width}x#{baseline.height}, got #{actual.width}x#{actual
+        .height}"
+    )
+  end
+  d = Raster.diff_images(baseline, actual, tolerance)
+  if d.diff_ratio <= max_diff_ratio
+    Ok(d)
+  else
+    Error(
+      "screenshot mismatch: #{d.diff_pixels}/#{d.total_pixels} pixels differed (ratio #{d.diff_ratio} > max #{max_diff_ratio}, max channel diff #{d
+        .max_channel_diff})"
+    )
+  end
 end
 
 fn min_f(a: Float, b: Float) : Float
@@ -1275,4 +1694,24 @@ test "arvo overlap assertions, agent snapshot, and display list diff"
   assert eval_js(b2_sel, "console.log('arvo-eval'); 6 * 7") is Ok((b3, "42"))
   assert console_logs(b3) == ["arvo-eval"]
   assert script_errors(b3).empty?
+
+  # v0.7 screenshot_image, screenshot_png, diff_screenshots, and assert_matches_screenshot
+  var b_vis = b
+  var st_bv = b_vis.view.state
+  st_bv.mutated_doc = Some(d7)
+  b_vis.view = Session.render_with_doc(st_bv, d7)
+  small_b = with_viewport(b_vis, 240.0, 120.0)
+  img0 = screenshot_image(small_b)
+  assert img0.width == 240 and img0.height > 0 and img0.height <= 120
+  assert Png.decode_png(screenshot_png(small_b), 2000000, 1280) is Ok(dec_shot)
+  assert dec_shot.width == 240
+  assert assert_matches_screenshot(small_b, img0, 0.0, 0) is Ok(diff0)
+  assert diff0.diff_pixels == 0
+  var ov_vis = ov
+  var st_ovv = ov_vis.view.state
+  st_ovv.mutated_doc = Some(d7)
+  ov_vis.view = Session.render_with_doc(st_ovv, d7)
+  small_ov = with_viewport(ov_vis, 240.0, 120.0)
+  assert diff_screenshots(img0, screenshot_image(small_ov), 4).diff_pixels > 0
+  assert assert_matches_screenshot(small_ov, img0, 0.0, 0) is Error(_)
 end

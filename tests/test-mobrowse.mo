@@ -1,6 +1,7 @@
 ## End-to-end integration tests for the pure-Mo MoBrowse browser engine.
 module TestMobrowse
 use Http
+use Json
 use Mobrowse
 use Mobrowse.Cookie
 use Mobrowse.Css
@@ -12,6 +13,7 @@ use Mobrowse.Mcp
 use Mobrowse.Net
 use Mobrowse.Paint
 use Mobrowse.Png
+use Mobrowse.Raster
 use Mobrowse.Selector
 use Mobrowse.Session
 use Mobrowse.Url
@@ -313,7 +315,7 @@ test "v0.2 Pillar 1: transparent HTTP gzip HTML, deflate external CSS, Accept-En
 end
 
 test "v0.2 Pillar 2 & 3: @layer, @supports, var(), calc(), CSS Grid, position, z-index, and version"
-  assert Mobrowse.version == "0.6.0"
+  assert Mobrowse.version == "0.7.0"
 
   html = """
     <html>
@@ -719,7 +721,7 @@ test "v0.5: progressive SOF2 JPEG, picture/srcset, linear-gradient, background-i
           response: Http.Response(
             status: 200,
             headers: [("Content-Type", "text/html")],
-            body: "<html><head><title>v0.5 Test</title><style>.grad { background-image: linear-gradient(135deg, #0f172a, #0284c7); width: 200px; height: 40px; } .tile { background-image: url('/bg.png'); width: 40px; height: 40px; }</style></head><body><div class=\"grad\">Grad</div><div class=\"tile\">Tile</div><picture><source type=\"image/webp\" srcset=\"/hero.webp 1x\"/><source srcset=\"/prog.jpg 1x, /hi.jpg 2x\"/><img src=\"/fallback.png\" alt=\"Prog\" width=\"16\" height=\"16\"/></picture><select name=\"plan\"><option value=\"free\" selected>Free Tier</option><option value=\"pro\">Pro Plan</option></select><details><summary>Release Notes</summary><p>Hidden notes body</p></details></body></html>"
+            body: "<html><head><title>v0.5 Test</title><style>.grad { background-image: linear-gradient(135deg, #0f172a, #0284c7); width: 200px; height: 40px; } .tile { background-image: url('/bg.png'); width: 40px; height: 40px; }</style></head><body><div class=\"grad\">Grad</div><div class=\"tile\">Tile</div><picture><source type=\"image/avif\" srcset=\"/hero.avif 1x\"/><source srcset=\"/prog.jpg 1x, /hi.jpg 2x\"/><img src=\"/fallback.png\" alt=\"Prog\" width=\"16\" height=\"16\"/></picture><select name=\"plan\"><option value=\"free\" selected>Free Tier</option><option value=\"pro\">Pro Plan</option></select><details><summary>Release Notes</summary><p>Hidden notes body</p></details></body></html>"
               .bytes
           )
         )
@@ -891,4 +893,194 @@ test "v0.6: persistent JS + DOM events, preventDefault, localStorage, multi-laye
   assert (mcp_con.printed.get(2) or "").contains?("clicked=1")
   assert (mcp_con.printed.get(3) or "").contains?("JS result: 1")
   assert (mcp_con.printed.get(4) or "").contains?("Stay Here")
+end
+
+test "v0.7: Brotli, GIF/WebP, software rasterizer PNG + diff, async JS + fetch(), and 14-tool MCP"
+  ex_br = Bytes.from_hex(
+    "13400200c4f7a7da9e655272ada75460da79e6c7e882848b7cf5ff6efa81f26c8bf4c2a2b5e9771486c70105148e895060a57a3e072286ceb7569b1a9ecb26e5f3aa8e87064938d909cc1bff6746989fecfcb20faeb05e6840f1dc5455bbf5a568f1f83cc5d528f0b8a90446f9d45b3e08f0ccf83eff3236b1c07f2c8233b68250542220a1da8a5cd9a41bedb7206493f24fecfe8797b1c9101c0bb7d928c5e172aaeec523e8e5a9fb2b00cf57cbe5f2811b61e15cd58e1fdbeee7ede3754b0cf5fd978951699f24fe043a705c6e213a10a1639cac9eca815e596ebe322d21b4849c31cb34e8ee450eae0be61bb5b43b483e22ef0e348d20564ab599046ad1b82a65b449281c5120b1b674fdd66bee86b41a45d29d3b76a2f85539d180f2cbda5255625bace6bba1abad27c6ca63661234c1ab977d73942aa86b1067dec6d7cf31b8b76e5128b04eb8b76c52c20c"
+  ) or
+    stop "ex_br"
+  gif_bs = Bytes.from_hex(
+    "47494638376104000400f000009999990000002c0000000004000400000204848f0905003b"
+  ) or
+    stop "gif_bs"
+  webp_bs = Bytes.from_hex(
+    "5249464624000000574542505650384c170000002f03c0000017201048da1f7a8df98ff98f55a05211fd0f00"
+  ) or
+    stop "webp_bs"
+  gif_b64 = Png.rgba_to_base64(gif_bs)
+  webp_b64 = Png.rgba_to_base64(webp_bs)
+  v07_html = """
+    <!doctype html>
+    <html>
+      <head>
+        <title>v0.7 Engine</title>
+        <script src="/init.js"></script>
+      </head>
+      <body>
+        <h1>MoBrowse 0.7</h1>
+        <p id="status">booting</p>
+        <p id="async-out"></p>
+        <form id="f" action="/skip">
+          <input id="q" name="q" value="alpha"/>
+        </form>
+        <img src="/logo.gif" width="8" height="8" alt="GIF"/>
+        <img src="/hero.webp" width="8" height="8" alt="WebP"/>
+        <img src="data:image/gif;base64,#{gif_b64}" width="4" height="4" alt="DGIF"/>
+        <img src="data:image/webp;base64,#{webp_b64}" width="4" height="4" alt="DWEBP"/>
+        <script>
+          const fd = new FormData(document.getElementById('f'));
+          const sp = new URLSearchParams('x=1&y=2');
+          Promise.resolve(fd.get('q') + ':' + sp.toString()).then(function(s) {
+            setTimeout(function() {
+              document.getElementById('async-out').textContent = s;
+            }, 5);
+          });
+          document.getElementById('q').addEventListener('keydown', function(e) {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              fetch('/api/info').then(function(r) { return r.json(); }).then(function(d) {
+                document.getElementById('status').textContent = 'key+' + d.engine;
+              });
+            }
+          });
+        </script>
+      </body>
+    </html>
+    """
+  net = Network.fake_scripted([
+    (
+      "GET",
+      "/br",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "text/html"), ("Content-Encoding", "br")],
+            body: ex_br
+          )
+        )
+      ]
+    ),
+    ("GET", "/v07", [Network.Respond(response: Http.reply(200, v07_html))]),
+    (
+      "GET",
+      "/logo.gif",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "image/gif")],
+            body: gif_bs
+          )
+        )
+      ]
+    ),
+    (
+      "GET",
+      "/hero.webp",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "image/webp")],
+            body: webp_bs
+          )
+        )
+      ]
+    ),
+    (
+      "GET",
+      "/init.js",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "application/javascript")],
+            body: "document.getElementById('status').textContent = 'ext-ready';".bytes
+          )
+        )
+      ]
+    ),
+    (
+      "GET",
+      "/api/info",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "application/json")],
+            body: "{\"engine\":\"mobrowse-0.7\"}".bytes
+          )
+        )
+      ]
+    )
+  ])
+
+  # 1. HTTP Content-Encoding: br verification
+  v0 = Session.default_tab(640.0, 480.0)
+  assert Session.navigate(net, v0.state, "http://example.org/br") is Ok(v_br)
+  assert v_br.state.network_stats.content_encoding == "br"
+  assert v_br.doc.title == "Example Domain"
+
+  # 2. GIF/WebP (HTTP + data URI), external <script src>, Promise/setTimeout/FormData/URLSearchParams
+  assert Session.navigate(net, v0.state, "http://example.org/v07") is Ok(v1)
+  assert v1.state.broken_assets.empty?
+  assert v1.state.images.size == 4
+  draw_img_cmds = v1.display_list.commands.filter(fn(c)
+    c is Paint.DrawImage(x: _, y: _, w: _, h: _, img_w: _, img_h: _, rgba_b64: _, alt: _)
+  end)
+  assert draw_img_cmds.size == 4
+  txt1 = Paint.to_plain_text(v1.doc, v1.styles)
+  assert txt1.contains?("ext-ready") and txt1.contains?("alpha:x=1&y=2")
+
+  # 3. keydown + fetch() trampoline + PNG software rasterizer + visual diff
+  q_id = Selector.query_selector(v1.doc, "#q") or stop "q_id"
+  var v1_focused = v1
+  var st_f = v1_focused.state
+  var js_f = st_f.js_state
+  js_f.focused_node_id = Some(q_id)
+  st_f.js_state = js_f
+  v1_focused.state = st_f
+  assert Session.press_key(net, v1_focused, "Enter") is Ok((v2, "script_handled"))
+  assert Paint.to_plain_text(v2.doc, v2.styles).contains?("key+mobrowse-0.7")
+
+  png_before = Session.to_png(
+    v1,
+    Raster.RasterConfig(
+      max_width: 320,
+      max_height: 240,
+      scale: 1.0,
+      full_page?: false,
+      background_rgba: 4294967295
+    )
+  )
+  assert Png.decode_png(png_before, 2000000, 1280) is Ok(dec_png)
+  assert dec_png.width == 320 and dec_png.height == 240
+  direct_png = Mobrowse.to_png("<html><body><p>Direct</p></body></html>", "", 200.0, 100.0)
+  assert Png.decode_png(direct_png, 2000000, 1280) is Ok(d_dir)
+  assert d_dir.width == 200 and d_dir.height == 100
+
+  # 4. 14-tool MCP stdio screenshot ImageContent check
+  mcon = Console.fake_input([
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}",
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}",
+    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_navigate\",\"arguments\":{\"url\":\"about:mobrowse\"}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"mobrowse_screenshot\",\"arguments\":{\"max_width\":320,\"max_height\":200}}}"
+  ])
+  assert Mcp.run_stdio(mcon, Network.fake({}), 320.0, 200.0) == Ok(Unit)
+  assert mcon.printed.size == 4
+  assert (mcon.printed.get(1) or "").contains?("mobrowse_screenshot")
+  assert (mcon.printed.get(1) or "").contains?("mobrowse_press_key")
+  shot_json_line = mcon.printed.get(3) or ""
+  assert Json.parse(shot_json_line) is Ok(Json.Object(s_top))
+  assert s_top.get("result") is Some(Json.Object(s_res))
+  assert s_res.get("content") is Some(Json.Array(s_content))
+  assert s_content.get(0) is Some(Json.Object(img_item))
+  assert img_item.get("type") == Some(Json.String("image"))
+  assert img_item.get("mimeType") == Some(Json.String("image/png"))
+  assert img_item.get("data") is Some(Json.String(img_b64))
+  shot_png_bs = Png.base64_to_bytes(img_b64) or stop "shot_png_bs"
+  assert Png.decode_png(shot_png_bs, 2000000, 1280) is Ok(shot_dec)
+  assert shot_dec.width == 320 and shot_dec.height == 200
 end

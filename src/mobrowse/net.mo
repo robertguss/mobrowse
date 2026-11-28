@@ -4,25 +4,32 @@ expose FetchConfig(..),
 FetchResponse(..),
 CachedHttpAsset(..),
 FetchedCss(..),
+FetchedScript(..),
 FetchedImage(..),
 default_config,
+decompress_http_all,
 fetch,
 fetch_with_crc_table,
 fetch_raw,
 fetch_one_stylesheet_conditional,
 fetch_stylesheets,
 fetch_stylesheets_with_crc_table,
+fetch_one_script_conditional,
+fetch_scripts_with_crc_table,
 fetch_one_image_conditional,
 fetch_images,
 fetch_images_with_crc_table
 use Http
+use Mobrowse.Brotli
 use Mobrowse.Cookie
+use Mobrowse.Gif
 use Mobrowse.Gzip
 use Mobrowse.Jpeg
 use Mobrowse.Paint
 use Mobrowse.Png
 use Mobrowse.Svg
 use Mobrowse.Url
+use Mobrowse.Webp
 
 ## Network fetch limits and client metadata.
 struct FetchConfig
@@ -68,6 +75,16 @@ struct FetchedCss
   from_cache?: Bool
 end
 
+## Result of conditional/direct external JavaScript fetching.
+struct FetchedScript
+  url: Text
+  code: Text
+  bytes: Int
+  etag: Text
+  last_modified: Text
+  from_cache?: Bool
+end
+
 ## Result of conditional/direct external image fetching and pure-Mo decoding.
 struct FetchedImage
   src: Text
@@ -78,13 +95,13 @@ struct FetchedImage
   from_cache?: Bool
 end
 
-## Default browser fetch configuration (`5` redirects, `15s` timeout, `2 MiB` body limit, `512 KiB` decompressed cap, `512 KiB`/`1 MiB` stylesheet caps, `8` stylesheets, `6` images).
+## Default browser fetch configuration (`5` redirects, `15s` timeout, `2 MiB` body limit, `1 MiB` decompressed cap, `512 KiB`/`1 MiB` stylesheet caps, `8` stylesheets, `6` images).
 fn default_config() : FetchConfig
   FetchConfig(
     max_redirects: 5,
     timeout: 15.seconds,
     max_body_bytes: 2097152,
-    max_decompressed_bytes: Gzip.default_max_output_bytes,
+    max_decompressed_bytes: 1048576,
     max_stylesheet_bytes: 524288,
     max_total_stylesheet_bytes: 1048576,
     max_stylesheets: 8,
@@ -93,7 +110,7 @@ fn default_config() : FetchConfig
     max_total_image_bytes: 262144,
     max_image_pixels: 131072,
     max_image_out_dim: 160,
-    user_agent: "MoBrowse/0.6 (Pure-Mo Browser Engine)"
+    user_agent: "MoBrowse/0.7 (Pure-Mo Browser Engine)"
   )
 end
 
@@ -115,7 +132,7 @@ fn build_request(
     cfg.max_body_bytes
   ).header("User-Agent", cfg.user_agent).header("Accept", accept).header(
     "Accept-Encoding",
-    "gzip, deflate, identity"
+    "br, gzip, deflate, identity"
   )
   if Cookie.header_for(jar, url) is Some(cookie_hdr)
     req = req.header("Cookie", cookie_hdr)
@@ -215,6 +232,57 @@ fn fetch_with_accept(
   Ok((resp, next_jar))
 end
 
+## Decompresses an HTTP `Content-Encoding` chain (`br`, `gzip`, `x-gzip`, `deflate`, `identity`, or stacked layers) right-to-left.
+fn decompress_http_all(
+  ce: Option(Text),
+  body: Bytes,
+  max_output_bytes: Int,
+  crc_tbl: Option(Gzip.CrcTables)
+) : Result((Bytes, Option(Gzip.CrcTables)), Text)
+  raw_ce = (ce or "").trim
+  if raw_ce.empty?
+    return Error("body size #{body.size} exceeds max_output_bytes #{max_output_bytes}") if body.size >
+      max_output_bytes
+    return Ok((body, crc_tbl))
+  end
+  var layers = []
+  for part in raw_ce.split(",")
+    t = part.trim.ascii_lowercase
+    if not t.empty?
+      layers = layers.append(t)
+    end
+  end
+  if layers.empty?
+    return Error("body size #{body.size} exceeds max_output_bytes #{max_output_bytes}") if body.size >
+      max_output_bytes
+    return Ok((body, crc_tbl))
+  end
+  var cur = body
+  var cur_tbl = crc_tbl
+  var idx = layers.size - 1
+  while idx >= 0
+    enc = layers.get(idx) or "identity"
+    if enc == "identity"
+      if cur.size > max_output_bytes
+        return Error("body size #{cur.size} exceeds max_output_bytes #{max_output_bytes}")
+      end
+    else if enc == "br"
+      cur = try Brotli.decompress_brotli(cur, max_output_bytes)
+    else
+      (nxt, tbl1) = try Gzip.decompress_http_with_crc_table(
+        Some(enc),
+        cur,
+        max_output_bytes,
+        cur_tbl
+      )
+      cur = nxt
+      cur_tbl = tbl1
+    end
+    idx -= 1
+  end
+  Ok((cur, cur_tbl))
+end
+
 fn fetch_with_accept_crc_table(
   network: Network,
   jar: Cookie.CookieJar,
@@ -251,7 +319,7 @@ fn fetch_with_accept_crc_table(
     Some(v) if not v.trim.empty?: v.trim.ascii_lowercase
     Some(_) | None: "identity"
   end
-  (decoded_body, next_tbl) = try Gzip.decompress_http_with_crc_table(
+  (decoded_body, next_tbl) = try decompress_http_all(
     ce,
     raw_resp.body,
     cfg.max_decompressed_bytes,
@@ -445,7 +513,7 @@ fn fetch_one_stylesheet_conditional(
     end
   end
   return (Error("too_large:#{final_s}"), next_jar, crc_tbl) if too_big?
-  case Gzip.decompress_http_with_crc_table(ce, resp.body, cap_bytes, crc_tbl)
+  case decompress_http_all(ce, resp.body, cap_bytes, crc_tbl)
     Error(_): (Error(final_s), next_jar, crc_tbl)
     Ok((decoded, next_tbl)):
       etag_v = (header_ci(resp.headers, "ETag") or "").trim
@@ -538,11 +606,7 @@ end
 
 fn unsupported_image_ext?(path: Text) : Bool
   low = path.ascii_lowercase
-  low.ends_with?(".webp") or
-    low.ends_with?(".gif") or
-    low.ends_with?(".avif") or
-    low.ends_with?(".ico") or
-    low.ends_with?(".bmp")
+  low.ends_with?(".avif") or low.ends_with?(".ico") or low.ends_with?(".bmp")
 end
 
 png_magic = Bytes.from_hex("89504e47") or stop "png_magic"
@@ -556,6 +620,14 @@ fn decode_fetched_image_bytes(decoded: Bytes, ct: Text, path: Text, cfg: FetchCo
     end
   else if Jpeg.is_jpeg_bytes?(decoded)
     if Jpeg.decode_jpeg(decoded, cfg.max_image_pixels, cfg.max_image_out_dim) is Ok(dec)
+      return Some(Paint.ImgRaster(width: dec.width, height: dec.height, rgba_b64: dec.rgba_b64))
+    end
+  else if Gif.is_gif_bytes?(decoded)
+    if Gif.decode_gif(decoded, cfg.max_image_pixels, cfg.max_image_out_dim) is Ok(dec)
+      return Some(Paint.ImgRaster(width: dec.width, height: dec.height, rgba_b64: dec.rgba_b64))
+    end
+  else if Webp.is_webp_bytes?(decoded)
+    if Webp.decode_webp(decoded, cfg.max_image_pixels, cfg.max_image_out_dim) is Ok(dec)
       return Some(Paint.ImgRaster(width: dec.width, height: dec.height, rgba_b64: dec.rgba_b64))
     end
   else if (ct.contains?("svg") or path.ascii_lowercase.ends_with?(".svg")) and decoded.size <= 32768
@@ -572,7 +644,7 @@ fn decode_fetched_image_bytes(decoded: Bytes, ct: Text, path: Text, cfg: FetchCo
   None
 end
 
-## Fetches and decodes one PNG, JPEG, or SVG image source relative to `base_url`, supporting conditional cache validation.
+## Fetches and decodes one PNG, JPEG, GIF, WebP, or SVG image source relative to `base_url`, supporting conditional cache validation.
 fn fetch_one_image_conditional(
   network: Network,
   jar: Cookie.CookieJar,
@@ -605,7 +677,7 @@ fn fetch_one_image_conditional(
     ref_url,
     extra,
     cfg,
-    "image/png,image/jpeg,image/svg+xml,*/*;q=0.5"
+    "image/png,image/jpeg,image/gif,image/webp,image/svg+xml,*/*;q=0.5"
   )
     Error(_): return (Error(src), jar, crc_tbl)
     Ok(v): v
@@ -640,7 +712,7 @@ fn fetch_one_image_conditional(
   if resp.body.size > cap_bytes
     return (Error("image body too large"), next_jar, crc_tbl)
   end
-  case Gzip.decompress_http_with_crc_table(ce, resp.body, cap_bytes, crc_tbl)
+  case decompress_http_all(ce, resp.body, cap_bytes, crc_tbl)
     Error(_): (Error("skip undecodable image"), next_jar, crc_tbl)
     Ok((decoded, next_tbl)):
       case decode_fetched_image_bytes(decoded, ct, target.path, cfg)
@@ -697,6 +769,22 @@ fn fetch_images_with_crc_table(
       continue
     else if low_src.starts_with?("data:image/jpeg") or low_src.starts_with?("data:image/jpg")
       if Jpeg.decode_data_uri_jpeg(src, cfg.max_image_pixels, cfg.max_image_out_dim) is Ok(dec)
+        loaded = loaded.append((
+          src,
+          Paint.ImgRaster(width: dec.width, height: dec.height, rgba_b64: dec.rgba_b64)
+        ))
+      end
+      continue
+    else if low_src.starts_with?("data:image/gif")
+      if Gif.decode_data_uri_gif(src, cfg.max_image_pixels, cfg.max_image_out_dim) is Ok(dec)
+        loaded = loaded.append((
+          src,
+          Paint.ImgRaster(width: dec.width, height: dec.height, rgba_b64: dec.rgba_b64)
+        ))
+      end
+      continue
+    else if low_src.starts_with?("data:image/webp")
+      if Webp.decode_data_uri_webp(src, cfg.max_image_pixels, cfg.max_image_out_dim) is Ok(dec)
         loaded = loaded.append((
           src,
           Paint.ImgRaster(width: dec.width, height: dec.height, rgba_b64: dec.rgba_b64)
@@ -762,6 +850,140 @@ fn fetch_images(
     None
   )
   (loaded, broken, next_jar)
+end
+
+fn script_looks_like_html?(ct: Text, decoded: Bytes) : Bool
+  return true if ct.contains?("text/html") or ct.contains?("application/xhtml")
+  lim = if decoded.size < 64: decoded.size else: 64
+  head = Url.lossy_utf8(decoded.slice(0, lim)).trim_start
+  head.starts_with?("<")
+end
+
+## Fetches one external JavaScript resource with conditional ETag/Last-Modified support and a byte cap (`<= 32 KiB`).
+fn fetch_one_script_conditional(
+  network: Network,
+  jar: Cookie.CookieJar,
+  base_url: Url.Url,
+  src: Text,
+  cached_opt: Option(CachedHttpAsset),
+  cap_bytes: Int,
+  cfg: FetchConfig,
+  crc_tbl: Option(Gzip.CrcTables)
+) : (Result(FetchedScript, Text), Cookie.CookieJar, Option(Gzip.CrcTables))
+  target = case Url.resolve(base_url, src)
+    Error(_): return (Error("skip invalid script url"), jar, crc_tbl)
+    Ok(u): u
+  end
+  if target.scheme != "http" and target.scheme != "https"
+    return (Error("skip non-HTTP script"), jar, crc_tbl)
+  end
+  ref_url = Some(Url.to_request_url(base_url))
+  extra = conditional_headers(cached_opt)
+  (resp, next_jar) = case fetch_raw(network, jar, "GET", target, None, ref_url, extra, cfg, "*/*")
+    Error(_): return (Error("skip failed script"), jar, crc_tbl)
+    Ok(v): v
+  end
+  final_s = Url.to_text(resp.final_url)
+  if resp.status == 304
+    if cached_opt is Some(cached)
+      etag_new = (header_ci(resp.headers, "ETag") or cached.etag).trim
+      lm_new = (header_ci(resp.headers, "Last-Modified") or cached.last_modified).trim
+      return (
+        Ok(
+          FetchedScript(
+            url: final_s,
+            code: cached.body,
+            bytes: cached.body.bytes.size,
+            etag: etag_new,
+            last_modified: lm_new,
+            from_cache?: true
+          )
+        ),
+        next_jar,
+        crc_tbl
+      )
+    end
+  end
+  if resp.status < 200 or resp.status >= 300
+    return (Error("skip status #{resp.status}"), next_jar, crc_tbl)
+  end
+  ce = header_ci(resp.headers, "Content-Encoding")
+  low_ce = (ce or "").trim.ascii_lowercase
+  ct = (header_ci(resp.headers, "Content-Type") or "").ascii_lowercase
+  if (low_ce.empty? or low_ce == "identity") and resp.body.size > cap_bytes
+    return (Error("skip oversized script"), next_jar, crc_tbl)
+  else if (low_ce == "gzip" or low_ce == "x-gzip")
+    if Gzip.gzip_isize_hint(resp.body) is Some(hint) and hint > cap_bytes
+      return (Error("skip oversized script"), next_jar, crc_tbl)
+    end
+  end
+  case decompress_http_all(ce, resp.body, cap_bytes, crc_tbl)
+    Error(_): (Error("skip undecodable script"), next_jar, crc_tbl)
+    Ok((decoded, next_tbl)):
+      if script_looks_like_html?(ct, decoded)
+        return (Error("skip html script"), next_jar, next_tbl)
+      end
+      etag_v = (header_ci(resp.headers, "ETag") or "").trim
+      lm_v = (header_ci(resp.headers, "Last-Modified") or "").trim
+      code = Url.lossy_utf8(decoded)
+      (
+        Ok(
+          FetchedScript(
+            url: final_s,
+            code: code,
+            bytes: decoded.size,
+            etag: etag_v,
+            last_modified: lm_v,
+            from_cache?: false
+          )
+        ),
+        next_jar,
+        next_tbl
+      )
+  end
+end
+
+## Fetches up to `6` external JavaScript files (`<= 32 KiB` each, `<= 96 KiB` total), silently skipping oversized or failed bundles.
+fn fetch_scripts_with_crc_table(
+  network: Network,
+  jar: Cookie.CookieJar,
+  base_url: Url.Url,
+  srcs: List(Text),
+  cfg: FetchConfig,
+  crc_tbl: Option(Gzip.CrcTables)
+) : (Map(Text, Text), Cookie.CookieJar, Option(Gzip.CrcTables))
+  var loaded = {}
+  var cur_jar = jar
+  var cur_tbl = crc_tbl
+  var count = 0
+  var total_bytes = 0
+  for raw_src in srcs
+    src = raw_src.trim
+    continue if src.empty?
+    continue if loaded.get(src) is Some(_)
+    break if count >= 6
+    rem = 98304 - total_bytes
+    break if rem <= 0
+    cap = if 32768 < rem: 32768 else: rem
+    (res, next_jar, next_tbl) = fetch_one_script_conditional(
+      network,
+      cur_jar,
+      base_url,
+      src,
+      None,
+      cap,
+      cfg,
+      cur_tbl
+    )
+    cur_jar = next_jar
+    cur_tbl = next_tbl
+    count += 1
+    if res is Ok(fs)
+      total_bytes += fs.bytes
+      loaded = loaded.set(src, fs.code)
+    end
+  end
+  (loaded, cur_jar, cur_tbl)
 end
 
 test "fetcher follows redirects, updates cookies, and loads external stylesheets"
@@ -907,7 +1129,7 @@ test "fetcher advertises Accept-Encoding and decompresses gzip HTML, gzip CSS, a
   calls = Network.recorded_calls(net)
   first_call = calls.first or stop "call"
   assert first_call.headers.any?(fn(kv)
-    kv.0.ascii_lowercase == "accept-encoding" and kv.1 == "gzip, deflate, identity"
+    kv.0.ascii_lowercase == "accept-encoding" and kv.1 == "br, gzip, deflate, identity"
   end)
 end
 
@@ -979,4 +1201,125 @@ test "fetcher decodes external JPEG images and handles 304 Not Modified conditio
   )
   assert res2 is Ok(css2)
   assert css2.from_cache? and css2.css == "body { color: #222; }"
+end
+
+test "fetcher supports Brotli, stacked encodings, GIF/WebP images, and capped external scripts"
+  br_html = Bytes.from_hex("0b0d803c68746d6c3e3c68313e4272204f4b3c2f68313e3c2f68746d6c3e03") or
+    stop "br_html"
+  stacked_js = Bytes.from_hex(
+    "1f8b0800000000000003ebe66a28cfcc4bc92fd78b8f4f2ab2552a2e494cce4e4d51b2660600b53336f91a000000"
+  ) or
+    stop "stacked_js"
+  webp_4x4 = Bytes.from_hex(
+    "5249464624000000574542505650384c170000002f03c0000017201048da1f7a8df98ff98f55a05211fd0f00"
+  ) or
+    stop "webp_4x4"
+  gif_1x1 = Bytes.from_hex(
+    "47494638396101000100800000ff000000000021f90401000001002c00000000010001000002024401003b"
+  ) or
+    stop "gif_1x1"
+  var big_pad = ""
+  var bi = 0
+  while bi < 3300
+    big_pad = "#{big_pad}0123456789"
+    bi += 1
+  end
+
+  net = Network.fake_scripted([
+    (
+      "GET",
+      "/br.html",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "text/html"), ("Content-Encoding", "br")],
+            body: br_html
+          )
+        )
+      ]
+    ),
+    (
+      "GET",
+      "/stacked.js",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "application/javascript"), ("Content-Encoding", "br, gzip")],
+            body: stacked_js
+          )
+        )
+      ]
+    ),
+    (
+      "GET",
+      "/huge.js",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "application/javascript")],
+            body: "var x = \"#{big_pad}\";".bytes
+          )
+        )
+      ]
+    ),
+    (
+      "GET",
+      "/pic.webp",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "image/webp")],
+            body: webp_4x4
+          )
+        )
+      ]
+    ),
+    (
+      "GET",
+      "/dot.gif",
+      [
+        Network.Respond(
+          response: Http.Response(
+            status: 200,
+            headers: [("Content-Type", "image/gif")],
+            body: gif_1x1
+          )
+        )
+      ]
+    )
+  ])
+
+  cfg = default_config()
+  assert cfg.max_decompressed_bytes == 1048576
+  assert Url.parse("http://example.org/") is Ok(base_url)
+  assert Url.resolve(base_url, "/br.html") is Ok(br_url)
+  assert fetch(net, Cookie.empty(), "GET", br_url, None, None, [], cfg) is Ok((br_resp, jar))
+  assert br_resp.content_encoding == "br"
+  assert Url.lossy_utf8(br_resp.body) == "<html><h1>Br OK</h1></html>"
+
+  (scripts, jar1, tbl1) = fetch_scripts_with_crc_table(
+    net,
+    jar,
+    base_url,
+    ["/stacked.js", "/huge.js"],
+    cfg,
+    None
+  )
+  assert scripts.get("/stacked.js") == Some("window.__br=\"stacked\";")
+  assert scripts.get("/huge.js") is None
+
+  (imgs, broken_i, _, _) = fetch_images_with_crc_table(
+    net,
+    jar1,
+    base_url,
+    ["/pic.webp", "/dot.gif"],
+    cfg,
+    tbl1
+  )
+  assert broken_i.empty?
+  assert imgs.size == 2
 end

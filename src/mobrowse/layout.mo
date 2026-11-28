@@ -4,6 +4,7 @@ expose Rect(..),
 BoxKind(..),
 LayoutBox(..),
 LayoutTree(..),
+char_advance_em,
 measure_text_width,
 compute_layout,
 compute_layout_with_forms,
@@ -268,22 +269,139 @@ fn apply_text_transform(raw: Text, mode: Style.TextTransform) : Text
 end
 
 ## Estimates horizontal text advance width using Unicode display width and font metrics.
+# Calibrated proportional ASCII advance table (codes 32..126) in em units.
+fn build_ascii_advance_table() : List(Float)
+  [
+    0.28,
+    0.30,
+    0.38,
+    0.58,
+    0.56,
+    0.86,
+    0.68,
+    0.24,
+    0.34,
+    0.34,
+    0.42,
+    0.58,
+    0.28,
+    0.34,
+    0.28,
+    0.34,
+    0.56,
+    0.56,
+    0.56,
+    0.56,
+    0.56,
+    0.56,
+    0.56,
+    0.56,
+    0.56,
+    0.56,
+    0.30,
+    0.30,
+    0.58,
+    0.58,
+    0.58,
+    0.50,
+    0.90,
+    0.68,
+    0.66,
+    0.68,
+    0.72,
+    0.62,
+    0.58,
+    0.74,
+    0.72,
+    0.30,
+    0.46,
+    0.66,
+    0.56,
+    0.86,
+    0.74,
+    0.76,
+    0.64,
+    0.76,
+    0.68,
+    0.62,
+    0.62,
+    0.72,
+    0.66,
+    0.94,
+    0.66,
+    0.64,
+    0.62,
+    0.34,
+    0.34,
+    0.34,
+    0.50,
+    0.54,
+    0.34,
+    0.54,
+    0.56,
+    0.50,
+    0.56,
+    0.54,
+    0.36,
+    0.56,
+    0.56,
+    0.26,
+    0.28,
+    0.52,
+    0.26,
+    0.84,
+    0.56,
+    0.56,
+    0.56,
+    0.56,
+    0.38,
+    0.48,
+    0.36,
+    0.56,
+    0.50,
+    0.76,
+    0.50,
+    0.50,
+    0.48,
+    0.36,
+    0.28,
+    0.36,
+    0.58
+  ]
+end
+
+ascii_advance_table = build_ascii_advance_table()
+
+## Returns calibrated character advance width in `em` units for ASCII `code` (`32..126`), shared by layout and software rasterizer.
+fn char_advance_em(code: Int, bold?: Bool, monospace?: Bool) : Float
+  return 0.60 if monospace?
+  base = if code >= 32 and code <= 126
+    ascii_advance_table.get(code - 32) or 0.53
+  else
+    0.54
+  end
+  if bold?: base * 1.06 else: base
+end
+
 fn measure_text_width(text: Text, font_size: Float, bold?: Bool, monospace?: Bool) : Float
-  cols = if text.byte_count == text.char_count and
+  return Unicode16.display_width(text).to_float * font_size * 0.60 if monospace?
+  if text.byte_count == text.char_count and
     not text.contains?("\t") and
     not text.contains?("\n") and
     not text.contains?("\r")
-    text.byte_count.to_float
-  else
-    Unicode16.display_width(text).to_float
+    bs = text.bytes
+    tbl = ascii_advance_table
+    var acc = 0.0
+    var i = 0
+    while i < bs.size
+      c = (bs.get(i) or 0).to_int
+      acc += if c >= 32 and c <= 126: tbl.get(c - 32) or 0.53 else: 0.54
+      i += 1
+    end
+    return acc * font_size * (if bold?: 1.06 else: 1.0)
   end
-  factor = if monospace?
-    0.60
-  else if bold?
-    0.57
-  else
-    0.53
-  end
+  cols = Unicode16.display_width(text).to_float
+  factor = if bold?: 0.57 else: 0.53
   cols * font_size * factor
 end
 
@@ -4572,7 +4690,7 @@ test "layout resolves srcset img, <select> value from form_values, and <details>
     d2,
     body_id,
     "img",
-    [("src", "/skip.webp"), ("srcset", "/chosen.png 1x, /huge.png 2x"), ("alt", "Pic")]
+    [("src", "/skip.avif"), ("srcset", "/chosen.png 1x, /huge.png 2x"), ("alt", "Pic")]
   )
   (d4, sel_id) = Dom.add_element(d3, body_id, "select", [("name", "theme")])
   (d5, o1) = Dom.add_element(d4, sel_id, "option", [("value", "light")])

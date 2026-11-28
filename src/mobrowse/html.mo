@@ -1,6 +1,11 @@
 ## Forgiving byte-indexed HTML5 tokenizer, entity decoder, and DOM tree builder.
 module Mobrowse.Html
-expose default_max_bytes, default_max_nodes, decode_entities, parse, parse_with_limits
+expose default_max_bytes,
+default_max_nodes,
+trim_to_parse_window,
+decode_entities,
+parse,
+parse_with_limits
 use Mobrowse.Dom
 
 default_max_bytes = 262144
@@ -551,24 +556,27 @@ fn inline_js_script_attrs?(attrs: List((Text, Text))) : Bool
   not has_src? and ok_type?
 end
 
+## Safely truncates `html` to at most `max_bytes` UTF-8 bytes without splitting a multi-byte scalar.
+fn trim_to_parse_window(html: Text, max_bytes: Int) : Text
+  return "" if max_bytes <= 0
+  raw_bs = html.bytes
+  return html if raw_bs.size <= max_bytes
+  var lim = max_bytes
+  var decoded = ""
+  while lim > 0
+    case raw_bs.slice(0, lim).decode_utf8
+      Some(t):
+        decoded = t
+        break
+      None: lim -= 1
+    end
+  end
+  decoded
+end
+
 ## Parses `html` into a `Dom.Document`, bounding scanned input bytes and emitted nodes.
 fn parse_with_limits(html: Text, max_bytes: Int, max_nodes: Int) : Dom.Document
-  raw_bs = html.bytes
-  bounded_html = if raw_bs.size <= max_bytes
-    html
-  else
-    var lim = max_bytes
-    var decoded = ""
-    while lim > 0
-      case raw_bs.slice(0, lim).decode_utf8
-        Some(t):
-          decoded = t
-          break
-        None: lim -= 1
-      end
-    end
-    decoded
-  end
+  bounded_html = trim_to_parse_window(html, max_bytes)
   chunks = bounded_html.split("<")
   chunks_n = chunks.size
 
@@ -1022,4 +1030,7 @@ test "HTML parser handles real-world malformed tags, entities, tables, forms, an
   c = f.controls.first or stop "control"
   assert c.name == "q"
   assert c.value == "a \"b\""
+  assert trim_to_parse_window("ab—cd", 3) == "ab"
+  assert trim_to_parse_window("ab—cd", 5) == "ab—"
+  assert trim_to_parse_window("hello", 0) == ""
 end

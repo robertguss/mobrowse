@@ -194,7 +194,7 @@ fn viewer_fetch_config() : Net.FetchConfig
     max_total_image_bytes: 131072,
     max_image_pixels: 32768,
     max_image_out_dim: 128,
-    user_agent: "MoBrowse/0.7 (Pure-Mo Browser Engine)"
+    user_agent: "MoBrowse/0.8 (Pure-Mo Browser Engine)"
   )
 end
 
@@ -220,7 +220,7 @@ fn viewer_image_config() : Net.FetchConfig
     max_total_image_bytes: 262144,
     max_image_pixels: 65536,
     max_image_out_dim: 96,
-    user_agent: "MoBrowse/0.7 (Pure-Mo Browser Engine)"
+    user_agent: "MoBrowse/0.8 (Pure-Mo Browser Engine)"
   )
 end
 

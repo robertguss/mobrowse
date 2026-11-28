@@ -10,7 +10,9 @@ AgentSnapshot(..),
 default_tab,
 empty_network_stats,
 render_state,
+render_state_with_metrics,
 render_with_doc,
+render_with_doc_metrics,
 doc_of_state,
 about_mobrowse_html,
 about_showcase_html,
@@ -425,8 +427,8 @@ fn decode_data_uri_image(raw_src: Text) : Option(Paint.LoadedImage)
   None
 end
 
-## Renders `state` with a pre-parsed `doc` (HTML -> DOM -> CSS -> Style -> Layout -> Paint).
-fn render_with_doc(state: TabState, doc: Dom.Document) : PageView
+## Renders `state` with a pre-parsed `doc` and calibrated text metrics (HTML -> DOM -> CSS -> Style -> Layout -> Paint).
+fn render_with_doc_metrics(state: TabState, doc: Dom.Document, text_scale: Layout.TextMetricScale) : PageView
   summary = Style.analyze_doc(doc)
   ptags = summary.present_tags
   pclasses = summary.present_classes
@@ -484,7 +486,7 @@ fn render_with_doc(state: TabState, doc: Dom.Document) : PageView
     end
   end
   open_set = state.open_details.to_set
-  layout = Layout.compute_layout_with_state(
+  layout = Layout.compute_layout_with_metrics(
     doc,
     styles,
     state.viewport_w,
@@ -492,7 +494,8 @@ fn render_with_doc(state: TabState, doc: Dom.Document) : PageView
     decode_form_map(state.form_values),
     checked_set,
     open_set,
-    image_dims
+    image_dims,
+    text_scale
   )
   clickable = if state.html.contains?("onclick") or not state.js_state.listeners.empty?
     Js.clickable_node_ids(doc, state.js_state)
@@ -501,6 +504,11 @@ fn render_with_doc(state: TabState, doc: Dom.Document) : PageView
   end
   dl = Paint.paint_with_interactive(doc, styles, layout, image_map, open_set, clickable)
   PageView(state: state, doc: doc, styles: styles, layout: layout, display_list: dl)
+end
+
+## Renders `state` with a pre-parsed `doc` (HTML -> DOM -> CSS -> Style -> Layout -> Paint).
+fn render_with_doc(state: TabState, doc: Dom.Document) : PageView
+  render_with_doc_metrics(state, doc, Layout.default_text_metric_scale())
 end
 
 ## Returns `state.mutated_doc` when JavaScript mutated the DOM, otherwise parses `state.html`.
@@ -514,6 +522,11 @@ end
 ## Renders `state` purely (HTML -> DOM -> CSS -> Style -> Layout -> Paint) into a `PageView`.
 fn render_state(state: TabState) : PageView
   render_with_doc(state, doc_of_state(state))
+end
+
+## Renders `state` purely with calibrated text metrics into a `PageView`.
+fn render_state_with_metrics(state: TabState, text_scale: Layout.TextMetricScale) : PageView
+  render_with_doc_metrics(state, doc_of_state(state), text_scale)
 end
 
 fn match_ci_bytes(bs: Bytes, at: Int, lower: Bytes) : Bool

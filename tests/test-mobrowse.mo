@@ -315,7 +315,7 @@ test "v0.2 Pillar 1: transparent HTTP gzip HTML, deflate external CSS, Accept-En
 end
 
 test "v0.2 Pillar 2 & 3: @layer, @supports, var(), calc(), CSS Grid, position, z-index, and version"
-  assert Mobrowse.version == "0.7.0"
+  assert Mobrowse.version == "0.8.0"
 
   html = """
     <html>

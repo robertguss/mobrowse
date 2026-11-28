@@ -140,7 +140,7 @@ end
 
 fn usage_text() : Text
   """
-    MoBrowse v0.7 — Pure-Mo Web Browser Engine
+    MoBrowse v0.8 — Pure-Mo Web Browser Engine
 
     Usage:
       mo run cmd/mobrowse.mo [--allow-hosts h1,h2] [--width N] [--height N] [--full-page] <command> ...

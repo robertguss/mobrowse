@@ -5,11 +5,16 @@ BoxKind(..),
 LayoutBox(..),
 LayoutTree(..),
 char_advance_em,
+TextMetricScale(..),
+default_text_metric_scale,
+calibrate_text_metrics,
 measure_text_width,
+measure_text_width_scaled,
 compute_layout,
 compute_layout_with_forms,
 compute_layout_with_assets,
 compute_layout_with_state,
+compute_layout_with_metrics,
 box_for_node,
 visible?,
 overflows_viewport_x,
@@ -405,6 +410,65 @@ fn measure_text_width(text: Text, font_size: Float, bold?: Bool, monospace?: Boo
   cols * font_size * factor
 end
 
+## Multipliers scaling baseline text metrics to match host font shaping.
+struct TextMetricScale
+  regular: Float
+  bold: Float
+  mono: Float
+end
+
+## Returns unscaled 1.0x text metric multipliers matching built-in layout defaults.
+fn default_text_metric_scale() : TextMetricScale
+  TextMetricScale(regular: 1.0, bold: 1.0, mono: 1.0)
+end
+
+fn safe_metric_ratio(measured: Float, baseline: Float) : Float
+  if measured.nan? or measured.infinite? or measured <= 0.0 or baseline <= 0.0
+    return 1.0
+  end
+  min_f(max_f(measured / baseline, 0.5), 2.5)
+end
+
+fn metric_scale_factor(scale: TextMetricScale, bold?: Bool, monospace?: Bool) : Float
+  if monospace?: scale.mono else if bold?: scale.bold else: scale.regular
+end
+
+## Calibrates proportional, bold, and monospace multipliers against measured `sample` widths.
+fn calibrate_text_metrics(
+  sample: Text,
+  font_size: Float,
+  measured_regular_w: Float,
+  measured_bold_w: Float,
+  measured_mono_w: Float
+) : TextMetricScale
+  base_reg = measure_text_width(sample, font_size, false, false)
+  base_bold = measure_text_width(sample, font_size, true, false)
+  base_mono = measure_text_width(sample, font_size, false, true)
+  TextMetricScale(
+    regular: safe_metric_ratio(measured_regular_w, base_reg),
+    bold: safe_metric_ratio(measured_bold_w, base_bold),
+    mono: safe_metric_ratio(measured_mono_w, base_mono)
+  )
+end
+
+## Measures `text` width in CSS pixels adjusted by `scale`.
+fn measure_text_width_scaled(
+  text: Text,
+  font_size: Float,
+  bold?: Bool,
+  monospace?: Bool,
+  scale: TextMetricScale
+) : Float
+  measure_text_width(text, font_size, bold?, monospace?) *
+    metric_scale_factor(scale, bold?, monospace?)
+end
+
+fn state_text_scale(
+  state: (Map(Int, Text), Set(Int), Set(Int), (Map(Text, (Int, Int)), TextMetricScale))
+) : TextMetricScale
+  (state.3).1
+end
+
 fn resolve_length(len: Css.Length, ref_px: Float, font_size: Float) : Option(Float)
   case len
     Css.LenPx(v): Some(v)
@@ -782,7 +846,7 @@ fn measure_button_or_input(
       Float,
       Float
     ),
-    (Map(Int, Text), Set(Int), Set(Int), Map(Text, (Int, Int)))
+    (Map(Int, Text), Set(Int), Set(Int), (Map(Text, (Int, Int)), TextMetricScale))
   ),
   node_id: Int,
   tag: Text,
@@ -804,7 +868,7 @@ fn measure_button_or_input(
   ),
   avail_w: Float
 ) : (BoxKind, Float, Float)
-  ((doc, _, _, _), (form_values, checked_boxes, _, image_dims)) = ctx
+  ((doc, _, _, _), (form_values, checked_boxes, _, (image_dims, text_scale))) = ctx
   (_, _, ((w_len, h_len), _, _, _), ((fs, _, _, _), _, _), _, _) = lst
   if tag == "input"
     itype = (Dom.attr(doc, node_id, "type") or "text").ascii_lowercase
@@ -825,7 +889,7 @@ fn measure_button_or_input(
     else if itype == "submit" or itype == "button" or itype == "reset"
       label = if cval.empty?: "Submit" else: cval
       raw_w = resolve_length(w_len, avail_w, fs) or (
-        measure_text_width(label, fs, true, false) + 24.0
+        measure_text_width_scaled(label, fs, true, false, text_scale) + 24.0
       )
       w = min_f(max_f(raw_w, 48.0), max_f(avail_w, 48.0))
       h = max_f(resolve_length(h_len, avail_w, fs) or (fs * 1.4 + 12.0), 26.0)
@@ -860,7 +924,7 @@ fn measure_button_or_input(
     raw_lbl = Dom.inner_text(doc, node_id)
     label = if raw_lbl.empty?: "Button" else: raw_lbl
     raw_w = resolve_length(w_len, avail_w, fs) or (
-      measure_text_width(label, fs, true, false) + 24.0
+      measure_text_width_scaled(label, fs, true, false, text_scale) + 24.0
     )
     w = min_f(max_f(raw_w, 48.0), max_f(avail_w, 48.0))
     h = max_f(resolve_length(h_len, avail_w, fs) or (fs * 1.4 + 12.0), 28.0)
@@ -933,7 +997,10 @@ fn measure_button_or_input(
     fallback_w = if alt.empty?
       24.0
     else
-      min_f(max_f(measure_text_width(alt, 12.0, false, false) + 16.0, 48.0), max_f(avail_w, 48.0))
+      min_f(
+        max_f(measure_text_width_scaled(alt, 12.0, false, false, text_scale) + 16.0, 48.0),
+        max_f(avail_w, 48.0)
+      )
     end
     w = spec_w or fallback_w
     h = spec_h or (if alt.empty?: 24.0 else: 32.0)
@@ -1024,6 +1091,7 @@ fn emit_inline_text_items(
   ),
   raw_txt: Text,
   apply_chrome?: Bool,
+  text_scale: TextMetricScale,
   out_in: List(
     (
       (Int, BoxKind),
@@ -1057,13 +1125,14 @@ fn emit_inline_text_items(
   end
   var out = out_in
   line_h = fs * lh
-  factor = if mo?
+  base_factor = if mo?
     0.60
   else if b?
     0.57
   else
     0.53
   end
+  factor = base_factor * metric_scale_factor(text_scale, b?, mo?)
   char_w = fs * factor
   has_chr? = apply_chrome? and has_el_chr?
   chr_edges = if has_chr?
@@ -1087,7 +1156,7 @@ fn emit_inline_text_items(
           (false, true, wsn?)
         ))
       else
-        w = measure_text_width(tok, fs, b?, mo?)
+        w = measure_text_width_scaled(tok, fs, b?, mo?, text_scale)
         add_c? = has_chr? and not used_chr?
         used_chr? = true
         out = out.append((
@@ -1193,7 +1262,7 @@ fn collect_inline_into(
       Float,
       Float
     ),
-    (Map(Int, Text), Set(Int), Set(Int), Map(Text, (Int, Int)))
+    (Map(Int, Text), Set(Int), Set(Int), (Map(Text, (Int, Int)), TextMetricScale))
   ),
   parent_box_id: Int,
   node_ids: List(Int),
@@ -1220,7 +1289,7 @@ fn collect_inline_into(
   List((Int, Int)),
   List(Int)
 )
-  ((doc, lstyles, _, _), (_, _, open_details, _)) = ctx
+  ((doc, lstyles, _, _), (_, _, open_details, (_, text_scale))) = ctx
   var out = out_in
   var p_abs = abs_in
   var p_fix = fix_in
@@ -1249,7 +1318,14 @@ fn collect_inline_into(
     end
     case n_kind
       Dom.NodeComment(text: _) | Dom.NodeDocument: Unit
-      Dom.NodeText(text: raw_txt): out = emit_inline_text_items(node_id, lst, raw_txt, true, out)
+      Dom.NodeText(text: raw_txt): out = emit_inline_text_items(
+        node_id,
+        lst,
+        raw_txt,
+        true,
+        text_scale,
+        out
+      )
       Dom.NodeElement(tag: tag, attrs: attrs):
         if tag == "input"
           var hidden_inp? = false
@@ -1262,12 +1338,12 @@ fn collect_inline_into(
           continue if hidden_inp?
         end
         if bc_opt is Some(bt)
-          out = emit_inline_text_items(node_id, lst, bt, n_children.empty?, out)
+          out = emit_inline_text_items(node_id, lst, bt, n_children.empty?, text_scale, out)
         end
         if tag == "summary"
           if n_parent is Some(pid) and Dom.tag_of(doc, pid) == Some("details")
             ind = if open_details.has?(pid): "▼ " else: "▶ "
-            out = emit_inline_text_items(node_id, lst, ind, false, out)
+            out = emit_inline_text_items(node_id, lst, ind, false, text_scale, out)
           end
         end
         if tag == "br"
@@ -1309,7 +1385,7 @@ fn collect_inline_into(
           p_fix = next_fix
         end
         if ac_opt is Some(at)
-          out = emit_inline_text_items(node_id, lst, at, false, out)
+          out = emit_inline_text_items(node_id, lst, at, false, text_scale, out)
         end
     end
   end
@@ -1348,7 +1424,7 @@ fn collect_inline_items_run(
       Float,
       Float
     ),
-    (Map(Int, Text), Set(Int), Set(Int), Map(Text, (Int, Int)))
+    (Map(Int, Text), Set(Int), Set(Int), (Map(Text, (Int, Int)), TextMetricScale))
   ),
   parent_box_id: Int,
   inline_node_ids: List(Int),
@@ -1440,7 +1516,8 @@ fn apply_ellipsis_truncation(
       (Bool, Bool, Bool)
     )
   ),
-  avail_w: Float
+  avail_w: Float,
+  text_scale: TextMetricScale
 ) : (
   List(
     (
@@ -1467,15 +1544,16 @@ fn apply_ellipsis_truncation(
     case ikind
       BoxText(text: txt):
         (_, _, _, ((fs, _, b?, mo?), _, _), _, _) = lay_style_of(lstyles, inid)
-        ell_w = measure_text_width("…", fs, b?, mo?)
+        ell_w = measure_text_width_scaled("…", fs, b?, mo?, text_scale)
         budget_txt = max_f(avail_w - used_w - chrome_w - ell_w, 0.0)
-        factor = if mo?
+        base_factor = if mo?
           0.60
         else if b?
           0.57
         else
           0.53
         end
+        factor = base_factor * metric_scale_factor(text_scale, b?, mo?)
         char_w = max_f(fs * factor, 1.0)
         keep_chars = case (budget_txt / char_w).round.to_decimal
           Some(d):
@@ -1498,7 +1576,7 @@ fn apply_ellipsis_truncation(
           prefix = (bs_t.slice(0, cut).decode_utf8 or "").trim_end
         end
         truncated = "#{prefix}…"
-        tw = measure_text_width(truncated, fs, b?, mo?)
+        tw = measure_text_width_scaled(truncated, fs, b?, mo?, text_scale)
         out = out.append(((inid, BoxText(text: truncated)), (tw, ih, isw), ichr, iflags))
         used_w += chrome_w + tw
       BoxInline | BoxBlock | BoxFlex | BoxGrid | BoxTable | BoxTableRow | BoxTableCell | BoxInput(
@@ -1551,7 +1629,8 @@ fn flush_inline_line(
   y: Float,
   avail_w: Float,
   text_align: Style.TextAlign,
-  ellipsis?: Bool
+  ellipsis?: Bool,
+  text_scale: TextMetricScale
 ) : (List(LayoutBox), Float)
   return ([], y) if line.empty?
   var end_idx = line.size
@@ -1617,7 +1696,7 @@ fn flush_inline_line(
   merged = flush_text_run(merged, pending)
 
   (final_merged, final_w) = if ellipsis? and avail_w > 0.0 and total_w > avail_w + 0.01
-    apply_ellipsis_truncation(lstyles, merged, avail_w)
+    apply_ellipsis_truncation(lstyles, merged, avail_w, text_scale)
   else
     (merged, total_w)
   end
@@ -1735,7 +1814,8 @@ fn layout_inline_items_band(
   nowrap?: Bool,
   ellipsis?: Bool,
   left_floats: List((Float, Float)),
-  right_floats: List((Float, Float))
+  right_floats: List((Float, Float)),
+  text_scale: TextMetricScale
 ) : ((List(LayoutBox), List(Int), List((Int, Int)), List(Int), List((Int, Float, Float))), Float)
   if items.empty?
     return (([], [], p_abs, p_fix, []), start_y)
@@ -1770,7 +1850,8 @@ fn layout_inline_items_band(
         cur_y,
         cur_w,
         text_align,
-        ellipsis?
+        ellipsis?,
+        text_scale
       )
       for lb in line_boxes
         direct_kids = direct_kids.append(lb.id)
@@ -1813,7 +1894,8 @@ fn layout_inline_items_band(
         cur_y,
         cur_w,
         text_align,
-        ellipsis?
+        ellipsis?,
+        text_scale
       )
       for lb in line_boxes
         direct_kids = direct_kids.append(lb.id)
@@ -1848,7 +1930,8 @@ fn layout_inline_items_band(
     cur_y,
     cur_w,
     text_align,
-    ellipsis?
+    ellipsis?,
+    text_scale
   )
   for lb in last_boxes
     direct_kids = direct_kids.append(lb.id)
@@ -1889,7 +1972,7 @@ fn layout_inline_run(
       Float,
       Float
     ),
-    (Map(Int, Text), Set(Int), Set(Int), Map(Text, (Int, Int)))
+    (Map(Int, Text), Set(Int), Set(Int), (Map(Text, (Int, Int)), TextMetricScale))
   ),
   next_id: Int,
   parent_box_id: Int,
@@ -1899,7 +1982,7 @@ fn layout_inline_run(
   avail_w: Float,
   text_align: Style.TextAlign
 ) : ((List(LayoutBox), List(Int), List((Int, Int)), List(Int), List((Int, Float, Float))), Float)
-  ((_, lstyles, _, _), _) = ctx
+  ((_, lstyles, _, _), (_, _, _, (_, text_scale))) = ctx
   (items, p_abs, p_fix) = collect_inline_items_run(ctx, parent_box_id, inline_node_ids, avail_w)
   layout_inline_items_band(
     lstyles,
@@ -1914,7 +1997,8 @@ fn layout_inline_run(
     false,
     false,
     [],
-    []
+    [],
+    text_scale
   )
 end
 
@@ -2029,12 +2113,12 @@ fn measure_min_max_width(
       Float,
       Float
     ),
-    (Map(Int, Text), Set(Int), Set(Int), Map(Text, (Int, Int)))
+    (Map(Int, Text), Set(Int), Set(Int), (Map(Text, (Int, Int)), TextMetricScale))
   ),
   node_id: Int,
   avail_w: Float
 ) : Float
-  ((doc, lstyles, _, _), (_, _, open_details, _)) = ctx
+  ((doc, lstyles, _, _), (_, _, open_details, (_, text_scale))) = ctx
   (n_kind, n_children) = case doc.nodes.get(node_id)
     Some(Dom.Node(id: _, kind: nk, parent: _, children: nch)): (nk, nch)
     None: return 0.0
@@ -2072,16 +2156,17 @@ fn measure_min_max_width(
         not transformed.contains?("\t") and
         not transformed.contains?("\n") and
         not transformed.contains?("\r")
-        factor = if mo?
+        base_factor = if mo?
           0.60
         else if b?
           0.57
         else
           0.53
         end
+        factor = base_factor * metric_scale_factor(text_scale, b?, mo?)
         return transformed.byte_count.to_float * fs * factor
       end
-      measure_text_width(transformed, fs, b?, mo?)
+      measure_text_width_scaled(transformed, fs, b?, mo?, text_scale)
     Dom.NodeComment(text: _) | Dom.NodeDocument: 0.0
     Dom.NodeElement(tag: tag, attrs: attrs):
       if tag == "input"
@@ -2297,7 +2382,7 @@ fn size_grid_columns(
       Float,
       Float
     ),
-    (Map(Int, Text), Set(Int), Set(Int), Map(Text, (Int, Int)))
+    (Map(Int, Text), Set(Int), Set(Int), (Map(Text, (Int, Int)), TextMetricScale))
   ),
   disp: Style.Display,
   fs: Float,
@@ -2523,7 +2608,7 @@ fn layout_node_inner(
       Float,
       Float
     ),
-    (Map(Int, Text), Set(Int), Set(Int), Map(Text, (Int, Int)))
+    (Map(Int, Text), Set(Int), Set(Int), (Map(Text, (Int, Int)), TextMetricScale))
   ),
   next_id: Int,
   node_id: Int,
@@ -2806,7 +2891,7 @@ fn layout_node(
       Float,
       Float
     ),
-    (Map(Int, Text), Set(Int), Set(Int), Map(Text, (Int, Int)))
+    (Map(Int, Text), Set(Int), Set(Int), (Map(Text, (Int, Int)), TextMetricScale))
   ),
   next_id: Int,
   node_id: Int,
@@ -2849,7 +2934,7 @@ fn layout_positioned_node(
       Float,
       Float
     ),
-    (Map(Int, Text), Set(Int), Set(Int), Map(Text, (Int, Int)))
+    (Map(Int, Text), Set(Int), Set(Int), (Map(Text, (Int, Int)), TextMetricScale))
   ),
   next_id: Int,
   node_id: Int,
@@ -3012,7 +3097,7 @@ fn layout_grid_box(
       Float,
       Float
     ),
-    (Map(Int, Text), Set(Int), Set(Int), Map(Text, (Int, Int)))
+    (Map(Int, Text), Set(Int), Set(Int), (Map(Text, (Int, Int)), TextMetricScale))
   ),
   next_id: Int,
   parent_box_id: Int,
@@ -3390,7 +3475,7 @@ fn layout_flow_children(
       Float,
       Float
     ),
-    (Map(Int, Text), Set(Int), Set(Int), Map(Text, (Int, Int)))
+    (Map(Int, Text), Set(Int), Set(Int), (Map(Text, (Int, Int)), TextMetricScale))
   ),
   next_id: Int,
   parent_box_id: Int,
@@ -3465,7 +3550,14 @@ fn layout_flow_children(
           content_w
         )
         run_items = case extra_before_opt
-          Some(bt): emit_inline_text_items(container_node_id, lst, bt, false, []).concat(run_items0)
+          Some(bt): emit_inline_text_items(
+            container_node_id,
+            lst,
+            bt,
+            false,
+            state_text_scale(ctx.1),
+            []
+          ).concat(run_items0)
           None: run_items0
         end
         extra_before_opt = None
@@ -3482,7 +3574,8 @@ fn layout_flow_children(
           nowrap?,
           ellipsis?,
           left_floats,
-          right_floats
+          right_floats,
+          state_text_scale(ctx.1)
         )
         cur_next += ib.size
         boxes = append_boxes(boxes, ib)
@@ -3571,7 +3664,14 @@ fn layout_flow_children(
           content_w
         )
         run_items = case extra_before_opt
-          Some(bt): emit_inline_text_items(container_node_id, lst, bt, false, []).concat(run_items0)
+          Some(bt): emit_inline_text_items(
+            container_node_id,
+            lst,
+            bt,
+            false,
+            state_text_scale(ctx.1),
+            []
+          ).concat(run_items0)
           None: run_items0
         end
         extra_before_opt = None
@@ -3588,7 +3688,8 @@ fn layout_flow_children(
           nowrap?,
           ellipsis?,
           left_floats,
-          right_floats
+          right_floats,
+          state_text_scale(ctx.1)
         )
         cur_next += ib.size
         boxes = append_boxes(boxes, ib)
@@ -3635,12 +3736,21 @@ fn layout_flow_children(
   end
   if not inline_run.empty? or extra_before_opt is Some(_) or ac_opt is Some(_)
     (run_items0, r_abs, r_fix) = collect_inline_items_run(ctx, parent_box_id, inline_run, content_w)
+    block_text_scale = state_text_scale(ctx.1)
     var run_items = case extra_before_opt
-      Some(bt): emit_inline_text_items(container_node_id, lst, bt, false, []).concat(run_items0)
+      Some(bt): emit_inline_text_items(container_node_id, lst, bt, false, block_text_scale, [])
+        .concat(run_items0)
       None: run_items0
     end
     if ac_opt is Some(at)
-      run_items = emit_inline_text_items(container_node_id, lst, at, false, run_items)
+      run_items = emit_inline_text_items(
+        container_node_id,
+        lst,
+        at,
+        false,
+        block_text_scale,
+        run_items
+      )
     end
     ((ib, ik, ia, ifx, _), next_y) = layout_inline_items_band(
       lstyles,
@@ -3655,7 +3765,8 @@ fn layout_flow_children(
       nowrap?,
       ellipsis?,
       left_floats,
-      right_floats
+      right_floats,
+      block_text_scale
     )
     boxes = append_boxes(boxes, ib)
     direct_kids = append_ints(direct_kids, ik)
@@ -3701,7 +3812,7 @@ fn layout_flex_box(
       Float,
       Float
     ),
-    (Map(Int, Text), Set(Int), Set(Int), Map(Text, (Int, Int)))
+    (Map(Int, Text), Set(Int), Set(Int), (Map(Text, (Int, Int)), TextMetricScale))
   ),
   next_id: Int,
   parent_box_id: Int,
@@ -3964,7 +4075,7 @@ fn layout_table_box(
       Float,
       Float
     ),
-    (Map(Int, Text), Set(Int), Set(Int), Map(Text, (Int, Int)))
+    (Map(Int, Text), Set(Int), Set(Int), (Map(Text, (Int, Int)), TextMetricScale))
   ),
   next_id: Int,
   table_node_id: Int,
@@ -4143,6 +4254,31 @@ fn compute_layout_with_state(
   open_details: Set(Int),
   image_dims: Map(Text, (Int, Int))
 ) : LayoutTree
+  compute_layout_with_metrics(
+    doc,
+    styles,
+    viewport_w,
+    viewport_h,
+    form_values,
+    checked_boxes,
+    open_details,
+    image_dims,
+    default_text_metric_scale()
+  )
+end
+
+## Computes full layout with live state, image dimensions, and calibrated text metric scaling.
+fn compute_layout_with_metrics(
+  doc: Dom.Document,
+  styles: Style.StyleTree,
+  viewport_w: Float,
+  viewport_h: Float,
+  form_values: Map(Int, Text),
+  checked_boxes: Set(Int),
+  open_details: Set(Int),
+  image_dims: Map(Text, (Int, Int)),
+  text_scale: TextMetricScale
+) : LayoutTree
   vw = max_f(viewport_w, 120.0)
   vh = max_f(viewport_h, 120.0)
   raw_styles = case styles
@@ -4152,7 +4288,10 @@ fn compute_layout_with_state(
   for st in raw_styles
     lstyles = lstyles.append(unpack_style(st))
   end
-  ctx = ((doc, lstyles, vw, vh), (form_values, checked_boxes, open_details, image_dims))
+  ctx = (
+    (doc, lstyles, vw, vh),
+    (form_values, checked_boxes, open_details, (image_dims, text_scale))
+  )
   root_box_id = 0
   var all_boxes = [
     make_box(
@@ -4732,4 +4871,58 @@ test "layout resolves srcset img, <select> value from form_values, and <details>
   open_tree = compute_layout_with_state(d13, st, 800.0, 600.0, {}, Set.empty, [det_id].to_set, {})
   assert box_for_node(open_tree, body_p) is Some(_)
   assert open_tree.boxes.any?(fn(lb) lb.kind is BoxText(text: t) and t.contains?("▼") end)
+end
+
+test "calibrated text metrics preserve baseline and scale wrapping"
+  def_s = default_text_metric_scale()
+  sample = "The quick brown fox 0123456789"
+  w_base = measure_text_width(sample, 16.0, false, false)
+  w_bold = measure_text_width(sample, 16.0, true, false)
+  w_mono = measure_text_width(sample, 16.0, false, true)
+  assert def_s == TextMetricScale(regular: 1.0, bold: 1.0, mono: 1.0)
+  assert measure_text_width_scaled(sample, 16.0, false, false, def_s) == w_base
+
+  identity_cal = calibrate_text_metrics(sample, 16.0, w_base, w_bold, w_mono)
+  assert identity_cal.regular > 0.99 and identity_cal.regular < 1.01
+  assert identity_cal.bold > 0.99 and identity_cal.bold < 1.01
+  assert identity_cal.mono > 0.99 and identity_cal.mono < 1.01
+
+  wide_cal = calibrate_text_metrics(sample, 16.0, w_base * 1.5, w_bold * 1.4, w_mono * 1.25)
+  assert wide_cal.regular > 1.49 and wide_cal.regular < 1.51
+  assert wide_cal.mono > 1.24 and wide_cal.mono < 1.26
+  scaled_w = measure_text_width_scaled("Hello world", 16.0, false, false, wide_cal)
+  assert scaled_w > measure_text_width("Hello world", 16.0, false, false) * 1.4
+
+  clamped = calibrate_text_metrics(sample, 16.0, 0.0 - 5.0, w_bold * 10.0, 0.0)
+  assert clamped.regular == 1.0
+  assert clamped.bold == 2.5
+  assert clamped.mono == 1.0
+
+  d0 = Dom.empty()
+  (d1, html_id) = Dom.add_element(d0, d0.root, "html", [])
+  (d2, body_id) = Dom.add_element(d1, html_id, "body", [])
+  (d3, p_id) = Dom.add_element(d2, body_id, "p", [])
+  (d4, _) = Dom.add_text(d3, p_id, "Alpha Bravo Charlie Delta Echo")
+  (d5, btn_id) = Dom.add_element(d4, body_id, "button", [])
+  (doc, _) = Dom.add_text(d5, btn_id, "Press")
+  st = Style.compute_styles(doc, [])
+  base_tree = compute_layout_with_state(doc, st, 220.0, 400.0, {}, Set.empty, Set.empty, {})
+  wide_tree = compute_layout_with_metrics(
+    doc,
+    st,
+    220.0,
+    400.0,
+    {},
+    Set.empty,
+    Set.empty,
+    {},
+    TextMetricScale(regular: 1.8, bold: 1.8, mono: 1.8)
+  )
+  assert wide_tree.content_height >= base_tree.content_height
+  base_btn = box_for_node(base_tree, btn_id)
+  wide_btn = box_for_node(wide_tree, btn_id)
+  case (base_btn, wide_btn)
+    (Some(bb), Some(wb)): assert wb.content.w > bb.content.w
+    (_, _): assert false
+  end
 end

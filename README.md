@@ -2,11 +2,12 @@
 
 A web browser engine built from scratch in pure **Mo** — zero Chromium, zero FFI, and capability-sandboxed by construction.
 
-MoBrowse is designed around a clean **Display List** boundary so the same pure-Mo browser engine powers three workflows:
+MoBrowse is designed around a clean **Display List** boundary so the same pure-Mo browser engine powers four workflows:
 
-1. **Live Visual Canvas Viewer** (`viewer/main.mo`): multi-tab browser engine in pure Mo under `mo serve` that streams computed drawing primitives (`FillRect`, `FillLinearGradient`, `StrokeRect`, `DrawText`, `DrawLine`, `FillCircle`, `StrokeCircle`, `DrawPolyline`, `BoxShadow`, `PushClip`/`PopClip`, `PushOpacity`/`PopOpacity`, `DrawImage`) to a thin `<canvas>` shell AND exposes pure-Mo raster PNG screenshots (`GET /api/screenshot` + toolbar **PNG** button), SQLite HTTP caching, deferred CSS compaction (`POST /api/load_stylesheets`), multi-batch progressive image hydration (`POST /api/load_images`), `Ctrl+F` find-in-page, `#fragment` scrolling, click-to-inspect box-model DevTools, a live JavaScript **Console** tab (`POST /api/eval`), keyboard events (`POST /api/press-key`), and AI-agent automation via both the **Live Viewer Agent API** (`GET /api/snapshot`, `POST /api/act`) and **Streamable HTTP MCP** (`POST /mcp`) — untrusted website HTML/CSS/JS runs inside the sandboxed Mo engine and never enters the viewer DOM.
-2. **CLI, REPL, & Stdio MCP Server** (`cmd/mobrowse.mo`): headless/terminal browser with `fetch`, `text`, `snapshot [--json]`, `links`, `query`, `eval <url> <code>`, `layout`, `svg`, `screenshot <url> <out.png>`, `inspect --json`, an interactive `repl` (`snapshot`, `click <ref>`, `type <ref> <val>`, `press <key>`, `screenshot <out.png>`, `eval <js>`, `console`), and a 14-tool line-delimited JSON-RPC 2.0 MCP server (`mcp`) returning native `image/png` screenshots (`mobrowse_screenshot`) for AI coding agents, enforcing Mo's monotonic `Network.allow_hosts([...])` capability allowlists.
-3. **Zero-Socket Arvo E2E Test Driver** (`Mobrowse.Arvo`): Playwright-style full-stack E2E testing directly in memory against `ApiTest.App` inside `mo test` — handling cookies, `XSRF-TOKEN`, redirects, `multipart/form-data` uploads, external CSS & `<script src>` assets, HTML forms, `<select>` / `<details>` controls (`select_option`, `toggle_details`), sandboxed async `<script>` (`Promise`, timers, in-memory `fetch()`, `keydown` via `press_key`) + persistent listeners + `eval_js_with_app`, pure-Mo pixel visual regression (`screenshot_image`, `screenshot_png`, `diff_screenshots`, `assert_matches_screenshot`), layout visibility/overlap/responsive assertions (`assert_no_overlap`, `assert_no_overlapping_siblings`, `assert_responsive_layout`), display-list & snapshot assertions, accessibility snapshots, and Inertia v2 partial reloads (`inertia_page`, `inertia_partial`) in milliseconds.
+1. **Native Desktop Browser & App Framework (`desktop/main.mo` & `Mobrowse.Desktop`):** Pure-Mo desktop browser and HTML/CSS GUI shell running directly on Mo's `Display` capability (`tiny-skia` + `cosmic-text` + `winit` + `softbuffer`) with calibrated system font metrics, multi-tab chrome, URL/Find bars, DevTools drawer (`DOM/A11y`, `Console`, `Network`), PNG export, and native `.app`/`.desktop` packaging via `mo install --app --standalone`.
+2. **Live Visual Canvas Viewer** (`viewer/main.mo`): multi-tab browser engine in pure Mo under `mo serve` that streams computed drawing primitives (`FillRect`, `FillLinearGradient`, `StrokeRect`, `DrawText`, `DrawLine`, `FillCircle`, `StrokeCircle`, `DrawPolyline`, `BoxShadow`, `PushClip`/`PopClip`, `PushOpacity`/`PopOpacity`, `DrawImage`) to a thin `<canvas>` shell AND exposes pure-Mo raster PNG screenshots (`GET /api/screenshot` + toolbar **PNG** button), SQLite HTTP caching, deferred CSS compaction (`POST /api/load_stylesheets`), multi-batch progressive image hydration (`POST /api/load_images`), `Ctrl+F` find-in-page, `#fragment` scrolling, click-to-inspect box-model DevTools, a live JavaScript **Console** tab (`POST /api/eval`), keyboard events (`POST /api/press-key`), and AI-agent automation via both the **Live Viewer Agent API** (`GET /api/snapshot`, `POST /api/act`) and **Streamable HTTP MCP** (`POST /mcp`) — untrusted website HTML/CSS/JS runs inside the sandboxed Mo engine and never enters the viewer DOM.
+3. **CLI, REPL, & Stdio MCP Server** (`cmd/mobrowse.mo`): headless/terminal browser with `fetch`, `text`, `snapshot [--json]`, `links`, `query`, `eval <url> <code>`, `layout`, `svg`, `screenshot <url> <out.png>`, `inspect --json`, an interactive `repl` (`snapshot`, `click <ref>`, `type <ref> <val>`, `press <key>`, `screenshot <out.png>`, `eval <js>`, `console`), and a 14-tool line-delimited JSON-RPC 2.0 MCP server (`mcp`) returning native `image/png` screenshots (`mobrowse_screenshot`) for AI coding agents, enforcing Mo's monotonic `Network.allow_hosts([...])` capability allowlists.
+4. **Zero-Socket Arvo E2E Test Driver** (`Mobrowse.Arvo`): Playwright-style full-stack E2E testing directly in memory against `ApiTest.App` inside `mo test` — handling cookies, `XSRF-TOKEN`, redirects, `multipart/form-data` uploads, external CSS & `<script src>` assets, HTML forms, `<select>` / `<details>` controls (`select_option`, `toggle_details`), sandboxed async `<script>` (`Promise`, timers, in-memory `fetch()`, `keydown` via `press_key`) + persistent listeners + `eval_js_with_app`, pure-Mo pixel visual regression (`screenshot_image`, `screenshot_png`, `diff_screenshots`, `assert_matches_screenshot`), layout visibility/overlap/responsive assertions (`assert_no_overlap`, `assert_no_overlapping_siblings`, `assert_responsive_layout`), display-list & snapshot assertions, accessibility snapshots, and Inertia v2 partial reloads (`inertia_page`, `inertia_partial`) in milliseconds.
 
 ---
 
@@ -36,19 +37,32 @@ MoBrowse is designed around a clean **Display List** boundary so the same pure-M
   (Block, Inline+chrome, Floats, Flex, Grid, Table, Pos)
                        │
                        ▼
-         Mobrowse.Paint → Mobrowse.Raster
-  (DisplayList, Clip, Opacity, Shadows, SVG, 5x7 PNG Rasterizer)
-         │             │               │              │
-         ▼             ▼               ▼              ▼
-   CLI / REPL    Mobrowse.Arvo    Viewer + UI    Mobrowse.Mcp
-  (cmd/mobrowse) (Arvo E2E tests) (mo serve)   (Stdio + HTTP MCP)
+         Mobrowse.Paint → Mobrowse.Raster / Display
+  (DisplayList, Clip, Opacity, Shadows, SVG, PNG Raster & 2D Window)
+     │             │              │              │             │
+     ▼             ▼              ▼              ▼             ▼
+CLI / REPL   Mobrowse.Arvo   Viewer + UI   Mobrowse.Mcp  Native Desktop
+(cmd/mobrowse) (E2E tests)    (mo serve)   (Stdio/HTTP)  (Desktop + App)
 ```
 
 ---
 
 ## Quickstart
 
-### 1. Live Visual Browser (Canvas Viewer)
+### 1. Native Desktop Browser & Desktop Apps
+
+```sh
+# Launch the standalone MoBrowse desktop browser
+cd desktop && mo run main.mo about:mobrowse
+
+# Launch the SQLite + HTML/CSS Notes example app
+cd examples && mo run desktop-notes-app.mo
+
+# Bundle as a standalone desktop app (.app on macOS, .desktop on Linux)
+cd desktop && mo install --app --standalone --name MoBrowse main.mo
+```
+
+### 2. Live Visual Browser (Canvas Viewer)
 
 ```sh
 mkdir -p /tmp/mobrowse-data
@@ -57,7 +71,7 @@ mo serve viewer/main.mo --port 8090 --data /tmp/mobrowse-data
 
 Open `http://127.0.0.1:8090` in any browser to open multiple tabs, browse `about:mobrowse`, `about:showcase`, `https://en.wikipedia.org/wiki/Web_browser`, `https://simple.wikipedia.org/wiki/Web_browser`, `https://example.com`, or `https://news.ycombinator.com` visually, resize between **Desktop / Tablet / Mobile** viewports, use **Pick** to highlight element box models + computed CSS on canvas, inspect **DOM / Element / Layout / Network / Links / Console / DisplayList** panels (including live JS evaluation in **Console**), or export **SVG** / raster **PNG** (`/api/screenshot`). AI agents can connect to Streamable HTTP MCP directly at `http://127.0.0.1:8090/mcp`.
 
-### 2. CLI, REPL & MCP Agent Server
+### 3. CLI, REPL & MCP Agent Server
 
 ```sh
 # Render clean text (respecting display: none)
@@ -91,7 +105,7 @@ mo run cmd/mobrowse.mo inspect https://example.com --json
 mo run cmd/mobrowse.mo repl about:mobrowse
 ```
 
-### 3. Zero-Socket Arvo E2E Tests
+### 4. Zero-Socket Arvo E2E Tests
 
 Add `mobrowse` to your Arvo app's `mo.toml`:
 
@@ -137,15 +151,17 @@ for f in src/mobrowse/*.mo; do mo test "$f"; done
 mo test src/mobrowse.mo
 mo test tests/test-mobrowse.mo
 mo test examples/arvo-e2e-demo.mo
+(cd examples && mo test desktop-notes-app.mo)
+(cd desktop && mo test chrome.mo && mo test main.mo)
 mo test cmd/mobrowse.mo
 mo test viewer/main.mo
 ```
 
 ---
 
-## Supported Web Standards & Current Scope (v0.7)
+## Supported Web Standards & Current Scope (v0.8)
 
-- **Pure-Mo Software Rasterizer & Multimodal Screenshots (`Mobrowse.Raster`):** Renders every `PaintCmd` (`FillRect`, `FillLinearGradient`, `StrokeRect`, bordered radii, `DrawText` with 95-glyph 5x7 ASCII + key UI symbols and proportional widths, `DrawLine`, `FillCircle`/`StrokeCircle`, `DrawPolyline` polygons, `BoxShadow` Gaussian-like layers, `PushClip`/`PopClip` rounded clips, `PushOpacity`/`PopOpacity`, and `DrawImage`) into RGBA buffers, standard PNGs (`Png.encode_rgba_png` / `Mobrowse.to_png` / `GET /api/screenshot`), and pixel-level visual regression diffs (`diff_images`).
+- **Native Desktop GUI Shell & Standalone Browser (`Mobrowse.Desktop` + `desktop/`):** Pure-Mo `Display` backend integration (`tiny-skia` + `cosmic-text` + `winit` + `softbuffer`), host font metric calibration (`Layout.calibrate_text_metrics` / `Layout.compute_layout_with_metrics` / `Session.render_with_doc_metrics`), cached `ImageCache` RGBA blits, clipboard & UTF-8 text input editing, interactive HTML/CSS desktop apps (`run_html_app`, `examples/desktop-notes-app.mo` with SQLite), standalone multi-tab MoBrowse browser (`desktop/main.mo`) with URL/Find/DevTools chrome, and `mo install --app [--standalone] [--icon]` packaging.
 - **Sandboxed JavaScript & DOM Runtime (`Mobrowse.Js`):** Pure-Mo lexer, recursive-descent parser, and tree-walking evaluator with instruction-budget guards, external `<script src>` loading (6 files / 32 KiB each / 96 KiB total), lexical closures, `Promise` (`resolve`, `reject`, `all`, `.then`, `.catch`, `.finally`), `queueMicrotask`, `setTimeout`/`clearTimeout`/`requestAnimationFrame`/`cancelAnimationFrame`, `URLSearchParams`, `FormData`, capability-sandboxed async `fetch()`, `el.click()`/`focus()`/`blur()`, `document.activeElement`, `localStorage`, `console.log`/`warn`/`error`, `window.location`, mutable arena DOM bindings, persistent event listeners (`input`, `change`, `submit`, `keydown`, `click`, bubbling, `preventDefault`), and `eval_js` / `eval_js_with_nav` / `eval_js_with_app`.
 - **Model Context Protocol Server (`Mobrowse.Mcp`):** JSON-RPC 2.0 (`2025-03-26`) protocol shared between headless stdio (`mo run cmd/mobrowse.mo mcp`) and Viewer Streamable HTTP (`POST /mcp`, synced with live SQLite tabs) exposing **14 agent tools** (`mobrowse_navigate`, `mobrowse_snapshot`, `mobrowse_click`, `mobrowse_type`, `mobrowse_submit`, `mobrowse_eval_js`, `mobrowse_back`, `mobrowse_forward`, `mobrowse_tabs_list`, `mobrowse_tab_new`, `mobrowse_tab_switch`, `mobrowse_tab_close`, `mobrowse_screenshot` returning `image/png` `ImageContent`, and `mobrowse_press_key`).
 - **Networking, Compression, & Caching:** HTTP/1.1 & TLS 1.2+ (`rustls`), **pure-Mo RFC 7932 Brotli (`Content-Encoding: br`, canonical 122 KiB dictionary + 121 transforms)**, pure-Mo RFC 1951 DEFLATE, RFC 1952 `gzip`, RFC 1950 `zlib` (`deflate`), conditional `If-None-Match` / `If-Modified-Since` (`304 Not Modified`), SQLite HTTP cache (`browser_http_cache` for CSS, images, and `<script src>`), CSS compaction & deferred large-stylesheet loading, UTF-8-safe parse-window trimming (`1 MiB` decompressed budget for full multi-hundred-KiB articles like Wikipedia), redirects (`301`/`302`/`303`/`307`/`308`), RFC 6265-style cookie jar.
@@ -155,4 +171,4 @@ mo test viewer/main.mo
 - **Layout & Paint:** Block formatting, inline formatting + proportional ASCII `32..126` advance metrics, CSS Grid, Flexbox, Positioning + `z-index`, `overflow: hidden`, opacity layers, `box-shadow`, HTML tables, form controls, `DisplayList` + `diff_display_lists` + SVG + plain text.
 - **Multi-Tab Canvas Viewer (`viewer/main.mo` + `viewer/ui.mo`):** SQLite tabs, HTTP cache, deferred CSS & image hydration, `GET /api/screenshot` (`image/png` + **PNG** button), `POST /api/press-key`, `GET /api/snapshot`, `POST /api/act`, DevTools **Console** + **Pick** inspector, `Ctrl+F`, `#fragment` scrolling, and Streamable HTTP `POST /mcp`.
 - **Arvo E2E Driver (`Mobrowse.Arvo`):** Zero-socket `ApiTest.App` testing with cookies, auto-CSRF, redirects, multipart uploads, external CSS & `<script src>`, in-memory JS `fetch()` (`eval_js_with_app`, `press_key`), pixel visual regression (`screenshot_image`, `screenshot_png`, `diff_screenshots`, `assert_matches_screenshot`), layout overlap & responsive checks, and Inertia v2 helpers.
-- **Out of scope in v0.7 (future roadmap):** Full ES6 modules / React & large SPA framework bundles, HTTP/2, AVIF decoding, and HTML5 canvas/WebGL `<canvas>` scripting (for Inertia SPA apps, `Mobrowse.Arvo.inertia_page` / `inertia_partial` decode `data-page` and XHR payloads directly).
+- **Out of scope in v0.8 (future roadmap):** Full ES6 modules / React & large SPA framework bundles, HTTP/2, AVIF decoding, and HTML5 canvas/WebGL `<canvas>` scripting (for Inertia SPA apps, `Mobrowse.Arvo.inertia_page` / `inertia_partial` decode `data-page` and XHR payloads directly).

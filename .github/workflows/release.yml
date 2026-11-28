@@ -73,7 +73,7 @@ jobs:
             depends_on "robertguss/tap/mo"
 
             def install
-              libexec.install "mo.toml", "src", "cmd", "viewer", "examples"
+              libexec.install "mo.toml", "src", "cmd", "viewer", "desktop", "examples"
               doc.install "README.md", "LICENSE"
 
               (bin/"mobrowse").write <<~SH
@@ -87,6 +87,12 @@ jobs:
                 exec "#{Formula["mo"].opt_bin}/mo" serve "#{libexec}/viewer/main.mo" "$@"
               SH
               chmod 0755, bin/"mobrowse-viewer"
+
+              (bin/"mobrowse-desktop").write <<~SH
+                #!/bin/sh
+                exec "#{Formula["mo"].opt_bin}/mo" run "#{libexec}/desktop/main.mo" "$@"
+              SH
+              chmod 0755, bin/"mobrowse-desktop"
             end
 
             test do

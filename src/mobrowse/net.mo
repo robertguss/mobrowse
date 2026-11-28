@@ -110,7 +110,7 @@ fn default_config() : FetchConfig
     max_total_image_bytes: 262144,
     max_image_pixels: 131072,
     max_image_out_dim: 160,
-    user_agent: "MoBrowse/0.7 (Pure-Mo Browser Engine)"
+    user_agent: "MoBrowse/0.9 (Pure-Mo Browser Engine)"
   )
 end
 

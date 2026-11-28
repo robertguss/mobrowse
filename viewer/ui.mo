@@ -1,4 +1,4 @@
-## Thin zero-dependency Canvas viewer HTML for MoBrowse v0.8.
+## Thin zero-dependency Canvas viewer HTML for MoBrowse v0.9.
 ## Renders ONLY MoBrowse's computed DisplayList commands — untrusted website HTML/CSS/JS never enters the host browser DOM.
 module Ui
 expose viewer_html
@@ -62,7 +62,7 @@ fn viewer_html() : Text
       <body>
         <div class="tab-bar" id="tab-bar"></div>
         <div class="chrome">
-          <span class="brand">MoBrowse 0.8</span>
+          <span class="brand">MoBrowse 0.9</span>
           <button class="btn" id="btn-back" title="Back">&larr;</button>
           <button class="btn" id="btn-fwd" title="Forward">&rarr;</button>
           <button class="btn" id="btn-reload" title="Reload">&#8635;</button>
